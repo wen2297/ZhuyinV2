@@ -840,3 +840,51 @@ fn test_homophone_completeness_and_41key_neighbor_correction() {
     assert_eq!(snap.candidates[0].text, "鍵盤");
     assert!(!snap.candidates.iter().any(|c| c.is_correction));
 }
+
+#[test]
+fn test_real_corpus_bigram_regressions() {
+    // chewing_v4 real-corpus bigrams (CC BY 4.0) merged 2027-01-01.
+    // Before this, the table was lexicon-derived splits only: 想->去 /
+    // 喝->咖啡 style word-to-word collocations did not exist, and 喝
+    // (ㄏㄜ rank 7) never entered the DP at the old 5-entry cap.
+    let lex = load_real_lexicon();
+    assert!(
+        lex.bigram_count() >= 250_000,
+        "Expected >= 250,000 merged bigrams, got {}",
+        lex.bigram_count()
+    );
+    for (prev, next) in [("想", "去"), ("喝", "咖啡"), ("搭", "捷運"), ("你", "們")] {
+        assert!(
+            lex.bigram_bonus(prev, next) > 0,
+            "missing real-corpus bigram {prev}->{next}"
+        );
+    }
+
+    let mut engine = DecoderEngine::new(lex.clone(), LayoutId::Daqian11);
+    for (readings, expected) in [
+        ("ㄨㄛˇ ㄒㄧㄤˇ ㄏㄜ ㄎㄚ ㄈㄟ", "我想喝咖啡"),
+        ("ㄋㄧˇ ㄇㄣ˙ ㄐㄧㄣ ㄊㄧㄢ ㄏㄜ ㄎㄚ ㄈㄟ", "你們今天喝咖啡"),
+    ] {
+        engine.clear();
+        feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, readings, false, &[]);
+        let snap = engine.snapshot(1, 36);
+        assert_eq!(
+            snap.candidates.first().map(|c| c.text.as_str()),
+            Some(expected),
+            "readings={readings} top={:?}",
+            snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    // Guardrails must not regress: nine-grid initials stay disabled.
+    for (readings, banned) in [("ㄉㄜ˙", "電腦"), ("ㄊㄚ", "台北")] {
+        engine.clear();
+        feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, readings, false, &[]);
+        let snap = engine.snapshot(2, 36);
+        assert!(
+            !snap.candidates.iter().take(5).any(|c| c.text == banned),
+            "{readings} top5 must not contain {banned}: {:?}",
+            snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+}

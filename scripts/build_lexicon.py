@@ -7,13 +7,21 @@ data files (`BPMFMappings.txt`, `BPMFBase.txt`, `phrase.occ`), augments them wit
 1. Core modern Taiwan high-frequency vocabulary.
 2. Data-driven + curated heterophone (破音字) tiered discount protection.
 3. Dual-tone (`ㄅㄨˊ` / `ㄅㄨˋ`) sandhi indexing for multi-char phrases containing 「不」.
-4. Large-scale homophone-collision-filtered Taiwan Bigram table (100k–160k high-value
-   collision pairs extracted from McBopomofo Traditional Chinese corpus counts + curated
-   Taiwan disambiguation pairs, pruning redundant pairs that already win uncontested on Unigram)
-   compiled directly into the single zero-copy mmap binary (`zhuyin_v2_lexicon.bin`, version 2).
+4. Real-corpus word-pair bigrams from libchewing-data `dict/chewing_v4`
+   (CC BY 4.0, libchewing Core Team; distributed as `bigram/chewing-v4.tsv`
+   in the 0c-ime-data release `bigram-20261019`, SHA-256
+   67fc25d67d002bb45421ba725d9f815df829adf521e1274f5248fa52916eecec),
+   converted from P(next|prev) to capped-PMI milli-log10 bonuses, merged
+   (max wins) with lexicon-derived collision pairs and curated Taiwan
+   disambiguation pairs, compiled into the single zero-copy mmap binary
+   (`zhuyin_v2_lexicon.bin`, version 2). By default the pinned release
+   tarball is downloaded into the cache dir and the TSV SHA-256 verified
+   (CI rebuilds the lexicon this way); pass `--bigram-tsv <path>` to use a
+   local copy, or `--no-bigram` for derived+curated only.
 """
 
 import argparse
+import hashlib
 import math
 import os
 import struct
@@ -25,6 +33,10 @@ MAGIC = b"ZYV2LEX\0"
 VERSION = 2
 MAX_PHRASE_SYLLABLES = 8
 MAX_CORPUS_BIGRAMS = 150000
+# Real-corpus (chewing_v4) bigram ingestion limits. Each shipped record is
+# 12 bytes in the mmap table, so the total cap is also the size budget.
+MAX_PER_PREV_REAL = 40
+DEFAULT_MAX_TOTAL_BIGRAMS = 300000
 
 INITIALS = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ"
 MEDIALS = "ㄧㄨㄩ"
@@ -648,7 +660,106 @@ def to_d11_code(toneless_list: list[str]) -> str:
     return "".join(SYM_TO_D11.get(ch, "") for s in toneless_list for ch in s)
 
 
-def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str):
+def load_real_corpus_bigrams(tsv_path, vocab, word_freq, total_freq):
+    """chewing_v4 P(next|prev) -> capped-PMI milli-log10 bonus.
+
+    Keeps only pairs whose words both exist in the shipped lexicon.
+    PMI uses natural log capped to [0, 4] (same recipe as Zhuyin v1
+    scripts/build_bigram.py), converted to milli-log10 for this decoder.
+    Returns {(prev, next): (bonus, priority)}.
+    """
+    cand = defaultdict(list)
+    kept_lines = 0
+    with open(tsv_path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) != 3:
+                continue
+            prev, nxt, prob_s = parts
+            if prev not in vocab or nxt not in vocab:
+                continue
+            try:
+                prob = float(prob_s)
+            except ValueError:
+                continue
+            if prob < 1e-5:
+                continue
+            p_next = max(word_freq.get(nxt, 1), 1) / total_freq
+            pmi_ln = math.log(prob / p_next)
+            score_ln = min(4.0, max(0.0, pmi_ln))
+            if score_ln < 0.3:
+                continue
+            bonus = int(round(score_ln / math.log(10.0) * 1000.0))
+            cand[prev].append((nxt, bonus, score_ln, prob))
+            kept_lines += 1
+    out = {}
+    for prev, lst in cand.items():
+        lst.sort(key=lambda x: -(x[2] * math.log1p(x[3] * 1e6)))
+        for nxt, bonus, score_ln, prob in lst[:MAX_PER_PREV_REAL]:
+            # Global-cap priority must reflect expected use, not just PMI:
+            # score-only ranking floods the cap with rare-next collocations
+            # of frequent prev words and drops common pairs (想->去, 你->們).
+            # Rank by estimated joint count, weighted by PMI strength.
+            joint = word_freq.get(prev, 1) * prob
+            priority = math.log1p(joint) * (0.5 + score_ln / 2.0)
+            out[(prev, nxt)] = (bonus, priority)
+    print(
+        f"real-corpus bigrams: {kept_lines:,} in-vocab lines -> {len(out):,} pairs "
+        f"(per-prev cap {MAX_PER_PREV_REAL})",
+        file=sys.stderr,
+    )
+    return out
+
+
+BIGRAM_TARBALL_URL = (
+    "https://github.com/0c-biggo/0c-ime-data/releases/download/"
+    "bigram-20261019/0c-ime-bigram-20261019.tar.xz"
+)
+BIGRAM_TSV_SHA256 = "67fc25d67d002bb45421ba725d9f815df829adf521e1274f5248fa52916eecec"
+BIGRAM_TSV_MEMBER = "0c-ime-bigram-20261019/bigram/chewing-v4.tsv"
+
+
+def ensure_bigram_tsv(cache_dir: str) -> str:
+    """Download (once, cached) and SHA-256-verify chewing-v4.tsv."""
+    import tarfile
+    import urllib.request
+
+    os.makedirs(cache_dir, exist_ok=True)
+    tsv_path = os.path.join(cache_dir, "chewing-v4.tsv")
+
+    def sha256_of(path: str) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    if os.path.isfile(tsv_path) and sha256_of(tsv_path) == BIGRAM_TSV_SHA256:
+        return tsv_path
+    tar_path = os.path.join(cache_dir, "0c-ime-bigram-20261019.tar.xz")
+    print(f"Downloading {BIGRAM_TARBALL_URL} ...", file=sys.stderr)
+    urllib.request.urlretrieve(BIGRAM_TARBALL_URL, tar_path)
+    with tarfile.open(tar_path, "r:xz") as tar:
+        member = tar.extractfile(BIGRAM_TSV_MEMBER)
+        if member is None:
+            raise FileNotFoundError(f"{BIGRAM_TSV_MEMBER} not in tarball")
+        with open(tsv_path, "wb") as out:
+            while True:
+                chunk = member.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+    digest = sha256_of(tsv_path)
+    if digest != BIGRAM_TSV_SHA256:
+        raise ValueError(f"chewing-v4.tsv SHA-256 mismatch: {digest}")
+    return tsv_path
+
+
+def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str,
+                    bigram_tsv: str | None = None,
+                    max_total_bigrams: int = DEFAULT_MAX_TOTAL_BIGRAMS):
     base_path = os.path.join(data_dir, "BPMFBase.txt")
     map_path = os.path.join(data_dir, "BPMFMappings.txt")
     occ_path = os.path.join(data_dir, "phrase.occ")
@@ -909,18 +1020,46 @@ def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str):
         if pmi <= 0.15:
             continue
         bonus = int(round(min(1150.0, max(160.0, pmi * 230.0 + math.log10(c_pn + 1.0) * 140.0 + p_cond * 180.0))))
-        priority = math.log1p(c_pn) * (pmi + 0.5)
+        # Same joint-count priority scale as real-corpus pairs (see
+        # load_real_corpus_bigrams) so the merged cap compares fairly.
+        priority = math.log1p(c_pn) * (0.5 + bonus / 1000.0)
         scored_corpus_bigrams.append((priority, p_str, n_str, bonus))
 
     scored_corpus_bigrams.sort(key=lambda x: -x[0])
     kept_corpus = scored_corpus_bigrams[:MAX_CORPUS_BIGRAMS]
 
-    # Merge corpus collision bigrams with curated Taiwan disambiguation bigrams (curated takes precedence)
+    # Merge derived collision bigrams with real-corpus chewing_v4 bigrams
+    # (max bonus wins), cap the total by priority, then let curated Taiwan
+    # disambiguation bigrams override (they encode deliberate negative
+    # penalties too, so they are never capped away).
+    merged: dict[tuple[str, str], tuple[int, float]] = {}
+    for priority, p_str, n_str, bonus in kept_corpus:
+        merged[(p_str, n_str)] = (bonus, priority)
+    if bigram_tsv:
+        vocab = {text for (_syl, _tones, text) in entries_map}
+        word_freq = dict(occ)
+        for phrase, _reading, syn_cnt in TAIWAN_MODERN_PHRASES:
+            if syn_cnt > word_freq.get(phrase, 0):
+                word_freq[phrase] = syn_cnt
+        real = load_real_corpus_bigrams(bigram_tsv, vocab, word_freq, total_occ)
+        for pair, (bonus, priority) in real.items():
+            old = merged.get(pair)
+            if old is None or bonus > old[0]:
+                merged[pair] = (bonus, max(priority, old[1] if old else 0.0))
+    curated = build_curated_taiwan_bigrams()
+    if len(merged) > max_total_bigrams:
+        ranked = sorted(merged.items(), key=lambda kv: -kv[1][1])
+        merged = dict(ranked[:max_total_bigrams])
     bigram_by_hash: dict[int, int] = {}
-    for _, p_str, n_str, bonus in kept_corpus:
+    for (p_str, n_str), (bonus, _priority) in merged.items():
         bigram_by_hash[hash_bigram(p_str, n_str)] = bonus
-    for (p_str, n_str), bonus in build_curated_taiwan_bigrams().items():
+    for (p_str, n_str), bonus in curated.items():
         bigram_by_hash[hash_bigram(p_str, n_str)] = bonus
+    print(
+        f"bigrams merged: {len(merged):,} derived+real (cap {max_total_bigrams:,}) "
+        f"+ {len(curated):,} curated overrides",
+        file=sys.stderr,
+    )
 
     sorted_bigrams = sorted(bigram_by_hash.items(), key=lambda x: x[0])
     bigram_records = bytearray()
@@ -1074,9 +1213,35 @@ def main():
             os.path.dirname(__file__), "..", "rust_core", "zhuyin-core", "src", "syllables_data.rs"
         ),
     )
+    parser.add_argument(
+        "--bigram-tsv",
+        default=None,
+        help="Path to chewing-v4.tsv (libchewing-data dict/chewing_v4, CC BY 4.0; "
+        "0c-ime-data release bigram-20261019, SHA-256 "
+        "67fc25d67d002bb45421ba725d9f815df829adf521e1274f5248fa52916eecec). "
+        "Without it, only derived+curated bigrams are compiled.",
+    )
+    parser.add_argument("--max-total-bigrams", type=int, default=DEFAULT_MAX_TOTAL_BIGRAMS)
+    parser.add_argument(
+        "--no-bigram",
+        action="store_true",
+        help="Skip real-corpus bigrams (derived+curated only, offline).",
+    )
     args = parser.parse_args()
     data_dir = ensure_mcbopomofo(args.source_dir, args.cache_dir)
-    compile_lexicon(data_dir, os.path.abspath(args.out_bin), os.path.abspath(args.out_syllables_rs))
+    compile_lexicon(
+        data_dir,
+        os.path.abspath(args.out_bin),
+        os.path.abspath(args.out_syllables_rs),
+        bigram_tsv=(
+            None
+            if args.no_bigram
+            else os.path.abspath(args.bigram_tsv)
+            if args.bigram_tsv
+            else ensure_bigram_tsv(args.cache_dir)
+        ),
+        max_total_bigrams=args.max_total_bigrams,
+    )
 
 
 if __name__ == "__main__":

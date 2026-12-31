@@ -20,19 +20,47 @@ pub const MAX_LEFT_CONTEXT_CHARS: usize = 64;
 /// Maximum active Trie walk prefixes kept per token position.
 const MAX_TRIE_STATES_PER_POS: usize = 112;
 /// Maximum lexicon entries expanded per Trie node in the DAG.
-const MAX_ENTRIES_PER_NODE_DP: usize = 5;
+/// 8 (was 5): at 5, common-but-not-top-5 homophones like 喝 (ㄏㄜ, rank 7)
+/// never entered the DP, so no bigram could ever rescue 喝咖啡 over 和咖啡.
+const MAX_ENTRIES_PER_NODE_DP: usize = 8;
 /// Maximum DAG edges kept per ending position for Yen's K-Shortest Path.
 const MAX_DAG_EDGES_PER_POS: usize = 32;
-/// Word boundary penalty (in milli-log10 units) to favor genuine multi-char phrases.
-const WORD_BOUNDARY_PENALTY: i32 = 520;
-/// McBopomofo Unigram word-length compensation: 2.7^(len - 1) => log10(2.7) * 1000 ≈ 431 per extra char.
-const PHRASE_LENGTH_COMPENSATION_PER_SYL: i32 = 431;
 /// Bonus when an explicit tone anchor matches a lexicon entry.
 const EXPLICIT_TONE_BONUS: i32 = 140;
-/// Trusted Dictionary Hit protection bonus when full key sequence directly hits a high-freq phrase.
-const TRUSTED_DICT_HIT_BONUS: i32 = 720;
-/// High-frequency unigram score floor for Trusted Dictionary Hit protection.
-const TRUSTED_DICT_SCORE_FLOOR: i32 = -3600;
+
+/// Tunable decoding parameters (milli-log10 units unless noted).
+///
+/// Defaults are the shipped values; the offline eval tool sweeps these
+/// (`eval_decoder --boundary/--length-comp/--trusted/--bigram-scale`) on a
+/// dev split and reports the held-out split, so parameter choices are
+/// measured rather than guessed. Production code uses `Default`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderParams {
+    /// Word boundary penalty to favor genuine multi-char phrases.
+    pub word_boundary_penalty: i32,
+    /// Unigram word-length compensation per extra syllable
+    /// (McBopomofo 2.7^(len - 1) => log10(2.7) * 1000 ≈ 431).
+    pub phrase_length_compensation_per_syl: i32,
+    /// Trusted Dictionary Hit bonus when the full key sequence directly
+    /// hits a high-frequency phrase.
+    pub trusted_dict_hit_bonus: i32,
+    /// High-frequency unigram score floor for Trusted Dictionary Hit.
+    pub trusted_dict_score_floor: i32,
+    /// Bigram bonus scale in permille (1000 = as stored in the lexicon).
+    pub bigram_scale_permille: i32,
+}
+
+impl Default for DecoderParams {
+    fn default() -> Self {
+        Self {
+            word_boundary_penalty: 520,
+            phrase_length_compensation_per_syl: 431,
+            trusted_dict_hit_bonus: 720,
+            trusted_dict_score_floor: -3600,
+            bigram_scale_permille: 1000,
+        }
+    }
+}
 /// Heavy penalty for isolated / tone-mismatched fallback paths so anchored paths always dominate.
 const TONE_MISMATCH_PENALTY: i32 = 4500;
 /// Recurrence boost when a multi-char word reappears within the last 64 chars of left context.
@@ -226,6 +254,7 @@ pub struct DecoderEngine {
     /// Privacy flag: disables personal learning, forgetting, and context in password/no-learn fields.
     private_mode: bool,
     personal: PersonalLexicon,
+    params: DecoderParams,
 }
 
 impl DecoderEngine {
@@ -246,6 +275,7 @@ impl DecoderEngine {
             focus_span: None,
             private_mode: false,
             personal: PersonalLexicon::new(),
+            params: DecoderParams::default(),
         };
         engine.reset_memo_tables();
         engine
@@ -311,6 +341,21 @@ impl DecoderEngine {
 
     pub fn layout_id(&self) -> LayoutId {
         self.layout.id
+    }
+
+    pub fn params(&self) -> DecoderParams {
+        self.params
+    }
+
+    /// Override decoding parameters (offline eval sweep). Rebuilds the DP
+    /// tables so an in-progress composition is rescored consistently.
+    pub fn set_params(&mut self, params: DecoderParams) {
+        if self.params != params {
+            self.params = params;
+            if !self.tokens.is_empty() {
+                self.rebuild_all_dp();
+            }
+        }
     }
 
     pub fn set_private_mode(&mut self, enabled: bool) {
@@ -1108,6 +1153,15 @@ impl DecoderEngine {
 
     #[inline]
     fn compute_bigram_bonus(&self, prev_word: &str, next_word: &str) -> i32 {
+        self.scale_bigram(self.compute_bigram_bonus_raw(prev_word, next_word))
+    }
+
+    #[inline]
+    fn scale_bigram(&self, bonus: i32) -> i32 {
+        bonus * self.params.bigram_scale_permille / 1000
+    }
+
+    fn compute_bigram_bonus_raw(&self, prev_word: &str, next_word: &str) -> i32 {
         if prev_word.is_empty() || next_word.is_empty() {
             return 0;
         }
@@ -1147,6 +1201,10 @@ impl DecoderEngine {
     /// Zero-allocation cross-sentence Bigram lookup using precomputed `left_context_tails`.
     #[inline]
     fn compute_left_context_bigram(&self, next_word: &str) -> i32 {
+        self.scale_bigram(self.compute_left_context_bigram_raw(next_word))
+    }
+
+    fn compute_left_context_bigram_raw(&self, next_word: &str) -> i32 {
         if self.private_mode || self.left_context.is_empty() || next_word.is_empty() {
             return 0;
         }
@@ -1346,7 +1404,7 @@ impl DecoderEngine {
         for (idx, e) in new_dag_edges.iter().enumerate() {
             if e.start == 0 && !e.tone_mismatch && !e.locked && e.text.chars().count() >= 2 {
                 let sc = e.raw_entry_score as i32;
-                if sc >= TRUSTED_DICT_SCORE_FLOOR {
+                if sc >= self.params.trusted_dict_score_floor {
                     match best_direct {
                         None => best_direct = Some((idx, sc)),
                         Some((_, bsc)) if sc > bsc => {
@@ -1363,7 +1421,7 @@ impl DecoderEngine {
         }
         if let Some((best_idx, best_sc)) = best_direct {
             if second_direct_score == i32::MIN || best_sc >= second_direct_score + 250 {
-                new_dag_edges[best_idx].base_step_score += TRUSTED_DICT_HIT_BONUS;
+                new_dag_edges[best_idx].base_step_score += self.params.trusted_dict_hit_bonus;
                 let trusted_edge = new_dag_edges[best_idx].clone();
                 self.expand_single_edge(&trusted_edge, &mut candidates_beam);
             }
@@ -1395,12 +1453,24 @@ impl DecoderEngine {
         let mut pruned_beam: Vec<BeamNode> =
             Vec::with_capacity(candidates_beam.len().min(MAX_BEAM_NODES));
         let mut seen_hashes: HashSet<u64> = HashSet::with_capacity(MAX_BEAM_NODES);
+        // Diversity cap: at most 2 paths per last word. Without it the beam
+        // (and the top-10 prev expansion) fills with variants of the same
+        // last word, and a path ending in a lower-unigram word that a
+        // strong bigram would rescue (搭->捷運, 喝->咖啡) is pruned before
+        // the bigram ever gets applied.
+        let mut per_last_word: HashMap<String, usize> = HashMap::new();
         for node in candidates_beam {
-            if seen_hashes.insert(node.surface_hash) {
-                pruned_beam.push(node);
-                if pruned_beam.len() >= MAX_BEAM_NODES {
-                    break;
-                }
+            if !seen_hashes.insert(node.surface_hash) {
+                continue;
+            }
+            let count = per_last_word.entry(node.phrase_text.clone()).or_insert(0);
+            if *count >= 2 {
+                continue;
+            }
+            *count += 1;
+            pruned_beam.push(node);
+            if pruned_beam.len() >= MAX_BEAM_NODES {
+                break;
             }
         }
 
@@ -1427,7 +1497,7 @@ impl DecoderEngine {
         }
         let explicit_tones_count = req_tones.iter().filter(|&&t| t != 0).count() as i32;
         // McBopomofo Unigram word-length compensation: 2.7^(len - 1)
-        let length_comp = ((syl_len as i32) - 1) * PHRASE_LENGTH_COMPENSATION_PER_SYL;
+        let length_comp = ((syl_len as i32) - 1) * self.params.phrase_length_compensation_per_syl;
         let mismatch_pen = if tone_mismatch { TONE_MISMATCH_PENALTY } else { 0 };
         let last_sid = syl_ids[(syl_len as usize) - 1];
 
@@ -1441,7 +1511,7 @@ impl DecoderEngine {
                 0
             };
             let recurrence_boost = self.compute_recurrence_boost(entry.text);
-            let base_step_score = (entry.score as i32) - WORD_BOUNDARY_PENALTY
+            let base_step_score = (entry.score as i32) - self.params.word_boundary_penalty
                 + length_comp
                 + explicit_tones_count * EXPLICIT_TONE_BONUS
                 + personal_boost
@@ -1472,8 +1542,28 @@ impl DecoderEngine {
         if self.beam[start].is_empty() {
             return;
         }
-        let prev_limit = self.beam[start].len().min(10);
-        for (prev_idx, prev_node) in self.beam[start][..prev_limit].iter().enumerate() {
+        // Diversity-aware prev selection: scan up to 40 beam nodes but
+        // expand at most 10, at most 1 per last word (the best path per
+        // last word is what the bigram sees). A plain top-10 cut
+        // is filled by variants of a few last words, so a path ending in
+        // 搭 never reaches the 捷運 edge where its bigram bonus applies.
+        let mut prev_indices: Vec<usize> = Vec::with_capacity(10);
+        {
+            let mut per_last_word: HashMap<&str, usize> = HashMap::new();
+            for (idx, node) in self.beam[start].iter().take(40).enumerate() {
+                let count = per_last_word.entry(node.phrase_text.as_str()).or_insert(0);
+                if *count >= 1 {
+                    continue;
+                }
+                *count += 1;
+                prev_indices.push(idx);
+                if prev_indices.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        for prev_idx in prev_indices {
+            let prev_node = &self.beam[start][prev_idx];
             let bigram_bonus = if start == 0 {
                 self.compute_left_context_bigram(&edge.text)
             } else {
@@ -2458,7 +2548,7 @@ impl DecoderEngine {
                         };
                         let bg = self.compute_left_context_bigram(entry.text);
                         let sort_score = (entry.score as i32)
-                            + ((st.syl_len as i32) - 1) * PHRASE_LENGTH_COMPENSATION_PER_SYL
+                            + ((st.syl_len as i32) - 1) * self.params.phrase_length_compensation_per_syl
                             + personal_boost
                             + bg;
 

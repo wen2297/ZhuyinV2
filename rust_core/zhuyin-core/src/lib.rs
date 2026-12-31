@@ -9,7 +9,8 @@ pub mod syllables_data;
 mod tests;
 
 pub use decoder::{
-    Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, HeadSyllableOption, InputToken,
+    Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, DecoderParams, HeadSyllableOption,
+    InputToken,
     MAX_BEAM_NODES,
 };
 pub use layout::{compute_collision_metrics, CollisionMetrics, LayoutId, LayoutMap};

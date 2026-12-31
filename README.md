@@ -4,7 +4,7 @@
 
 - **Package Name**：`com.zhuyinv2.ime`（與舊版 `com.zhuyin9grid.ime` 完全隔離並存）
 - **隱私紅線**：無 `INTERNET` 權限、`android:allowBackup="false"`、偵測密碼欄位或 `IME_FLAG_NO_PERSONALIZED_LEARNING` 自動啟用無痕模式
-- **授權**：MIT License（詞庫來自 MIT 授權之 [openvanilla/McBopomofo](https://github.com/openvanilla/McBopomofo)，詳見 [`NOTICE.md`](NOTICE.md)）
+- **授權**：MIT License（詞庫來自 MIT 授權之 [openvanilla/McBopomofo](https://github.com/openvanilla/McBopomofo)，真語料 bigram 來自 CC BY 4.0 之 libchewing-data chewing_v4，詳見 [`NOTICE.md`](NOTICE.md)）
 
 ## 四層架構
 
@@ -26,8 +26,9 @@
 ## 本機建置與測試
 
 ```bash
-# 1. 重建靜態 mmap 詞庫
-python3 scripts/build_lexicon.py
+# 1. 重建靜態 mmap 詞庫（--bigram-tsv 指向 chewing-v4.tsv，CC BY 4.0，
+#    來源與 SHA-256 見 NOTICE.md；不帶此參數只編衍生+curated bigram）
+python3 scripts/build_lexicon.py --bigram-tsv /path/to/chewing-v4.tsv
 
 # 2. 執行 Rust 單元測試與延遲基準
 cargo test --manifest-path rust_core/Cargo.toml -- --nocapture

@@ -33,13 +33,17 @@ use zhuyin_core::layout::{LayoutId, LayoutMap};
 use zhuyin_core::lexicon::StaticLexicon;
 use zhuyin_core::phonology::char_to_sym;
 use zhuyin_core::syllables_data::{SYLLABLES, SYLLABLE_COUNT};
-use zhuyin_core::DecoderEngine;
+use zhuyin_core::{DecoderEngine, DecoderParams};
 
-fn parse_args() -> (String, LayoutId, String, usize) {
+fn parse_args() -> (String, LayoutId, String, usize, DecoderParams, usize, usize) {
     let mut sentences = String::new();
     let mut layout = LayoutId::Daqian11;
     let mut lexicon = "app/src/main/assets/zhuyin_v2_lexicon.bin".to_string();
     let mut show_misses = 0usize;
+    let mut params = DecoderParams::default();
+    // Deterministic dev/test split: keep lines where index % split_mod == split_rem.
+    let mut split_mod = 1usize;
+    let mut split_rem = 0usize;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -66,6 +70,34 @@ fn parse_args() -> (String, LayoutId, String, usize) {
                     }
                 };
             }
+            "--boundary" => {
+                i += 1;
+                params.word_boundary_penalty = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(params.word_boundary_penalty);
+            }
+            "--length-comp" => {
+                i += 1;
+                params.phrase_length_compensation_per_syl = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(params.phrase_length_compensation_per_syl);
+            }
+            "--trusted" => {
+                i += 1;
+                params.trusted_dict_hit_bonus = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(params.trusted_dict_hit_bonus);
+            }
+            "--trusted-floor" => {
+                i += 1;
+                params.trusted_dict_score_floor = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(params.trusted_dict_score_floor);
+            }
+            "--bigram-scale" => {
+                i += 1;
+                params.bigram_scale_permille = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(params.bigram_scale_permille);
+            }
+            "--split-mod" => {
+                i += 1;
+                split_mod = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+            }
+            "--split-rem" => {
+                i += 1;
+                split_rem = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
             "--show-misses" => {
                 i += 1;
                 show_misses = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -81,7 +113,7 @@ fn parse_args() -> (String, LayoutId, String, usize) {
         eprintln!("--sentences <path> is required");
         std::process::exit(2);
     }
-    (sentences, layout, lexicon, show_misses)
+    (sentences, layout, lexicon, show_misses, params, split_mod, split_rem)
 }
 
 /// word -> (best score, syllable-id reading), built by walking the whole trie
@@ -126,7 +158,7 @@ fn build_word_readings(lex: &StaticLexicon) -> HashMap<String, (i16, Vec<u16>)> 
 }
 
 fn main() {
-    let (sentences_path, layout, lexicon_path, show_misses) = parse_args();
+    let (sentences_path, layout, lexicon_path, show_misses, params, split_mod, split_rem) = parse_args();
     let started = Instant::now();
     let lex = Arc::new(
         StaticLexicon::from_file(&lexicon_path)
@@ -145,6 +177,7 @@ fn main() {
         .unwrap_or_else(|e| panic!("cannot read {sentences_path}: {e}"));
     let map = LayoutMap::new(layout);
     let mut engine = DecoderEngine::new(lex.clone(), layout);
+    engine.set_params(params);
 
     let mut total = 0usize;
     let mut hits = 0usize;
@@ -154,9 +187,15 @@ fn main() {
     let mut misses: Vec<(String, String)> = Vec::new();
     let eval_started = Instant::now();
 
+    let mut line_index = 0usize;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let keep = line_index % split_mod == split_rem % split_mod;
+        line_index += 1;
+        if !keep {
             continue;
         }
         let words: Vec<&str> = line.split_whitespace().collect();
