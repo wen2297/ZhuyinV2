@@ -1,5 +1,8 @@
 package com.zhuyinv2.ime.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -42,6 +45,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
@@ -51,6 +55,7 @@ import com.zhuyinv2.ime.prefs.ImePreferences
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.ThemeMode
 import com.zhuyinv2.ime.prefs.TouchCalibrator
+import com.zhuyinv2.ime.service.CrashLogStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,6 +74,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLogStore.install(this)
         enableEdgeToEdge()
         preferences = ImePreferences(this)
         personalLexiconFile = File(filesDir, DecoderSessionCoordinator.PERSONAL_LEXICON_FILE_NAME)
@@ -89,6 +95,9 @@ class MainActivity : ComponentActivity() {
             var statusMessage by remember { mutableStateOf<String?>(null) }
             var calibrationSamples by remember {
                 mutableIntStateOf(readCalibrationSampleCount(touchCalibrationFile))
+            }
+            var crashLogText by remember {
+                mutableStateOf(CrashLogStore.readLatest(this@MainActivity))
             }
 
             val exportLauncher = rememberLauncherForActivityResult(
@@ -126,6 +135,7 @@ class MainActivity : ComponentActivity() {
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         calibrationSamples = calibrationSamples,
+                        crashLogText = crashLogText,
                         statusMessage = statusMessage,
                         engineReady = engineReady,
                         onOpenImeSettings = {
@@ -158,6 +168,19 @@ class MainActivity : ComponentActivity() {
                         },
                         onImportPersonalLexicon = {
                             importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        onCopyCrashLog = {
+                            val log = crashLogText
+                            if (!log.isNullOrBlank()) {
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("ZhuyinV2 Crash Log", log))
+                                statusMessage = "已複製最近一次崩潰日誌至剪貼簿"
+                            }
+                        },
+                        onClearCrashLog = {
+                            CrashLogStore.clear(this@MainActivity)
+                            crashLogText = null
+                            statusMessage = "已清除本機崩潰日誌"
                         },
                         onRunBenchmark = { benchmarkCoordinator.runLatencySelfTest(settings.layout) },
                     )
@@ -231,6 +254,7 @@ private fun SettingsScreen(
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
     calibrationSamples: Int,
+    crashLogText: String?,
     statusMessage: String?,
     engineReady: Boolean,
     onOpenImeSettings: () -> Unit,
@@ -244,6 +268,8 @@ private fun SettingsScreen(
     onResetTouchCalibration: () -> Unit,
     onExportPersonalLexicon: () -> Unit,
     onImportPersonalLexicon: () -> Unit,
+    onCopyCrashLog: () -> Unit,
+    onClearCrashLog: () -> Unit,
     onRunBenchmark: suspend () -> LatencyBenchmarkResult?,
 ) {
     val scope = rememberCoroutineScope()
@@ -594,6 +620,48 @@ private fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                }
+            }
+        }
+
+        // 8. Offline Local Crash Diagnostic Viewer (zero network, no typed text)
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "本機閃退診斷（完全離線）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (crashLogText.isNullOrBlank()) {
+                    Text(
+                        text = "無異常紀錄。若未來發生閃退，系統僅會在本機私有目錄記錄例外類別與堆疊（絕不含輸入文字）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    val previewLines = crashLogText.lines().take(12).joinToString("\n")
+                    Text(
+                        text = previewLines,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = onCopyCrashLog,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("複製崩潰日誌")
+                        }
+                        OutlinedButton(
+                            onClick = onClearCrashLog,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("清除紀錄")
+                        }
+                    }
                 }
             }
         }

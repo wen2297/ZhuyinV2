@@ -343,16 +343,28 @@ data class DecodeSnapshot(
                 val headArr = json.optJSONArray("headSyllables")
                 val headList = ArrayList<HeadSyllableOption>(headArr?.length() ?: 0)
                 if (headArr != null) {
+                    val seenHeadKeys = HashSet<Long>(headArr.length())
                     for (i in 0 until headArr.length()) {
                         val hObj = headArr.getJSONObject(i)
-                        headList.add(
-                            HeadSyllableOption(
-                                syllableId = hObj.optInt("id", 0),
-                                text = hObj.optString("text", ""),
-                                endToken = hObj.optInt("endToken", 1),
-                                selected = hObj.optBoolean("selected", false),
+                        val sid = when {
+                            hObj.has("sid") -> hObj.optInt("sid", 0)
+                            else -> hObj.optInt("id", 0)
+                        }
+                        val endTok = when {
+                            hObj.has("end") -> hObj.optInt("end", 1)
+                            else -> hObj.optInt("endToken", 1)
+                        }
+                        val dedupKey = (sid.toLong() shl 32) or (endTok.toLong() and 0xFFFF_FFFFL)
+                        if (seenHeadKeys.add(dedupKey)) {
+                            headList.add(
+                                HeadSyllableOption(
+                                    syllableId = sid,
+                                    text = hObj.optString("text", ""),
+                                    endToken = endTok,
+                                    selected = hObj.optBoolean("selected", false),
+                                )
                             )
-                        )
+                        }
                     }
                 }
                 DecodeSnapshot(

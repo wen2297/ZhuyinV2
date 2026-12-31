@@ -11,6 +11,14 @@
 -keep public class com.zhuyinv2.ime.service.ZhuyinV2InputMethodService { *; }
 -keep public class com.zhuyinv2.ime.ui.MainActivity { *; }
 -keep public class com.zhuyinv2.ime.service.KeyboardViewLifecycleOwner { *; }
+-keep public class com.zhuyinv2.ime.service.CrashLogStore { *; }
+
+# Protect Layer 2 bridge & prefs models from overly aggressive R8 optimization
+-keep class com.zhuyinv2.ime.bridge.** { *; }
+-keep class com.zhuyinv2.ime.prefs.** { *; }
+
+# Keep readable line numbers for offline local crash diagnostics (last_crash.txt)
+-keepattributes SourceFile,LineNumberTable
 
 # Protect Kotlin coroutines & Compose runtime invariants
 -keepclassmembers class kotlinx.coroutines.** {

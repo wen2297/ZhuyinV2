@@ -620,3 +620,63 @@ fn test_keystroke_latency_benchmark_hard_budget() {
         l_avg / 1000.0
     );
 }
+
+#[test]
+fn test_consecutive_word_commits_nan_qu_and_json_schema() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+
+    // 1. Tap ㄇㄋㄜ ('7') — verify head_syllables & JSON keys "sid"/"end"
+    assert!(engine.push_fuzzy_key(b'7'));
+    let s1 = engine.snapshot(1, 36);
+    assert!(!s1.candidates.is_empty());
+    assert!(!s1.head_syllables.is_empty());
+    let json1 = crate::snapshot_to_json(&s1);
+    assert!(json1.contains("\"sid\":"));
+    assert!(json1.contains("\"end\":"));
+
+    // Type ㄋㄢ ('7','3') and commit "南"
+    assert!(engine.push_fuzzy_key(b'3'));
+    let s_nan = engine.snapshot(2, 36);
+    assert!(s_nan.head_syllables.len() >= 2);
+    let unique_keys: std::collections::HashSet<(u16, usize)> = s_nan
+        .head_syllables
+        .iter()
+        .map(|h| (h.syllable_id, h.end_token))
+        .collect();
+    assert_eq!(unique_keys.len(), s_nan.head_syllables.len());
+    engine.commit_candidate("南", 2);
+    assert_eq!(engine.token_count(), 0);
+    engine.set_left_context("南");
+
+    // 2. Immediately type ㄑㄩ ('5','v') with 3-byte UTF-8 left_context="南" and commit "區"
+    assert!(engine.push_fuzzy_key(b'5'));
+    assert!(engine.push_fuzzy_key(b'v'));
+    let s_qu = engine.snapshot(3, 36);
+    assert!(!s_qu.candidates.is_empty());
+    let json_qu = crate::snapshot_to_json(&s_qu);
+    assert!(json_qu.contains("\"headSyllables\":["));
+    engine.commit_candidate("區", 2);
+    assert_eq!(engine.token_count(), 0);
+    engine.set_left_context("南區");
+
+    // 3. Commit 3rd and 4th words ("台", "北") and test long multi-byte left_context truncation
+    assert!(engine.push_fuzzy_key(b'4'));
+    assert!(engine.push_fuzzy_key(b'2'));
+    let _ = engine.snapshot(4, 36);
+    engine.commit_candidate("台", 2);
+    engine.set_left_context(&"南區台北台灣大學".repeat(12));
+
+    assert!(engine.push_fuzzy_key(b'1'));
+    assert!(engine.push_fuzzy_key(b'5'));
+    let s_bei = engine.snapshot(5, 36);
+    assert!(!s_bei.candidates.is_empty());
+    engine.commit_candidate("北", 2);
+
+    // 4. Personal lexicon export/import round-trip must succeed cleanly
+    let exported = engine.export_personal_json();
+    assert!(exported.contains("南"));
+    assert!(exported.contains("區"));
+    assert!(engine.import_personal_json(&exported, true).is_ok());
+}
+

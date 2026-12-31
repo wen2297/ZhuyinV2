@@ -356,7 +356,9 @@ impl<'a> JsonReader<'a> {
                 // Consume full UTF-8 char
                 let rest = std::str::from_utf8(&self.bytes[self.pos..])
                     .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                let ch = rest.chars().next().unwrap();
+                let Some(ch) = rest.chars().next() else {
+                    return Err("unexpected EOF in JSON string".to_string());
+                };
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }

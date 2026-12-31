@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -920,10 +919,10 @@ private fun LingxiHeadSyllableSidebar(
         verticalArrangement = Arrangement.spacedBy(4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        items(
+        itemsIndexed(
             items = options,
-            key = { opt -> "${opt.syllableId}_${opt.endToken}" },
-        ) { opt ->
+            key = { idx, opt -> "${idx}_${opt.syllableId}_${opt.endToken}" },
+        ) { _, opt ->
             val currentOpt by rememberUpdatedState(opt)
             val currentSelect by rememberUpdatedState(onSelectOption)
             Box(

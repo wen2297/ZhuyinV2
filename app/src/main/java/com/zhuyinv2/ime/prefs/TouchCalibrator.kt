@@ -45,11 +45,13 @@ class TouchCalibrator {
      * Zero-allocation O(1) X coordinate adjustment for hot-path touch-down handling.
      */
     fun adjustX(bucket: Int, rawX: Float, keyWidth: Float): Float {
+        if (!rawX.isFinite() || !keyWidth.isFinite() || keyWidth <= 0f) return rawX
         val b = bucket.coerceIn(0, BUCKET_COUNT - 1)
         val dxN = if (counts[b] < MIN_SAMPLES_TO_ACTIVATE) {
             0f
         } else {
-            meanDx[b].coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION)
+            val v = meanDx[b]
+            if (v.isFinite()) v.coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) else 0f
         }
         return rawX - dxN * keyWidth
     }
@@ -58,11 +60,13 @@ class TouchCalibrator {
      * Zero-allocation O(1) Y coordinate adjustment for hot-path touch-down handling.
      */
     fun adjustY(bucket: Int, rawY: Float, keyHeight: Float): Float {
+        if (!rawY.isFinite() || !keyHeight.isFinite() || keyHeight <= 0f) return rawY
         val b = bucket.coerceIn(0, BUCKET_COUNT - 1)
         val dyN = if (counts[b] < MIN_SAMPLES_TO_ACTIVATE) {
             0f
         } else {
-            meanDy[b].coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION)
+            val v = meanDy[b]
+            if (v.isFinite()) v.coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) else 0f
         }
         return rawY - dyN * keyHeight
     }

@@ -177,4 +177,47 @@ class CandidateCommitControllerTest {
 
         coordinator.close()
     }
+
+    @Test
+    fun consecutiveFourWordCommitWithLeftContextAndSidebarTransition() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+        val sink = RecordingEditorSink()
+        val controller = CandidateCommitController(coordinator, sink)
+
+        // 1st word: "南" (sidebar appears then disappears on commit)
+        coordinator.pushFuzzyKey('7')
+        advanceUntilIdle()
+        assertTrue(coordinator.keycapVisualState.value.headSyllables.isNotEmpty())
+        controller.onCandidateSelected(CandidateItem("南", "ㄋㄢˊ", 1, true))
+        coordinator.setLeftContext("南")
+        advanceUntilIdle()
+        assertTrue(coordinator.keycapVisualState.value.headSyllables.isEmpty())
+
+        // 2nd word: "區" (with 3-byte UTF-8 left context "南")
+        coordinator.pushFuzzyKey('5')
+        advanceUntilIdle()
+        controller.onCandidateSelected(CandidateItem("區", "ㄑㄩ", 1, true))
+        coordinator.setLeftContext("南區")
+        advanceUntilIdle()
+
+        // 3rd & 4th words: "台", "北"
+        coordinator.pushFuzzyKey('4')
+        advanceUntilIdle()
+        controller.onCandidateSelected(CandidateItem("台", "ㄊㄞˊ", 1, true))
+        coordinator.setLeftContext("南區台")
+        advanceUntilIdle()
+
+        coordinator.pushFuzzyKey('1')
+        advanceUntilIdle()
+        controller.onCandidateSelected(CandidateItem("北", "ㄅㄟˇ", 1, true))
+        advanceUntilIdle()
+
+        assertEquals(listOf("南", "區", "台", "北"), sink.committedTexts)
+        assertEquals(0, coordinator.snapshot.value.tokenCount)
+        assertTrue(coordinator.keycapVisualState.value.headSyllables.isEmpty())
+
+        coordinator.close()
+    }
 }

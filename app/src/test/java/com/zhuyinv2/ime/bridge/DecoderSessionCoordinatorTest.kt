@@ -289,8 +289,9 @@ class DecoderSessionCoordinatorTest {
                 {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","start":0,"end":6,"locked":true}
               ],
               "headSyllables": [
-                {"id":312,"text":"ㄊㄞ","endToken":2,"selected":true},
-                {"id":313,"text":"ㄆㄞ","endToken":2,"selected":false}
+                {"sid":312,"text":"ㄊㄞ","end":2,"selected":true},
+                {"sid":313,"text":"ㄆㄞ","end":2,"selected":false},
+                {"sid":313,"text":"ㄆㄞ","end":2,"selected":false}
               ],
               "candidates": [
                 {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","consumed":6,"full":true,"correction":false},
@@ -306,8 +307,12 @@ class DecoderSessionCoordinatorTest {
         assertEquals(1, snap.segments.size)
         assertTrue(snap.segments[0].locked)
         assertEquals(2, snap.headSyllables.size)
+        assertEquals(312, snap.headSyllables[0].syllableId)
         assertEquals("ㄊㄞ", snap.headSyllables[0].text)
+        assertEquals(2, snap.headSyllables[0].endToken)
         assertTrue(snap.headSyllables[0].selected)
+        assertEquals(313, snap.headSyllables[1].syllableId)
+        assertEquals(2, snap.headSyllables[1].endToken)
         assertEquals(2, snap.candidates.size)
         assertFalse(snap.candidates[0].isCorrection)
         assertTrue(snap.candidates[1].isCorrection)

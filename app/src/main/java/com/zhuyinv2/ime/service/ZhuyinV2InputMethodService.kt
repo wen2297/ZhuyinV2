@@ -81,6 +81,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLogStore.install(this)
         lifecycleOwner.onCreate()
         preferences = ImePreferences(this)
         personalLexiconFile = File(filesDir, DecoderSessionCoordinator.PERSONAL_LEXICON_FILE_NAME)
