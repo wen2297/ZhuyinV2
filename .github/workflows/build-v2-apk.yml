@@ -110,10 +110,39 @@ jobs:
             echo "RELEASE_KEY_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
           fi
 
-      - name: Run Android unit tests, Lint, and assembleRelease (R8 enabled)
+      - name: Run Android unit tests (testDebugUnitTest)
+        shell: bash
         run: |
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+          if ! ./gradlew testDebugUnitTest --no-daemon --stacktrace > /tmp/gradle-test.log 2>&1; then
+            tail -n 80 /tmp/gradle-test.log
+            ERR_MSG=$(grep -E "(FAILED|Exception|Error:|e: file:|AssertionError|Execution failed)" /tmp/gradle-test.log | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=testDebugUnitTest failed::${ERR_MSG:-See logs}"
+            exit 1
+          fi
+          tail -n 30 /tmp/gradle-test.log
+
+      - name: Run Android Lint (lintDebug)
+        shell: bash
+        run: |
+          if ! ./gradlew lintDebug --no-daemon > /tmp/gradle-lint.log 2>&1; then
+            tail -n 80 /tmp/gradle-lint.log
+            ERR_MSG=$(grep -E "(Error:|errors,|Execution failed)" /tmp/gradle-lint.log | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=lintDebug failed::${ERR_MSG:-See logs}"
+            exit 1
+          fi
+          tail -n 30 /tmp/gradle-lint.log
+
+      - name: Assemble Release APK (R8 enabled)
+        shell: bash
+        run: |
+          if ! ./gradlew assembleRelease --no-daemon --stacktrace > /tmp/gradle-release.log 2>&1; then
+            tail -n 80 /tmp/gradle-release.log
+            ERR_MSG=$(grep -E "(Error:|Exception|e: file:|Missing class|Execution failed)" /tmp/gradle-release.log | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=assembleRelease failed::${ERR_MSG:-See logs}"
+            exit 1
+          fi
+          tail -n 30 /tmp/gradle-release.log
 
       - name: Stage APK and verify Zero-Internet Privacy Redline
         run: |
