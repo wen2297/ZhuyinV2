@@ -21,6 +21,8 @@ internal class FakeDecoderBackend : DecoderBackend {
     val callLog = mutableListOf<String>()
     var forceStaleSessionId: Long? = null
     var activeTokenCount: Int = 0
+    var snapshotDecodeCount: Int = 0
+    var mutateOnlyCount: Int = 0
     var remainingAfterPartialCommit: DecodeSnapshot? = null
 
     override fun initFromFd(fd: Int, offset: Long, length: Long, layoutId: Int): Boolean = true
@@ -41,7 +43,17 @@ internal class FakeDecoderBackend : DecoderBackend {
         callLog.add("ctx:$text")
     }
 
+    override fun mutateOnly(op: Int, arg: Int) {
+        mutateOnlyCount++
+        when (op) {
+            0 -> { callLog.add("key:${arg.toChar()}:mutate"); activeTokenCount += 1 }
+            1 -> { callLog.add("exact:$arg:mutate"); activeTokenCount += 1 }
+            4 -> activeTokenCount = (activeTokenCount - 1).coerceAtLeast(0)
+        }
+    }
+
     override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot {
+        snapshotDecodeCount++
         val ch = keyByte.toChar()
         callLog.add("key:$ch:sid=$sessionId")
         activeTokenCount += 1
@@ -205,6 +217,21 @@ class DecoderSessionCoordinatorTest {
         assertEquals(1, callbackCount)
         assertEquals(3L, coordinator.snapshot.value.sessionId)
 
+        coordinator.close()
+    }
+
+    @Test
+    fun burstCoalescesToSingleDecode() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+        var callbacks = 0
+        repeat(5) { coordinator.pushFuzzyKey('2') { callbacks++ } }
+        advanceUntilIdle()
+        assertEquals(4, fake.mutateOnlyCount)
+        assertEquals(1, fake.snapshotDecodeCount)
+        assertEquals(1, callbacks)
+        assertEquals(5, coordinator.snapshot.value.tokenCount)
         coordinator.close()
     }
 

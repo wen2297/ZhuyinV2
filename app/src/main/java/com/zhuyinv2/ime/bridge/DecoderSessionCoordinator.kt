@@ -53,6 +53,77 @@ class DecoderSessionCoordinator(
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val latestSessionId = AtomicLong(0L)
 
+    // Burst coalescing: speculative key ops queue here; the drain loop applies
+    // all-but-last as mutate-only (no snapshot decode) and decodes once for the
+    // final state. Non-speculative actions share the queue as barriers so
+    // ordering vs keystrokes is preserved exactly.
+    private sealed interface QueuedOp {
+        class Speculative(
+            val sid: Long,
+            val op: Int,
+            val arg: Int,
+            val stage: LatencyRecorder.Stage,
+            val decode: (Long) -> DecodeSnapshot?,
+            val onResult: ((DecodeSnapshot) -> Unit)?,
+        ) : QueuedOp
+        class Action(val block: suspend () -> Unit) : QueuedOp
+    }
+    private val opQueue = ArrayDeque<QueuedOp>()
+    private var draining = false
+
+    private fun submit(op: QueuedOp) {
+        val startDrain = synchronized(opQueue) {
+            opQueue.addLast(op)
+            if (draining) false else { draining = true; true }
+        }
+        if (startDrain) {
+            scope.launch {
+                while (true) {
+                    val batch = synchronized(opQueue) {
+                        val first = opQueue.removeFirstOrNull()
+                        if (first == null) {
+                            draining = false
+                            null
+                        } else if (first is QueuedOp.Speculative) {
+                            val group = mutableListOf(first)
+                            while ((opQueue.firstOrNull() as? QueuedOp.Speculative) != null) {
+                                group.add(opQueue.removeFirst() as QueuedOp.Speculative)
+                            }
+                            group
+                        } else {
+                            listOf(first)
+                        }
+                    } ?: break
+                    val first = batch.first()
+                    if (first is QueuedOp.Action) {
+                        first.block()
+                    } else {
+                        @Suppress("UNCHECKED_CAST")
+                        val group = batch as List<QueuedOp.Speculative>
+                        val t0 = System.nanoTime()
+                        for (i in 0 until group.size - 1) {
+                            backend.mutateOnly(group[i].op, group[i].arg)
+                        }
+                        val last = group.last()
+                        val snap = last.decode(last.sid)
+                        publishIfCurrent(last.sid, snap, t0, last.stage, last.onResult)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun submitSpeculative(
+        op: Int,
+        arg: Int,
+        stage: LatencyRecorder.Stage,
+        decode: (Long) -> DecodeSnapshot?,
+        onResult: ((DecodeSnapshot) -> Unit)?,
+    ) {
+        val sid = latestSessionId.incrementAndGet()
+        submit(QueuedOp.Speculative(sid, op, arg, stage, decode, onResult))
+    }
+
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized: StateFlow<Boolean> = _isInitialized.asStateFlow()
 
@@ -81,7 +152,7 @@ class DecoderSessionCoordinator(
         initialLayout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
         personalLexiconFile: File? = null,
     ) {
-        scope.launch {
+        submit(QueuedOp.Action {
             val startupT0 = System.nanoTime()
             val ok = runCatching {
                 assets.openFd(assetName).use { afd ->
@@ -109,7 +180,7 @@ class DecoderSessionCoordinator(
             }
             if (ok) LatencyRecorder.recordNs(LatencyRecorder.Stage.STARTUP, startupT0)
             _isInitialized.value = ok
-        }
+        })
     }
 
     suspend fun initializeFromPath(
@@ -123,69 +194,45 @@ class DecoderSessionCoordinator(
 
     fun setPrivateMode(enabled: Boolean) {
         _privateMode.value = enabled
-        scope.launch {
-            backend.setPrivateMode(enabled)
-        }
+        submit(QueuedOp.Action { backend.setPrivateMode(enabled) })
     }
 
     fun setLeftContext(text: String) {
-        scope.launch {
-            backend.setLeftContext(text)
-        }
+        submit(QueuedOp.Action { backend.setLeftContext(text) })
     }
 
     fun setLayout(layout: KeyboardLayout, onResult: ((DecodeSnapshot) -> Unit)? = null) {
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.setLayout(layout.id, sid, topK)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.LAYOUT_SWITCH, onResult)
-        }
+        })
     }
 
     fun pushFuzzyKey(keyByte: Char, onResult: ((DecodeSnapshot) -> Unit)? = null) {
-        val sid = latestSessionId.incrementAndGet()
-        scope.launch {
-            val t0 = System.nanoTime()
-            val snap = backend.pushFuzzyKey(keyByte.code, sid, topK)
-            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
-        }
+        submitSpeculative(0, keyByte.code, LatencyRecorder.Stage.KEY_DECODE,
+            { sid -> backend.pushFuzzyKey(keyByte.code, sid, topK) }, onResult)
     }
 
     fun pushExactSymbol(symId: Int, onResult: ((DecodeSnapshot) -> Unit)? = null) {
-        val sid = latestSessionId.incrementAndGet()
-        scope.launch {
-            val t0 = System.nanoTime()
-            val snap = backend.pushExactSymbol(symId, sid, topK)
-            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
-        }
+        submitSpeculative(1, symId, LatencyRecorder.Stage.KEY_DECODE,
+            { sid -> backend.pushExactSymbol(symId, sid, topK) }, onResult)
     }
 
     fun cycleTone(onResult: ((DecodeSnapshot) -> Unit)? = null) {
-        val sid = latestSessionId.incrementAndGet()
-        scope.launch {
-            val t0 = System.nanoTime()
-            val snap = backend.cycleTone(sid, topK)
-            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.TONE_DECODE, onResult)
-        }
+        submitSpeculative(3, 0, LatencyRecorder.Stage.TONE_DECODE,
+            { sid -> backend.cycleTone(sid, topK) }, onResult)
     }
 
     fun pushTone(tone: Int, onResult: ((DecodeSnapshot) -> Unit)? = null) {
-        val sid = latestSessionId.incrementAndGet()
-        scope.launch {
-            val t0 = System.nanoTime()
-            val snap = backend.pushTone(tone, sid, topK)
-            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.TONE_DECODE, onResult)
-        }
+        submitSpeculative(2, tone, LatencyRecorder.Stage.TONE_DECODE,
+            { sid -> backend.pushTone(tone, sid, topK) }, onResult)
     }
 
     fun backspace(onResult: ((DecodeSnapshot) -> Unit)? = null) {
-        val sid = latestSessionId.incrementAndGet()
-        scope.launch {
-            val t0 = System.nanoTime()
-            val snap = backend.backspace(sid, topK)
-            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.BACKSPACE, onResult)
-        }
+        submitSpeculative(4, 0, LatencyRecorder.Stage.BACKSPACE,
+            { sid -> backend.backspace(sid, topK) }, onResult)
     }
 
     /**
@@ -198,7 +245,7 @@ class DecoderSessionCoordinator(
         onResult: ((DecodeSnapshot) -> Unit)? = null,
     ) {
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.commitCandidate(candidate.text, candidate.consumedTokens, sid, topK)
                 ?: DecodeSnapshot.EMPTY.copy(sessionId = sid, layoutId = _snapshot.value.layoutId)
@@ -209,7 +256,7 @@ class DecoderSessionCoordinator(
                 publishSnapshot(snap)
             }
             onResult?.invoke(snap)
-        }
+        })
     }
 
     fun setFocusSpan(
@@ -218,11 +265,11 @@ class DecoderSessionCoordinator(
         onResult: ((DecodeSnapshot) -> Unit)? = null,
     ) {
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.setFocusSpan(startToken, endToken, sid, topK)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
-        }
+        })
     }
 
     fun clearFocusSpan(onResult: ((DecodeSnapshot) -> Unit)? = null) {
@@ -237,11 +284,11 @@ class DecoderSessionCoordinator(
         onResult: ((DecodeSnapshot) -> Unit)? = null,
     ) {
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.lockSpan(startToken, endToken, text, reading, sid, topK)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
-        }
+        })
     }
 
     /**
@@ -253,11 +300,11 @@ class DecoderSessionCoordinator(
         onResult: ((DecodeSnapshot) -> Unit)? = null,
     ) {
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.lockHeadSyllable(syllableId, endToken, sid, topK)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
-        }
+        })
     }
 
     fun forgetCandidate(
@@ -266,21 +313,21 @@ class DecoderSessionCoordinator(
     ) {
         if (_privateMode.value) return
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.forgetCandidate(text, sid, topK)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
-        }
+        })
     }
 
     fun clear(onResult: ((DecodeSnapshot) -> Unit)? = null) {
         val sid = latestSessionId.incrementAndGet()
-        scope.launch {
+        submit(QueuedOp.Action {
             val t0 = System.nanoTime()
             val snap = backend.clear(sid, topK)
                 ?: DecodeSnapshot.EMPTY.copy(sessionId = sid, layoutId = _snapshot.value.layoutId)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.CLEAR, onResult)
-        }
+        })
     }
 
     /**
@@ -289,10 +336,9 @@ class DecoderSessionCoordinator(
      */
     fun flushPersonalLexiconAsync(targetFile: File) {
         if (_privateMode.value) return
-        scope.launch {
-            if (!backend.isReady) return@launch
-            val json = backend.exportPersonalJson() ?: return@launch
-            ioScope.launch {
+        submit(QueuedOp.Action {
+            val json = if (backend.isReady) backend.exportPersonalJson() else null
+            if (json != null) ioScope.launch {
                 runCatching {
                     targetFile.parentFile?.mkdirs()
                     val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
@@ -300,7 +346,7 @@ class DecoderSessionCoordinator(
                     tmp.renameTo(targetFile)
                 }
             }
-        }
+        })
     }
 
     /**
@@ -311,11 +357,11 @@ class DecoderSessionCoordinator(
             val json = runCatching {
                 if (sourceFile.exists()) sourceFile.readText(Charsets.UTF_8) else null
             }.getOrNull() ?: return@launch
-            scope.launch {
+            submit(QueuedOp.Action {
                 if (backend.isReady) {
                     backend.importPersonalJson(json, replace = true)
                 }
-            }
+            })
         }
     }
 
@@ -412,14 +458,12 @@ class DecoderSessionCoordinator(
     fun currentSessionId(): Long = latestSessionId.get()
 
     override fun close() {
-        val closer = scope.launch {
+        submit(QueuedOp.Action {
             backend.close()
-        }
-        closer.invokeOnCompletion {
-            scope.cancel()
             ioScope.cancel()
             ownedDispatcher?.close()
-        }
+            scope.cancel()
+        })
     }
 
     companion object {

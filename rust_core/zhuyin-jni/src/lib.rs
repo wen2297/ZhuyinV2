@@ -483,3 +483,30 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeIs
     }))
     .unwrap_or(JNI_FALSE)
 }
+
+/// Mutate-only key op for burst coalescing: advance decoder state without
+/// paying for a snapshot decode whose result would be dropped as stale.
+/// op: 0=fuzzy key, 1=exact symbol, 2=tone, 3=cycle tone, 4=backspace.
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeMutateOnly<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    op: jint,
+    arg: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        match op {
+            0 => { h.engine.push_fuzzy_key((arg & 0xFF) as u8); }
+            1 => { h.engine.push_exact_symbol((arg & 0xFF) as u8); }
+            2 => { let _ = h.engine.push_tone((arg & 0xFF) as u8); }
+            3 => { let _ = h.engine.cycle_tone(); }
+            4 => { let _ = h.engine.pop_token(); }
+            _ => {}
+        }
+    }));
+}

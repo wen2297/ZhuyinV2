@@ -37,6 +37,18 @@ interface DecoderBackend {
     fun importPersonalJson(json: String, replace: Boolean): Int
     fun clear(sessionId: Long, topK: Int): DecodeSnapshot?
     fun close()
+
+    /** Advance state without decoding a snapshot (burst coalescing).
+     *  op: 0=fuzzy, 1=exact, 2=tone, 3=cycle tone, 4=backspace. */
+    fun mutateOnly(op: Int, arg: Int) {
+        when (op) {
+            0 -> pushFuzzyKey(arg, 0L, 4)
+            1 -> pushExactSymbol(arg, 0L, 4)
+            2 -> pushTone(arg, 0L, 4)
+            3 -> cycleTone(0L, 4)
+            4 -> backspace(0L, 4)
+        }
+    }
 }
 
 /**
@@ -142,6 +154,9 @@ object NativeDecoderBridge {
 
     @JvmStatic
     external fun nativeClear(handle: Long, sessionId: Long, topK: Int): ByteArray?
+
+    @JvmStatic
+    external fun nativeMutateOnly(handle: Long, op: Int, arg: Int)
 
     @JvmStatic
     external fun nativeIsLoaded(handle: Long): Boolean
@@ -323,6 +338,10 @@ class JniDecoderBackend : DecoderBackend {
         return DecodeSnapshot.fromUtf8Json(
             NativeDecoderBridge.nativeClear(handle, sessionId, topK)
         )
+    }
+
+    override fun mutateOnly(op: Int, arg: Int) {
+        if (handle != 0L) NativeDecoderBridge.nativeMutateOnly(handle, op, arg)
     }
 
     override fun close() {
