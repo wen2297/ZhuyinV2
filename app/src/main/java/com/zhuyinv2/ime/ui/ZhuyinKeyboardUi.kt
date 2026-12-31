@@ -11,13 +11,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
@@ -36,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,16 +45,23 @@ import com.zhuyinv2.ime.bridge.KeySpec
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import kotlin.math.hypot
 
+private const val LEFT_GRID_GROUP_WEIGHT = 3f
+private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.25f
+
 /**
  * Layer 1 Lingxi-style minimalist clean nine-grid Zhuyin keyboard UI.
  *
  * Design highlights:
- * - Single-line primary Bopomofo reading bar (never expands a 2-row wall).
+ * - Idle state collapses top reading bar to 0dp (no static title bar); single-line
+ *   primary Bopomofo reading bar appears only while composing.
  * - Crisp thin vertical hairline dividers in LazyRow candidate bar (4–5 candidates visible).
+ * - Unified 4-column grid alignment across all 4 rows (left 3 columns 1f each, right action column 1.25f).
  * - 100% full visual keycaps with configurable 0–20% invisible hitbox inset (default 5%)
  *   and touch-up anti-slip hysteresis.
  * - Real-time Phonological Dimming on individual Bopomofo symbols (keys never lock or move).
  * - Side tone key labeled 「一 / 二 / 三 / 四 / 輕」 with illegal-tone skipping.
+ * - Single authoritative bottom inset padding from ViewCompat WindowInsetsCompat listener
+ *   applied AFTER root background so background extends behind system gesture bar cleanly.
  */
 @Composable
 fun ZhuyinKeyboardRoot(
@@ -64,6 +69,7 @@ fun ZhuyinKeyboardRoot(
     hitboxInsetPercent: Int,
     snapshot: DecodeSnapshot,
     isPrivateMode: Boolean,
+    navBarBottomPx: Int,
     onFuzzyKey: (Char) -> Unit,
     onExactSymbol: (Int) -> Unit,
     onCycleTone: () -> Unit,
@@ -73,38 +79,40 @@ fun ZhuyinKeyboardRoot(
     onCommitPrimaryOrSpace: () -> Unit,
     onEnter: () -> Unit,
     onPunctuation: (String) -> Unit,
-    onSwitchIme: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
-    val navPadding = WindowInsets.navigationBars.asPaddingValues()
+    val density = LocalDensity.current
+    val bottomPadding = with(density) { navBarBottomPx.coerceAtLeast(0).toDp() } + 6.dp
     var exactPickerKey by remember(layout) { mutableStateOf<KeySpec?>(null) }
+
+    val isComposing = snapshot.tokenCount > 0 || snapshot.composingReading.isNotEmpty()
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.boardBackground)
-            .padding(bottom = navPadding.calculateBottomPadding()),
+            .padding(bottom = bottomPadding),
     ) {
-        // 1. Single-line clean primary reading strip (strictly maxLines = 1)
-        SingleLineReadingBar(
-            reading = snapshot.composingReading,
-            isPrivateMode = isPrivateMode,
-            hasTokens = snapshot.tokenCount > 0,
-            onClear = {
-                exactPickerKey = null
-                onClearComposing()
-            },
-        )
+        // 1. Single-line primary reading bar: strictly collapsed (0dp) when idle, shown only while composing
+        if (isComposing) {
+            SingleLineReadingBar(
+                reading = snapshot.composingReading,
+                isPrivateMode = isPrivateMode,
+                hasTokens = snapshot.tokenCount > 0,
+                onClear = {
+                    exactPickerKey = null
+                    onClearComposing()
+                },
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.75.dp)
+                    .background(palette.hairlineDivider)
+            )
+        }
 
-        // Hairline separator
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.75.dp)
-                .background(palette.hairlineDivider)
-        )
-
-        // 2. Candidate bar (LazyRow with crisp thin vertical dividers, 4–5 items visible)
+        // 2. Candidate / quick-punctuation strip (LazyRow with crisp thin vertical dividers)
         if (exactPickerKey != null) {
             ExactSymbolPickerStrip(
                 keySpec = exactPickerKey!!,
@@ -133,176 +141,52 @@ fun ZhuyinKeyboardRoot(
                 .background(palette.hairlineDivider)
         )
 
-        // 3. Nine-grid main area + side tone & control column
+        // 3. Unified 4-row x 4-column keyboard grid
+        // Left 3 columns share weight 3f (1f each); right action column is fixed at 1.25f on every row.
         val keyGap = 6.dp
         val insetFraction = (hitboxInsetPercent.coerceIn(0, 20)) / 100f
 
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(256.dp)
                 .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(keyGap),
+            verticalArrangement = Arrangement.spacedBy(keyGap),
         ) {
-            // Left 3-column 9-grid + bottom extra row (weight 3.2)
-            Column(
+            // Row 1: gridKeys[0..2] + Backspace
+            Row(
                 modifier = Modifier
-                    .weight(3.2f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(keyGap),
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
             ) {
-                for (rowIdx in 0 until 3) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(keyGap),
-                    ) {
-                        for (colIdx in 0 until 3) {
-                            val spec = layout.gridKeys[rowIdx * 3 + colIdx]
-                            NineGridKeyCap(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight(),
-                                keySpec = spec,
-                                dimmingMask = snapshot.dimmingMask,
-                                insetFraction = insetFraction,
-                                onTap = {
-                                    exactPickerKey = null
-                                    onFuzzyKey(spec.keyByte)
-                                },
-                                onLongPress = { exactPickerKey = spec },
-                            )
-                        }
-                    }
-                }
-
-                // Bottom row tailored to Daqian11 (0, v, Space), Nokia10 (0, Space), Orthogonal9 (Punct, Space)
                 Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(0.92f),
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
                     horizontalArrangement = Arrangement.spacedBy(keyGap),
                 ) {
-                    ActionKeyCap(
-                        modifier = Modifier
-                            .weight(0.65f)
-                            .fillMaxHeight(),
-                        label = "🌐",
-                        backgroundColor = palette.keyActionSurface,
-                        textColor = palette.textPrimary,
-                        insetFraction = insetFraction,
-                        onTap = onSwitchIme,
-                    )
-
-                    when (layout.extraBottomKeys.size) {
-                        2 -> {
-                            // Daqian 11-key: `0` (ㄈㄌㄝ) and `v` (ㄖㄥㄩ) + compact Space
-                            val k0 = layout.extraBottomKeys[0]
-                            val kv = layout.extraBottomKeys[1]
-                            NineGridKeyCap(
-                                modifier = Modifier
-                                    .weight(1.05f)
-                                    .fillMaxHeight(),
-                                keySpec = k0,
-                                dimmingMask = snapshot.dimmingMask,
-                                insetFraction = insetFraction,
-                                onTap = {
-                                    exactPickerKey = null
-                                    onFuzzyKey(k0.keyByte)
-                                },
-                                onLongPress = { exactPickerKey = k0 },
-                            )
-                            NineGridKeyCap(
-                                modifier = Modifier
-                                    .weight(1.05f)
-                                    .fillMaxHeight(),
-                                keySpec = kv,
-                                dimmingMask = snapshot.dimmingMask,
-                                insetFraction = insetFraction,
-                                onTap = {
-                                    exactPickerKey = null
-                                    onFuzzyKey(kv.keyByte)
-                                },
-                                onLongPress = { exactPickerKey = kv },
-                            )
-                            ActionKeyCap(
-                                modifier = Modifier
-                                    .weight(0.85f)
-                                    .fillMaxHeight(),
-                                label = if (snapshot.tokenCount > 0) "選字" else "空白",
-                                backgroundColor = palette.keyActionSurface,
-                                textColor = palette.textPrimary,
-                                insetFraction = insetFraction,
-                                onTap = onCommitPrimaryOrSpace,
-                            )
-                        }
-                        1 -> {
-                            // Nokia 10-key: `0` (ㄢㄣㄤㄥㄦ) + generous Space
-                            val k0 = layout.extraBottomKeys[0]
-                            NineGridKeyCap(
-                                modifier = Modifier
-                                    .weight(1.35f)
-                                    .fillMaxHeight(),
-                                keySpec = k0,
-                                dimmingMask = snapshot.dimmingMask,
-                                insetFraction = insetFraction,
-                                onTap = {
-                                    exactPickerKey = null
-                                    onFuzzyKey(k0.keyByte)
-                                },
-                                onLongPress = { exactPickerKey = k0 },
-                            )
-                            ActionKeyCap(
-                                modifier = Modifier
-                                    .weight(1.6f)
-                                    .fillMaxHeight(),
-                                label = if (snapshot.tokenCount > 0) "確認" else "空白",
-                                backgroundColor = palette.keyActionSurface,
-                                textColor = palette.textPrimary,
-                                insetFraction = insetFraction,
-                                onTap = onCommitPrimaryOrSpace,
-                            )
-                        }
-                        else -> {
-                            // Orthogonal 9-key: punctuation + wide Space
-                            ActionKeyCap(
-                                modifier = Modifier
-                                    .weight(0.95f)
-                                    .fillMaxHeight(),
-                                label = "，。",
-                                backgroundColor = palette.keyActionSurface,
-                                textColor = palette.textPrimary,
-                                insetFraction = insetFraction,
-                                onTap = { onPunctuation("，") },
-                                onLongPress = { onPunctuation("。") },
-                            )
-                            ActionKeyCap(
-                                modifier = Modifier
-                                    .weight(2.0f)
-                                    .fillMaxHeight(),
-                                label = if (snapshot.tokenCount > 0) "確認" else "空白",
-                                backgroundColor = palette.keyActionSurface,
-                                textColor = palette.textPrimary,
-                                insetFraction = insetFraction,
-                                onTap = onCommitPrimaryOrSpace,
-                            )
-                        }
+                    for (colIdx in 0 until 3) {
+                        val spec = layout.gridKeys[colIdx]
+                        NineGridKeyCap(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            keySpec = spec,
+                            dimmingMask = snapshot.dimmingMask,
+                            insetFraction = insetFraction,
+                            onTap = {
+                                exactPickerKey = null
+                                onFuzzyKey(spec.keyByte)
+                            },
+                            onLongPress = { exactPickerKey = spec },
+                        )
                     }
                 }
-            }
-
-            // Right side column: Backspace, Tone (一/二/三/四/輕), Punct/Clear, Enter
-            Column(
-                modifier = Modifier
-                    .weight(1.05f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(keyGap),
-            ) {
                 ActionKeyCap(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
                     label = "⌫",
                     fontSizeSp = 20f,
                     backgroundColor = palette.keyActionSurface,
@@ -317,11 +201,42 @@ fun ZhuyinKeyboardRoot(
                         onClearComposing()
                     },
                 )
+            }
 
+            // Row 2: gridKeys[3..5] + Side Tone key (一 / 二 / 三 / 四 / 輕)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                ) {
+                    for (colIdx in 3 until 6) {
+                        val spec = layout.gridKeys[colIdx]
+                        NineGridKeyCap(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            keySpec = spec,
+                            dimmingMask = snapshot.dimmingMask,
+                            insetFraction = insetFraction,
+                            onTap = {
+                                exactPickerKey = null
+                                onFuzzyKey(spec.keyByte)
+                            },
+                            onLongPress = { exactPickerKey = spec },
+                        )
+                    }
+                }
                 SideToneKeyCap(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1.25f),
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
                     activeTone = snapshot.activeTone,
                     validTonesMask = snapshot.validTonesMask,
                     hasTokens = snapshot.tokenCount > 0,
@@ -331,32 +246,163 @@ fun ZhuyinKeyboardRoot(
                         onCycleTone()
                     },
                 )
+            }
 
+            // Row 3: gridKeys[6..8] + Contextual key (composing: 清空 / idle: 。)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                ) {
+                    for (colIdx in 6 until 9) {
+                        val spec = layout.gridKeys[colIdx]
+                        NineGridKeyCap(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            keySpec = spec,
+                            dimmingMask = snapshot.dimmingMask,
+                            insetFraction = insetFraction,
+                            onTap = {
+                                exactPickerKey = null
+                                onFuzzyKey(spec.keyByte)
+                            },
+                            onLongPress = { exactPickerKey = spec },
+                        )
+                    }
+                }
                 ActionKeyCap(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(0.75f),
-                    label = if (snapshot.tokenCount > 0) "清除" else "，",
-                    fontSizeSp = 15f,
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
+                    label = if (snapshot.tokenCount > 0) "清空" else "。",
+                    fontSizeSp = if (snapshot.tokenCount > 0) 15f else 19f,
                     backgroundColor = palette.keyActionSurface,
-                    textColor = palette.textSecondary,
+                    textColor = if (snapshot.tokenCount > 0) palette.textSecondary else palette.textPrimary,
                     insetFraction = insetFraction,
                     onTap = {
                         if (snapshot.tokenCount > 0) {
                             exactPickerKey = null
                             onClearComposing()
                         } else {
-                            onPunctuation("，")
+                            onPunctuation("。")
                         }
                     },
                 )
+            }
 
+            // Row 4: Strictly aligned 4-column bottom row (no duplicate 🌐 key) + Enter (↵ / 送出)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                ) {
+                    when (layout.extraBottomKeys.size) {
+                        2 -> {
+                            // Daqian 11-key: Col 1 (1f) ㄈㄌㄝ | Col 2 (1f) ㄖㄥㄩ | Col 3 (1f) 空白
+                            val k0 = layout.extraBottomKeys[0]
+                            val kv = layout.extraBottomKeys[1]
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = k0,
+                                dimmingMask = snapshot.dimmingMask,
+                                insetFraction = insetFraction,
+                                onTap = {
+                                    exactPickerKey = null
+                                    onFuzzyKey(k0.keyByte)
+                                },
+                                onLongPress = { exactPickerKey = k0 },
+                            )
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = kv,
+                                dimmingMask = snapshot.dimmingMask,
+                                insetFraction = insetFraction,
+                                onTap = {
+                                    exactPickerKey = null
+                                    onFuzzyKey(kv.keyByte)
+                                },
+                                onLongPress = { exactPickerKey = kv },
+                            )
+                            ActionKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                label = if (snapshot.tokenCount > 0) "選字" else "空白",
+                                backgroundColor = palette.keyActionSurface,
+                                textColor = palette.textPrimary,
+                                insetFraction = insetFraction,
+                                onTap = onCommitPrimaryOrSpace,
+                            )
+                        }
+                        1 -> {
+                            // Nokia 10-key: Col 1 (1f) ㄢㄣㄤㄥㄦ | Col 2+3 (2f) 空白
+                            val k0 = layout.extraBottomKeys[0]
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = k0,
+                                dimmingMask = snapshot.dimmingMask,
+                                insetFraction = insetFraction,
+                                onTap = {
+                                    exactPickerKey = null
+                                    onFuzzyKey(k0.keyByte)
+                                },
+                                onLongPress = { exactPickerKey = k0 },
+                            )
+                            ActionKeyCap(
+                                modifier = Modifier
+                                    .weight(2f)
+                                    .fillMaxHeight(),
+                                label = if (snapshot.tokenCount > 0) "選字" else "空白",
+                                backgroundColor = palette.keyActionSurface,
+                                textColor = palette.textPrimary,
+                                insetFraction = insetFraction,
+                                onTap = onCommitPrimaryOrSpace,
+                            )
+                        }
+                        else -> {
+                            // Orthogonal 9-key: Col 1+2+3 (3f) full-width 空白
+                            ActionKeyCap(
+                                modifier = Modifier
+                                    .weight(3f)
+                                    .fillMaxHeight(),
+                                label = if (snapshot.tokenCount > 0) "選字" else "空白",
+                                backgroundColor = palette.keyActionSurface,
+                                textColor = palette.textPrimary,
+                                insetFraction = insetFraction,
+                                onTap = onCommitPrimaryOrSpace,
+                            )
+                        }
+                    }
+                }
+
+                // Col 4 (1.25f): Enter / Confirm
                 ActionKeyCap(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(0.92f),
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
                     label = if (snapshot.tokenCount > 0) "送出" else "↵",
-                    fontSizeSp = 16f,
+                    fontSizeSp = if (snapshot.tokenCount > 0) 16f else 20f,
                     backgroundColor = palette.keyPrimaryAccent,
                     textColor = palette.keyPrimaryOnAccent,
                     insetFraction = insetFraction,
@@ -389,10 +435,10 @@ private fun SingleLineReadingBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = if (reading.isNotEmpty()) reading else "九宮格注音 v2",
-            color = if (reading.isNotEmpty()) palette.keyPrimaryAccent else palette.textSecondary,
+            text = reading,
+            color = palette.keyPrimaryAccent,
             fontSize = 13.sp,
-            fontWeight = if (reading.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -724,7 +770,7 @@ private fun ActionKeyCap(
  * 1. Invisible hitbox inset (`insetFraction`, 0.0–0.20) on initial touch-down so accidental
  *    edge brushes do not trigger adjacent keys while visual keycaps remain 100% full-bleed.
  * 2. Lift-off anti-slip hysteresis: once pressed inside the inset box, slight thumb drift
- *    during release (up to +25% outer hysteresis margin) still commits the intended key.
+ *    during release (up to +28% outer hysteresis margin) still commits the intended key.
  * 3. Optional long-press detection (>= 320 ms) for exact Bopomofo symbol selection.
  */
 private fun Modifier.antiSlipInsetGesture(

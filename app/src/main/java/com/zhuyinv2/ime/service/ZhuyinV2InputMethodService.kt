@@ -1,17 +1,19 @@
 package com.zhuyinv2.ime.service
 
 import android.inputmethodservice.InputMethodService
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.Window
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.zhuyinv2.ime.bridge.CandidateItem
 import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
@@ -27,6 +29,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     private val lifecycleOwner = KeyboardViewLifecycleOwner()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val navBarBottomPx = mutableIntStateOf(0)
+    private var rootComposeView: ComposeView? = null
     private lateinit var preferences: ImePreferences
     private lateinit var coordinator: DecoderSessionCoordinator
 
@@ -42,20 +46,42 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         )
     }
 
-    override fun onCreateInputView(): View {
-        val decorView = window?.window?.decorView
-        window?.window?.let { win ->
-            // Support Android 15/16/17 Edge-to-Edge WindowInsetsCompat cleanly
-            WindowCompat.setDecorFitsSystemWindows(win, false)
-        }
-        lifecycleOwner.attachToDecorView(decorView)
+    override fun onConfigureWindow(win: Window, isFullscreen: Boolean, isCandidatesOnly: Boolean) {
+        super.onConfigureWindow(win, isFullscreen, isCandidatesOnly)
+        configureEdgeToEdgeWindow(win)
+    }
 
-        return ComposeView(this).apply {
+    override fun onCreateInputView(): View {
+        val imeWindow = window?.window
+        configureEdgeToEdgeWindow(imeWindow)
+        lifecycleOwner.attachToDecorView(imeWindow?.decorView)
+
+        val composeView = ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+
+            // Single authoritative source for bottom navigation bar + display cutout insets
+            // on Android 15–17 / HyperOS 4 Edge-to-Edge IME windows.
+            ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+                val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                val cutoutBottom = insets.getInsets(WindowInsetsCompat.Type.displayCutout()).bottom
+                navBarBottomPx.intValue = maxOf(navBottom, cutoutBottom)
+                insets
+            }
+            addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        ViewCompat.requestApplyInsets(v)
+                    }
+
+                    override fun onViewDetachedFromWindow(v: View) = Unit
+                }
+            )
+
             setContent {
                 val settings by preferences.settings.collectAsState()
                 val snapshot by coordinator.snapshot.collectAsState()
                 val isPrivate by coordinator.privateMode.collectAsState()
+                val bottomInsetPx by navBarBottomPx
 
                 ZhuyinV2Theme(themeMode = settings.themeMode) {
                     ZhuyinKeyboardRoot(
@@ -63,6 +89,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         hitboxInsetPercent = settings.hitboxInsetPercent,
                         snapshot = snapshot,
                         isPrivateMode = isPrivate,
+                        navBarBottomPx = bottomInsetPx,
                         onFuzzyKey = { keyChar ->
                             coordinator.pushFuzzyKey(keyChar) { updated ->
                                 syncComposingOnMain(updated)
@@ -141,24 +168,28 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 SafeInputConnection.commitText(currentInputConnection, punct)
                             }
                         },
-                        onSwitchIme = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                switchToNextInputMethod(false)
-                            } else {
-                                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-                                imm?.showInputMethodPicker()
-                            }
-                        },
                     )
                 }
             }
         }
+        rootComposeView = composeView
+        return composeView
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        lifecycleOwner.attachToDecorView(window?.window?.decorView)
+        val imeWindow = window?.window
+        configureEdgeToEdgeWindow(imeWindow)
+        lifecycleOwner.attachToDecorView(imeWindow?.decorView)
         lifecycleOwner.onStartInputView()
+        rootComposeView?.let { view ->
+            ViewCompat.getRootWindowInsets(view)?.let { insets ->
+                val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                val cutoutBottom = insets.getInsets(WindowInsetsCompat.Type.displayCutout()).bottom
+                navBarBottomPx.intValue = maxOf(navBottom, cutoutBottom)
+            }
+            ViewCompat.requestApplyInsets(view)
+        }
         preferences.refresh()
 
         val isPrivate = SafeInputConnection.isPrivateEditor(info)
@@ -175,6 +206,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        rootComposeView?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
+        rootComposeView = null
         lifecycleOwner.onDestroy()
         if (::preferences.isInitialized) {
             preferences.release()
@@ -183,6 +216,12 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             coordinator.close()
         }
         super.onDestroy()
+    }
+
+    private fun configureEdgeToEdgeWindow(win: Window?) {
+        win?.let {
+            WindowCompat.setDecorFitsSystemWindows(it, false)
+        }
     }
 
     private fun syncComposingOnMain(snapshot: DecodeSnapshot) {
