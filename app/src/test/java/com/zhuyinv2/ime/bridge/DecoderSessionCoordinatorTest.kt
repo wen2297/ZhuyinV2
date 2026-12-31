@@ -10,14 +10,18 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class FakeDecoderBackend : DecoderBackend {
+internal class FakeDecoderBackend : DecoderBackend {
     override var isReady: Boolean = true
     var privateModeEnabled: Boolean = false
     var recordedLeftContext: String = ""
     val forgottenWords = mutableSetOf<String>()
     val lockedSpans = mutableListOf<String>()
+    val lockedHeadSyllables = mutableListOf<String>()
+    val committedLog = mutableListOf<String>()
     val callLog = mutableListOf<String>()
     var forceStaleSessionId: Long? = null
+    var activeTokenCount: Int = 0
+    var remainingAfterPartialCommit: DecodeSnapshot? = null
 
     override fun initFromFd(fd: Int, offset: Long, length: Long, layoutId: Int): Boolean = true
     override fun initFromPath(path: String, layoutId: Int): Boolean = true
@@ -40,33 +44,72 @@ private class FakeDecoderBackend : DecoderBackend {
     override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot {
         val ch = keyByte.toChar()
         callLog.add("key:$ch:sid=$sessionId")
+        activeTokenCount += 1
         val returnedSid = forceStaleSessionId ?: sessionId
         return DecodeSnapshot(
             sessionId = returnedSid,
             composingReading = "key-$ch",
-            tokenCount = 1,
-            candidates = listOf(CandidateItem("優化", "ㄧㄡ ㄏㄨㄚˋ", 1, true)),
+            tokenCount = activeTokenCount,
+            candidates = listOf(
+                CandidateItem("台北車站", "ㄊㄞˊ ㄅㄟˇ ㄔㄜ ㄓㄢˋ", activeTokenCount, true),
+                CandidateItem("台", "ㄊㄞˊ", 2.coerceAtMost(activeTokenCount), false),
+                CandidateItem("北", "ㄅㄟˇ", 1, false),
+            ),
+            headSyllables = listOf(
+                HeadSyllableOption(syllableId = 10, text = "ㄊㄞ", endToken = 2, selected = false),
+                HeadSyllableOption(syllableId = 20, text = "ㄆㄞ", endToken = 2, selected = false),
+            ),
         )
     }
 
-    override fun pushExactSymbol(symId: Int, sessionId: Long, topK: Int): DecodeSnapshot =
-        DecodeSnapshot(sessionId = sessionId, tokenCount = 1)
+    override fun pushExactSymbol(symId: Int, sessionId: Long, topK: Int): DecodeSnapshot {
+        callLog.add("exact:$symId:sid=$sessionId")
+        activeTokenCount += 1
+        return DecodeSnapshot(
+            sessionId = sessionId,
+            layoutId = KeyboardLayout.DAQIAN_41.id,
+            tokenCount = activeTokenCount,
+            candidates = listOf(CandidateItem("順", "ㄕㄨㄣˋ", activeTokenCount, true)),
+        )
+    }
 
     override fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot =
-        DecodeSnapshot(sessionId = sessionId, activeTone = 2, tokenCount = 1)
+        DecodeSnapshot(sessionId = sessionId, activeTone = 2, tokenCount = activeTokenCount.coerceAtLeast(1))
 
     override fun pushTone(tone: Int, sessionId: Long, topK: Int): DecodeSnapshot =
-        DecodeSnapshot(sessionId = sessionId, activeTone = tone, tokenCount = 1)
+        DecodeSnapshot(sessionId = sessionId, activeTone = tone, tokenCount = activeTokenCount.coerceAtLeast(1))
 
-    override fun backspace(sessionId: Long, topK: Int): DecodeSnapshot =
-        DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
+    override fun backspace(sessionId: Long, topK: Int): DecodeSnapshot {
+        activeTokenCount = (activeTokenCount - 1).coerceAtLeast(0)
+        return DecodeSnapshot(sessionId = sessionId, tokenCount = activeTokenCount)
+    }
 
     override fun commitCandidate(
         text: String,
         consumedTokens: Int,
         sessionId: Long,
         topK: Int,
-    ): DecodeSnapshot = DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
+    ): DecodeSnapshot {
+        committedLog.add("$text:$consumedTokens")
+        callLog.add("commit:$text:$consumedTokens:sid=$sessionId")
+        val remaining = (activeTokenCount - consumedTokens).coerceAtLeast(0)
+        activeTokenCount = remaining
+        val overrideSnap = remainingAfterPartialCommit
+        if (remaining > 0 && overrideSnap != null) {
+            return overrideSnap.copy(sessionId = sessionId, tokenCount = remaining)
+        }
+        return if (remaining > 0) {
+            DecodeSnapshot(
+                sessionId = sessionId,
+                composingReading = "rem-$remaining",
+                tokenCount = remaining,
+                segments = listOf(ComposingSegment("北車站", "ㄅㄟˇ ㄔㄜ ㄓㄢˋ", 0, remaining, false)),
+                candidates = listOf(CandidateItem("北車站", "ㄅㄟˇ ㄔㄜ ㄓㄢˋ", remaining, true)),
+            )
+        } else {
+            DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
+        }
+    }
 
     override fun setFocusSpan(
         startToken: Int,
@@ -96,6 +139,23 @@ private class FakeDecoderBackend : DecoderBackend {
         )
     }
 
+    override fun lockHeadSyllable(
+        syllableId: Int,
+        endToken: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot {
+        lockedHeadSyllables.add("$syllableId:$endToken")
+        return DecodeSnapshot(
+            sessionId = sessionId,
+            tokenCount = activeTokenCount.coerceAtLeast(2),
+            headSyllables = listOf(
+                HeadSyllableOption(syllableId = syllableId, text = "ㄊㄞ", endToken = endToken, selected = syllableId >= 0),
+            ),
+            candidates = listOf(CandidateItem("台北", "ㄊㄞˊ ㄅㄟˇ", 4, true)),
+        )
+    }
+
     override fun forgetCandidate(text: String, sessionId: Long, topK: Int): DecodeSnapshot {
         forgottenWords.add(text)
         return DecodeSnapshot(sessionId = sessionId, tokenCount = 1)
@@ -106,8 +166,10 @@ private class FakeDecoderBackend : DecoderBackend {
 
     override fun importPersonalJson(json: String, replace: Boolean): Int = 1
 
-    override fun clear(sessionId: Long, topK: Int): DecodeSnapshot =
-        DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
+    override fun clear(sessionId: Long, topK: Int): DecodeSnapshot {
+        activeTokenCount = 0
+        return DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
+    }
 
     override fun close() {
         isReady = false
@@ -134,6 +196,8 @@ class DecoderSessionCoordinatorTest {
         assertEquals(1, callbackCount)
         assertEquals("key-1", coordinator.snapshot.value.composingReading)
         assertEquals(3L, coordinator.snapshot.value.sessionId)
+        assertEquals("key-1", coordinator.candidateBarState.value.composingReading)
+        assertTrue(coordinator.keycapVisualState.value.hasTokens)
 
         fake.forceStaleSessionId = 1L
         coordinator.pushFuzzyKey('2') { callbackCount++ }
@@ -177,6 +241,7 @@ class DecoderSessionCoordinatorTest {
         advanceUntilIdle()
         assertEquals("我們明天", fake.recordedLeftContext)
         assertTrue(coordinator.snapshot.value.isFocusEditing)
+        assertTrue(coordinator.candidateBarState.value.isFocusEditing)
 
         coordinator.lockSpan(0, 6, "金天", "ㄐㄧㄣ ㄊㄧㄢ")
         advanceUntilIdle()
@@ -188,7 +253,27 @@ class DecoderSessionCoordinatorTest {
     }
 
     @Test
-    fun utf8JsonSnapshotParsingWithSegmentsAndCorrection() {
+    fun lingxiHeadSyllableLockUpdatesVisualState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+
+        coordinator.pushFuzzyKey('4')
+        coordinator.pushFuzzyKey('2')
+        advanceUntilIdle()
+        assertEquals(2, coordinator.keycapVisualState.value.headSyllables.size)
+
+        coordinator.lockHeadSyllable(10, 2)
+        advanceUntilIdle()
+        assertEquals(listOf("10:2"), fake.lockedHeadSyllables)
+        assertTrue(coordinator.keycapVisualState.value.headSyllables.first().selected)
+        assertEquals("台北", coordinator.candidateBarState.value.candidates.first().text)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun utf8JsonSnapshotParsingWithSegmentsHeadSyllablesAndCorrection() {
         val json = """
             {
               "sessionId": 99,
@@ -203,6 +288,10 @@ class DecoderSessionCoordinatorTest {
               "segments": [
                 {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","start":0,"end":6,"locked":true}
               ],
+              "headSyllables": [
+                {"id":312,"text":"ㄊㄞ","endToken":2,"selected":true},
+                {"id":313,"text":"ㄆㄞ","endToken":2,"selected":false}
+              ],
               "candidates": [
                 {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","consumed":6,"full":true,"correction":false},
                 {"text":"演算法","reading":"ㄧㄢˇ ㄙㄨㄢˋ ㄈㄚˇ","consumed":6,"full":true,"correction":true}
@@ -216,26 +305,40 @@ class DecoderSessionCoordinatorTest {
         assertTrue(snap.isFocusEditing)
         assertEquals(1, snap.segments.size)
         assertTrue(snap.segments[0].locked)
+        assertEquals(2, snap.headSyllables.size)
+        assertEquals("ㄊㄞ", snap.headSyllables[0].text)
+        assertTrue(snap.headSyllables[0].selected)
         assertEquals(2, snap.candidates.size)
         assertFalse(snap.candidates[0].isCorrection)
         assertTrue(snap.candidates[1].isCorrection)
     }
 
     @Test
-    fun allThreeLayoutsCoverAll37BopomofoSymbolsWithoutDuplicates() {
+    fun allFourLayoutsCoverAll37BopomofoSymbolsWithoutDuplicates() {
         val expected = BopomofoSymbols.ALL_SYMBOLS.toSet()
         assertEquals(37, expected.size)
 
-        for (layout in KeyboardLayout.entries) {
+        // All 3 nine-grid layouts
+        for (layout in KeyboardLayout.entries.filter { it.isNineGrid }) {
             val allChars = (layout.gridKeys + layout.extraBottomKeys)
                 .joinToString(separator = "") { it.symbols }
             assertEquals("Layout ${layout.name} total symbol count", 37, allChars.length)
             assertEquals("Layout ${layout.name} unique symbol set", expected, allChars.toSet())
         }
+
+        // Standard 41-key Daqian full keyboard (37 Bopomofo + 4 tone keys)
+        val all41 = Daqian41Layout.ALL_ROWS.flatten()
+        assertEquals(41, all41.size)
+        val bopo41 = all41.filterIsInstance<Daqian41Key.Bopomofo>().map { it.symbol }
+        val tones41 = all41.filterIsInstance<Daqian41Key.Tone>()
+        assertEquals(37, bopo41.size)
+        assertEquals(expected, bopo41.toSet())
+        assertEquals(4, tones41.size)
+        assertTrue(tones41.all { it.guardDownward })
     }
 
     @Test
-    fun phonologicalDimmingMaskChecksIndividualSymbols() {
+    fun phonologicalDimmingMaskChecksIndividualSymbolsAndPackedBits() {
         val idxI = BopomofoSymbols.symbolIndex('ㄧ')
         val idxYu = BopomofoSymbols.symbolIndex('ㄩ')
         val mask = (1L shl idxI) or (1L shl idxYu)
@@ -244,5 +347,8 @@ class DecoderSessionCoordinatorTest {
         assertTrue(BopomofoSymbols.isSymbolBright(mask, 'ㄩ'))
         assertFalse(BopomofoSymbols.isSymbolBright(mask, 'ㄨ'))
         assertFalse(BopomofoSymbols.isSymbolBright(mask, 'ㄚ'))
+
+        val bits = BopomofoSymbols.keyDimBits(mask, "ㄧㄨㄩ")
+        assertEquals(0b101, bits)
     }
 }

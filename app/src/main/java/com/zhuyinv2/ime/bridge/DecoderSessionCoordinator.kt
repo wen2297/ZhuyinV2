@@ -19,9 +19,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Layer 2 concurrency coordinator:
+ * Layer 2 concurrency coordinator (Phase 2.5):
  * - Strictly serializes ALL JNI calls onto a dedicated single-thread CoroutineDispatcher.
- * - Uses a monotonically increasing Session ID to drop any stale asynchronous decode snapshots.
+ * - Exposes isolated [candidateBarState] and [keycapVisualState] StateFlows so Compose never
+ *   recomposes the entire keyboard grid on candidate list updates.
+ * - Uses monotonically increasing Session IDs to drop stale decode snapshots while guaranteeing
+ *   candidate commit callbacks are NEVER dropped silently.
  * - Performs non-blocking mmap lexicon load and background personal lexicon persistence
  *   (disk I/O runs strictly on Dispatchers.IO off the keystroke hot path).
  */
@@ -55,6 +58,12 @@ class DecoderSessionCoordinator(
 
     private val _snapshot = MutableStateFlow(DecodeSnapshot.EMPTY)
     val snapshot: StateFlow<DecodeSnapshot> = _snapshot.asStateFlow()
+
+    private val _candidateBarState = MutableStateFlow(CandidateBarState.EMPTY)
+    val candidateBarState: StateFlow<CandidateBarState> = _candidateBarState.asStateFlow()
+
+    private val _keycapVisualState = MutableStateFlow(KeycapVisualState.EMPTY)
+    val keycapVisualState: StateFlow<KeycapVisualState> = _keycapVisualState.asStateFlow()
 
     private val _lastLatencyMicros = MutableStateFlow(0L)
     val lastLatencyMicros: StateFlow<Long> = _lastLatencyMicros.asStateFlow()
@@ -177,6 +186,11 @@ class DecoderSessionCoordinator(
         }
     }
 
+    /**
+     * Commits a selected candidate inside the serialized Rust decoder.
+     * Unlike speculative keystroke decodes, commit callbacks are NEVER dropped silently
+     * when a subsequent event arrives, preventing lost commits or stale composing state.
+     */
     fun commitCandidate(
         candidate: CandidateItem,
         onResult: ((DecodeSnapshot) -> Unit)? = null,
@@ -185,7 +199,13 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.commitCandidate(candidate.text, candidate.consumedTokens, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+                ?: DecodeSnapshot.EMPTY.copy(sessionId = sid, layoutId = _snapshot.value.layoutId)
+            val elapsedMicros = (System.nanoTime() - t0) / 1000L
+            _lastLatencyMicros.value = elapsedMicros
+            if (sid >= latestSessionId.get() && snap.sessionId >= latestSessionId.get()) {
+                publishSnapshot(snap)
+            }
+            onResult?.invoke(snap)
         }
     }
 
@@ -221,6 +241,22 @@ class DecoderSessionCoordinator(
         }
     }
 
+    /**
+     * Lingxi left-sidebar head-syllable lock (pass `syllableId < 0` to clear lock).
+     */
+    fun lockHeadSyllable(
+        syllableId: Int,
+        endToken: Int,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        val sid = latestSessionId.incrementAndGet()
+        scope.launch {
+            val t0 = System.nanoTime()
+            val snap = backend.lockHeadSyllable(syllableId, endToken, sid, topK)
+            publishIfCurrent(sid, snap, t0, onResult)
+        }
+    }
+
     fun forgetCandidate(
         text: String,
         onResult: ((DecodeSnapshot) -> Unit)? = null,
@@ -238,7 +274,8 @@ class DecoderSessionCoordinator(
         val sid = latestSessionId.incrementAndGet()
         scope.launch {
             val t0 = System.nanoTime()
-            val snap = backend.clear(sid, topK) ?: DecodeSnapshot.EMPTY.copy(sessionId = sid)
+            val snap = backend.clear(sid, topK)
+                ?: DecodeSnapshot.EMPTY.copy(sessionId = sid, layoutId = _snapshot.value.layoutId)
             publishIfCurrent(sid, snap, t0, onResult)
         }
     }
@@ -293,21 +330,42 @@ class DecoderSessionCoordinator(
     suspend fun runLatencySelfTest(layout: KeyboardLayout = KeyboardLayout.DAQIAN_11): LatencyBenchmarkResult? =
         withContext(decoderDispatcher) {
             if (!backend.isReady) return@withContext null
-            val testKeys = "26646393996565v4215673369363" // 今天晚上一起去台北車站吃晚餐 (Daqian11)
             val savedLayout = _snapshot.value.layoutId
-            backend.setLayout(KeyboardLayout.DAQIAN_11.id, latestSessionId.incrementAndGet(), topK)
-            val samples = LongArray(testKeys.length * 5)
-            var idx = 0
+            val samples: LongArray
             var top1 = ""
-            repeat(5) {
-                backend.clear(latestSessionId.incrementAndGet(), topK)
-                for (k in testKeys) {
-                    val sid = latestSessionId.incrementAndGet()
-                    val t0 = System.nanoTime()
-                    val snap = backend.pushFuzzyKey(k.code, sid, topK)
-                    samples[idx++] = (System.nanoTime() - t0) / 1000L
-                    if (snap != null && snap.candidates.isNotEmpty()) {
-                        top1 = snap.candidates[0].text
+            if (layout.is41Key) {
+                val syms = "ㄉㄢㄕㄨㄣㄔㄤㄉㄨㄋㄜ"
+                backend.setLayout(KeyboardLayout.DAQIAN_41.id, latestSessionId.incrementAndGet(), topK)
+                samples = LongArray(syms.length * 5)
+                var idx = 0
+                repeat(5) {
+                    backend.clear(latestSessionId.incrementAndGet(), topK)
+                    for (ch in syms) {
+                        val symId = BopomofoSymbols.symbolIndex(ch)
+                        val sid = latestSessionId.incrementAndGet()
+                        val t0 = System.nanoTime()
+                        val snap = backend.pushExactSymbol(symId, sid, topK)
+                        samples[idx++] = (System.nanoTime() - t0) / 1000L
+                        if (snap != null && snap.candidates.isNotEmpty()) {
+                            top1 = snap.candidates[0].text
+                        }
+                    }
+                }
+            } else {
+                val testKeys = "26646393996565v4215673369363" // 今天晚上一起去台北車站吃晚餐 (Daqian11)
+                backend.setLayout(KeyboardLayout.DAQIAN_11.id, latestSessionId.incrementAndGet(), topK)
+                samples = LongArray(testKeys.length * 5)
+                var idx = 0
+                repeat(5) {
+                    backend.clear(latestSessionId.incrementAndGet(), topK)
+                    for (k in testKeys) {
+                        val sid = latestSessionId.incrementAndGet()
+                        val t0 = System.nanoTime()
+                        val snap = backend.pushFuzzyKey(k.code, sid, topK)
+                        samples[idx++] = (System.nanoTime() - t0) / 1000L
+                        if (snap != null && snap.candidates.isNotEmpty()) {
+                            top1 = snap.candidates[0].text
+                        }
                     }
                 }
             }
@@ -324,6 +382,12 @@ class DecoderSessionCoordinator(
             )
         }
 
+    private fun publishSnapshot(snap: DecodeSnapshot) {
+        _snapshot.value = snap
+        _candidateBarState.value = snap.toCandidateBarState()
+        _keycapVisualState.value = snap.toKeycapVisualState()
+    }
+
     private fun publishIfCurrent(
         requestedSid: Long,
         snap: DecodeSnapshot?,
@@ -336,7 +400,7 @@ class DecoderSessionCoordinator(
         if (snap.sessionId < latestSessionId.get() || requestedSid < latestSessionId.get()) {
             return
         }
-        _snapshot.value = snap
+        publishSnapshot(snap)
         onResult?.invoke(snap)
     }
 

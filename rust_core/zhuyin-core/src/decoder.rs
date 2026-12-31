@@ -9,8 +9,8 @@ use crate::syllables_data::SYLLABLES;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Hard upper bound for incremental Beam Search states per step (spec: <= 170).
-pub const MAX_BEAM_NODES: usize = 160;
+/// Tightened hard upper bound for incremental Beam Search states per step (spec: <= 170).
+pub const MAX_BEAM_NODES: usize = 96;
 /// Maximum syllables in a single lexicon phrase lookup.
 pub const MAX_PHRASE_SYLLABLES: usize = 8;
 /// Maximum composing tokens in a single session buffer.
@@ -18,25 +18,54 @@ pub const MAX_COMPOSING_TOKENS: usize = 64;
 /// Maximum left context characters kept for cross-sentence Bigram & 64-char recurrence boost.
 pub const MAX_LEFT_CONTEXT_CHARS: usize = 64;
 /// Maximum active Trie walk prefixes kept per token position.
-const MAX_TRIE_STATES_PER_POS: usize = 160;
+const MAX_TRIE_STATES_PER_POS: usize = 112;
 /// Maximum lexicon entries expanded per Trie node in the DAG.
-const MAX_ENTRIES_PER_NODE_DP: usize = 6;
+const MAX_ENTRIES_PER_NODE_DP: usize = 5;
 /// Maximum DAG edges kept per ending position for Yen's K-Shortest Path.
-const MAX_DAG_EDGES_PER_POS: usize = 48;
+const MAX_DAG_EDGES_PER_POS: usize = 32;
 /// Word boundary penalty (in milli-log10 units) to favor genuine multi-char phrases.
-const WORD_BOUNDARY_PENALTY: i32 = 450;
-/// Multi-character phrase cohesion bonus per extra syllable (in milli-log10 units).
-const PHRASE_COHESION_BONUS_PER_SYL: i32 = 420;
+const WORD_BOUNDARY_PENALTY: i32 = 520;
+/// McBopomofo Unigram word-length compensation: 2.7^(len - 1) => log10(2.7) * 1000 ≈ 431 per extra char.
+const PHRASE_LENGTH_COMPENSATION_PER_SYL: i32 = 431;
 /// Bonus when an explicit tone anchor matches a lexicon entry.
 const EXPLICIT_TONE_BONUS: i32 = 140;
+/// Trusted Dictionary Hit protection bonus when full key sequence directly hits a high-freq phrase.
+const TRUSTED_DICT_HIT_BONUS: i32 = 720;
+/// High-frequency unigram score floor for Trusted Dictionary Hit protection.
+const TRUSTED_DICT_SCORE_FLOOR: i32 = -3600;
 /// Heavy penalty for isolated / tone-mismatched fallback paths so anchored paths always dominate.
 const TONE_MISMATCH_PENALTY: i32 = 4500;
 /// Recurrence boost when a multi-char word reappears within the last 64 chars of left context.
 const RECURRENCE_BOOST: i32 = 360;
 /// High-frequency score floor required for conservative single-key adjacent typo correction.
 const CORRECTION_HIGH_FREQ_FLOOR: i32 = -3650;
-/// Maximum number of Yen's K-Shortest Path full-sentence candidates extracted.
+/// Maximum number of Yen's K-Shortest Path full-sentence candidates extracted (spec: K <= 8).
 const YEN_K_PATHS: usize = 5;
+
+/// Safe Super-Zhuyin initial abbreviations — STRICTLY enabled ONLY in 41-key mode (`Daqian41`).
+/// Strictly disabled in all nine-grid modes to avoid polluting fuzzy keystrokes.
+const ABBREV_41KEY: [(&str, &str, &str); 20] = [
+    ("ㄋㄏ", "你好", "ㄋㄧˇ ㄏㄠˇ"),
+    ("ㄅㄓㄉ", "不知道", "ㄅㄨˋ ㄓ ㄉㄠˋ"),
+    ("ㄇㄍㄒ", "沒關係", "ㄇㄟˊ ㄍㄨㄢ ㄒㄧ"),
+    ("ㄅㄏㄧㄙ", "不好意思", "ㄅㄨˋ ㄏㄠˇ ㄧˋ ㄙ˙"),
+    ("ㄕㄇ", "什麼", "ㄕㄜˊ ㄇㄜ˙"),
+    ("ㄗㄇ", "怎麼", "ㄗㄣˇ ㄇㄜ˙"),
+    ("ㄗㄇㄅ", "怎麼辦", "ㄗㄣˇ ㄇㄜ˙ ㄅㄢˋ"),
+    ("ㄇㄨㄊ", "沒問題", "ㄇㄟˊ ㄨㄣˋ ㄊㄧˊ"),
+    ("ㄎㄧ", "可以", "ㄎㄜˇ ㄧˇ"),
+    ("ㄒㄒ", "謝謝", "ㄒㄧㄝˋ ㄒㄧㄝ˙"),
+    ("ㄉㄅㄑ", "對不起", "ㄉㄨㄟˋ ㄅㄨˋ ㄑㄧˇ"),
+    ("ㄧㄍ", "應該", "ㄧㄥ ㄍㄞ"),
+    ("ㄧㄨ", "因為", "ㄧㄣ ㄨㄟˋ"),
+    ("ㄐㄊ", "今天", "ㄐㄧㄣ ㄊㄧㄢ"),
+    ("ㄇㄊ", "明天", "ㄇㄧㄥˊ ㄊㄧㄢ"),
+    ("ㄗㄊ", "昨天", "ㄗㄨㄛˊ ㄊㄧㄢ"),
+    ("ㄨㄕ", "晚上", "ㄨㄢˇ ㄕㄤˋ"),
+    ("ㄊㄅ", "台北", "ㄊㄞˊ ㄅㄟˇ"),
+    ("ㄊㄨ", "台灣", "ㄊㄞˊ ㄨㄢ"),
+    ("ㄕㄐ", "手機", "ㄕㄡˇ ㄐㄧ"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputToken {
@@ -45,8 +74,15 @@ pub enum InputToken {
     /// Exact Bopomofo symbol ID (0..37).
     ExactSymbol(u8),
     /// Explicit tone anchor (1=一, 2=二ˊ, 3=三ˇ, 4=四ˋ, 5=輕˙).
-    /// Acts simultaneously as tone filter and hard syllable boundary anchor.
     Tone(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadSyllableOption {
+    pub syllable_id: u16,
+    pub text: String,
+    pub end_token: usize,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +108,7 @@ pub struct Candidate {
 pub struct DecodeSnapshot {
     pub session_id: u64,
     pub layout: LayoutId,
-    /// Single-line primary Bopomofo reading for the top path (with tone marks).
+    /// Single-line primary Bopomofo reading (for 41-key mode: immutable raw typed symbols!).
     pub composing_reading: String,
     /// 37-bit mask of bright (phonologically valid) symbols for keycap dimming.
     pub dimming_mask: u64,
@@ -82,6 +118,8 @@ pub struct DecodeSnapshot {
     pub active_tone: u8,
     /// Number of input tokens currently in the composing buffer.
     pub token_count: usize,
+    /// Lingxi-style left sidebar exact first-syllable lock options (nine-grid mode only).
+    pub head_syllables: Vec<HeadSyllableOption>,
     /// Segmented top path for on-spot composing edit and session lock display.
     pub segments: Vec<ComposingSegment>,
     /// Active on-spot edit focus span `[start, end)` if user tapped a composing segment.
@@ -103,9 +141,7 @@ struct SessionLock {
 struct SylSpan {
     start: u16,
     syllable_id: u16,
-    /// 0 = toneless (unspecified), 1..=5 = explicit tone anchor consumed.
     tone_filter: u8,
-    /// True if tone anchor had zero strict matches and fell back with heavy demotion.
     tone_mismatch: bool,
 }
 
@@ -126,8 +162,8 @@ struct DagPhraseEdge {
     end: u16,
     text: String,
     reading: String,
-    /// Base score excluding Bigram transition (lexicon + cohesion + tone + personal + recurrence).
     base_step_score: i32,
+    raw_entry_score: i16,
     last_syllable_id: u16,
     locked: bool,
     tone_mismatch: bool,
@@ -145,6 +181,14 @@ struct BeamNode {
     surface_hash: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Deterministic41Syllable {
+    start: usize,
+    end: usize,
+    syllable_id: u16,
+    tone_filter: u8,
+}
+
 #[inline]
 fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -154,32 +198,33 @@ fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Layer 3 stateful incremental decoding session using Bigram-aware memoized DAG-DP,
-/// Yen's K-Shortest Path, bounded incremental Beam Search (<= 170 nodes per step),
-/// personal lexicon with logical-clock decay & active forget, session locks, and
-/// conservative adjacent-key typo correction.
+/// Layer 3 stateful incremental decoding session supporting:
+/// - Nine-grid fuzzy + exact decoding with Bigram DAG-DP, Yen's K-Shortest Path (K <= 8),
+///   McBopomofo 2.7^(len-1) length compensation, Trusted Dictionary Hit gate, Lingxi head-syllable
+///   lock, session locks, personal lexicon with decay & active forget, and conservative slot-4 correction.
+/// - 41-key standard Daqian deterministic pipeline: longest valid syllable segmentation,
+///   immutable raw composing display, safe Super-Zhuyin abbreviations, and disordered syllable remediation.
 pub struct DecoderEngine {
     lexicon: Arc<StaticLexicon>,
     phonology: &'static PhonologyTable,
     layout: LayoutMap,
     tokens: Vec<InputToken>,
-    /// Memoized Trie prefix states ending at token position `pos` (`0..=tokens.len()`).
     trie_states: Vec<Vec<TriePrefixState>>,
-    /// Memoized Bigram Viterbi beam states ending at token position `pos`.
     beam: Vec<Vec<BeamNode>>,
-    /// Memoized incoming syllable spans ending at `pos`.
     syl_spans_ending: Vec<Vec<SylSpan>>,
-    /// Memoized incoming word DAG edges ending at `pos` (for Yen's K-Shortest Path).
     dag_edges_to: Vec<Vec<DagPhraseEdge>>,
-    /// Up to 64 chars of preceding committed text (for cross-sentence Bigram & recurrence boost).
+    /// Up to 64 chars of preceding committed text.
     left_context: String,
-    /// Locked token spans created via on-spot composing edit (preserved while continuing to type).
+    /// Precomputed trailing 1..=4 char slices of `left_context` (zero allocation in inner DP loops!).
+    left_context_tails: [String; 4],
+    /// Lingxi left-sidebar head-syllable lock `(syllable_id, end_token)` (nine-grid mode).
+    head_syllable_lock: Option<(u16, usize)>,
+    /// Locked token spans created via on-spot composing edit.
     locks: Vec<SessionLock>,
     /// Active on-spot edit focus span `[start, end)`.
     focus_span: Option<(usize, usize)>,
-    /// Privacy flag: when true (password / IME_FLAG_NO_PERSONALIZED_LEARNING), disables learning/context.
+    /// Privacy flag: disables personal learning, forgetting, and context in password/no-learn fields.
     private_mode: bool,
-    /// Pure in-memory personal lexicon with logical-clock LRU decay & active exclusion list.
     personal: PersonalLexicon,
 }
 
@@ -195,6 +240,8 @@ impl DecoderEngine {
             syl_spans_ending: Vec::with_capacity(MAX_COMPOSING_TOKENS + 1),
             dag_edges_to: Vec::with_capacity(MAX_COMPOSING_TOKENS + 1),
             left_context: String::new(),
+            left_context_tails: [String::new(), String::new(), String::new(), String::new()],
+            head_syllable_lock: None,
             locks: Vec::new(),
             focus_span: None,
             private_mode: false,
@@ -228,8 +275,27 @@ impl DecoderEngine {
     fn rebuild_all_dp(&mut self) {
         let saved = std::mem::take(&mut self.tokens);
         self.reset_memo_tables();
-        for tok in saved {
-            self.push_token_internal(tok);
+        if self.layout.id.is_41_key() {
+            self.tokens = saved;
+            self.rebuild_41_key_dp();
+        } else {
+            for tok in saved {
+                self.push_token_nine_grid(tok);
+            }
+        }
+    }
+
+    fn update_left_context_tails(&mut self) {
+        for slot in &mut self.left_context_tails {
+            slot.clear();
+        }
+        if self.private_mode || self.left_context.is_empty() {
+            return;
+        }
+        let chars: Vec<char> = self.left_context.chars().collect();
+        let n = chars.len();
+        for len in 1..=4.min(n) {
+            self.left_context_tails[len - 1] = chars[n - len..].iter().collect();
         }
     }
 
@@ -237,6 +303,7 @@ impl DecoderEngine {
         if self.layout.id != layout_id {
             self.layout = LayoutMap::new(layout_id);
             self.locks.clear();
+            self.head_syllable_lock = None;
             self.focus_span = None;
             self.rebuild_all_dp();
         }
@@ -250,6 +317,7 @@ impl DecoderEngine {
         self.private_mode = enabled;
         if enabled {
             self.left_context.clear();
+            self.update_left_context_tails();
         }
     }
 
@@ -257,10 +325,10 @@ impl DecoderEngine {
         self.private_mode
     }
 
-    /// Update cross-sentence left context (strictly capped at last 64 chars; ignored in private mode).
     pub fn set_left_context(&mut self, text: &str) {
         if self.private_mode {
             self.left_context.clear();
+            self.update_left_context_tails();
             return;
         }
         let chars: Vec<char> = text.chars().collect();
@@ -273,6 +341,7 @@ impl DecoderEngine {
         };
         if self.left_context != trimmed {
             self.left_context = trimmed;
+            self.update_left_context_tails();
             if !self.tokens.is_empty() {
                 self.rebuild_all_dp();
             }
@@ -291,12 +360,10 @@ impl DecoderEngine {
         &mut self.personal
     }
 
-    /// Export personal lexicon JSON (for background flush & SAF manual export).
     pub fn export_personal_json(&self) -> String {
         self.personal.export_json()
     }
 
-    /// Import personal lexicon JSON (for startup load & SAF manual import).
     pub fn import_personal_json(&mut self, json: &str, replace: bool) -> Result<usize, String> {
         let count = self.personal.import_json(json, replace)?;
         if !self.tokens.is_empty() {
@@ -305,7 +372,6 @@ impl DecoderEngine {
         Ok(count)
     }
 
-    /// Long-press candidate -> forget/exclude word so it never surfaces again.
     pub fn forget_candidate(&mut self, text: &str) -> bool {
         if self.private_mode {
             return false;
@@ -317,7 +383,31 @@ impl DecoderEngine {
         ok
     }
 
-    /// Set on-spot editing focus on a specific token span `[start, end)`.
+    /// Lingxi left-sidebar action: lock (or toggle off) the exact starting syllable at token 0.
+    pub fn lock_head_syllable(&mut self, syllable_id: u16, end_token: usize) -> bool {
+        if self.layout.id.is_41_key() || end_token == 0 || end_token > self.tokens.len() {
+            self.head_syllable_lock = None;
+            return false;
+        }
+        if self.head_syllable_lock == Some((syllable_id, end_token)) {
+            self.head_syllable_lock = None;
+        } else if (syllable_id as usize) < SYLLABLES.len() {
+            self.head_syllable_lock = Some((syllable_id, end_token));
+        } else {
+            return false;
+        }
+        self.focus_span = None;
+        self.rebuild_all_dp();
+        true
+    }
+
+    pub fn clear_head_syllable_lock(&mut self) {
+        if self.head_syllable_lock.is_some() {
+            self.head_syllable_lock = None;
+            self.rebuild_all_dp();
+        }
+    }
+
     pub fn set_focus_span(&mut self, start_token: usize, end_token: usize) -> bool {
         if start_token < end_token && end_token <= self.tokens.len() {
             self.focus_span = Some((start_token, end_token));
@@ -332,8 +422,6 @@ impl DecoderEngine {
         self.focus_span = None;
     }
 
-    /// Lock a replaced character/phrase at `[start_token..end_token)` so continuing to type
-    /// never overwrites or re-segments the user's on-spot correction.
     pub fn lock_span(
         &mut self,
         start_token: usize,
@@ -361,6 +449,7 @@ impl DecoderEngine {
     pub fn clear(&mut self) {
         self.tokens.clear();
         self.locks.clear();
+        self.head_syllable_lock = None;
         self.focus_span = None;
         self.reset_memo_tables();
     }
@@ -370,7 +459,7 @@ impl DecoderEngine {
     }
 
     pub fn push_fuzzy_key(&mut self, key_byte: u8) -> bool {
-        if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS || self.layout.id.is_41_key() {
             return false;
         }
         let k = key_byte.to_ascii_lowercase();
@@ -378,7 +467,7 @@ impl DecoderEngine {
             return false;
         }
         self.focus_span = None;
-        self.push_token_internal(InputToken::FuzzyKey(k));
+        self.push_token_nine_grid(InputToken::FuzzyKey(k));
         true
     }
 
@@ -387,7 +476,12 @@ impl DecoderEngine {
             return false;
         }
         self.focus_span = None;
-        self.push_token_internal(InputToken::ExactSymbol(sym_id));
+        if self.layout.id.is_41_key() {
+            self.tokens.push(InputToken::ExactSymbol(sym_id));
+            self.rebuild_41_key_dp();
+        } else {
+            self.push_token_nine_grid(InputToken::ExactSymbol(sym_id));
+        }
         true
     }
 
@@ -418,7 +512,12 @@ impl DecoderEngine {
             return false;
         }
         self.focus_span = None;
-        self.push_token_internal(InputToken::Tone(tone));
+        if self.layout.id.is_41_key() {
+            self.tokens.push(InputToken::Tone(tone));
+            self.rebuild_41_key_dp();
+        } else {
+            self.push_token_nine_grid(InputToken::Tone(tone));
+        }
         true
     }
 
@@ -436,28 +535,33 @@ impl DecoderEngine {
         next_tone
     }
 
-    /// O(1) incremental backspace: pops the top memoized DP slice and invalidates affected locks.
     pub fn pop_token(&mut self) -> bool {
         if self.tokens.pop().is_some() {
             let new_len = self.tokens.len();
-            self.trie_states.pop();
-            self.beam.pop();
-            self.syl_spans_ending.pop();
-            self.dag_edges_to.pop();
             self.focus_span = None;
             self.locks.retain(|l| l.end_token <= new_len);
+            if let Some((_, lock_end)) = self.head_syllable_lock {
+                if lock_end > new_len {
+                    self.head_syllable_lock = None;
+                }
+            }
+            if self.layout.id.is_41_key() {
+                self.rebuild_41_key_dp();
+            } else {
+                self.trie_states.pop();
+                self.beam.pop();
+                self.syl_spans_ending.pop();
+                self.dag_edges_to.pop();
+            }
             true
         } else {
             false
         }
     }
 
-    /// Commit a chosen candidate consuming `consumed_tokens` from the front of the buffer,
-    /// recording into the in-memory personal lexicon (when not in private mode) and updating left context.
     pub fn commit_candidate(&mut self, text: &str, consumed_tokens: usize) {
         if !self.private_mode && !text.is_empty() {
             self.personal.record_commit(text);
-            // Append committed text to rolling 64-char left context
             let mut combined = self.left_context.clone();
             combined.push_str(text);
             let chars: Vec<char> = combined.chars().collect();
@@ -468,8 +572,10 @@ impl DecoderEngine {
             } else {
                 combined
             };
+            self.update_left_context_tails();
         }
         self.focus_span = None;
+        self.head_syllable_lock = None;
         let consume = consumed_tokens.min(self.tokens.len());
         if consume == self.tokens.len() {
             self.tokens.clear();
@@ -488,12 +594,9 @@ impl DecoderEngine {
                     reading: l.reading.clone(),
                 })
                 .collect();
-            self.tokens.clear();
+            self.tokens = remaining;
             self.locks = shifted_locks;
-            self.reset_memo_tables();
-            for tok in remaining {
-                self.push_token_internal(tok);
-            }
+            self.rebuild_all_dp();
         }
     }
 
@@ -509,7 +612,6 @@ impl DecoderEngine {
     #[inline]
     fn span_violates_lock(&self, start: usize, end: usize) -> bool {
         for lock in &self.locks {
-            // Overlap check: allow exact match or disjoint, forbid partial/enclosing overlap
             if start < lock.end_token && end > lock.start_token {
                 return true;
             }
@@ -521,6 +623,275 @@ impl DecoderEngine {
     fn lock_ending_at(&self, end_pos: usize) -> Option<&SessionLock> {
         self.locks.iter().find(|l| l.end_token == end_pos)
     }
+
+    /// ------------------------------------------------------------------------
+    /// 41-KEY DETERMINISTIC PIPELINE (Daqian41)
+    /// ------------------------------------------------------------------------
+
+    /// Try to match a 1..3 symbol slice as an exact canonical (I?, M?, F?) syllable.
+    fn match_exact_ordered_syllable(&self, slice: &[InputToken]) -> Option<u16> {
+        let mut init = NONE_SYM;
+        let mut med = NONE_SYM;
+        let mut fin = NONE_SYM;
+        for &tok in slice {
+            let InputToken::ExactSymbol(sym) = tok else {
+                return None;
+            };
+            if is_initial(sym) {
+                if init != NONE_SYM || med != NONE_SYM || fin != NONE_SYM {
+                    return None;
+                }
+                init = sym;
+            } else if is_medial(sym) {
+                if med != NONE_SYM || fin != NONE_SYM {
+                    return None;
+                }
+                med = sym;
+            } else if is_final(sym) {
+                if fin != NONE_SYM {
+                    return None;
+                }
+                fin = sym;
+            } else {
+                return None;
+            }
+        }
+        self.phonology.lookup_syllable(init, med, fin)
+    }
+
+    /// 41-key disordered syllable remediation (e.g. `ㄛㄨˇ` -> `ㄨㄛˇ` "我", `ㄠㄏˇ` -> `ㄏㄠˇ` "好"):
+    /// accepts any 2..3 distinct-category `(I?, M?, F?)` permutation that forms a valid 412 syllable.
+    fn match_exact_disordered_syllable(&self, slice: &[InputToken]) -> Option<u16> {
+        if !(2..=3).contains(&slice.len()) {
+            return None;
+        }
+        let mut init = NONE_SYM;
+        let mut med = NONE_SYM;
+        let mut fin = NONE_SYM;
+        for &tok in slice {
+            let InputToken::ExactSymbol(sym) = tok else {
+                return None;
+            };
+            if is_initial(sym) {
+                if init != NONE_SYM {
+                    return None;
+                }
+                init = sym;
+            } else if is_medial(sym) {
+                if med != NONE_SYM {
+                    return None;
+                }
+                med = sym;
+            } else if is_final(sym) {
+                if fin != NONE_SYM {
+                    return None;
+                }
+                fin = sym;
+            } else {
+                return None;
+            }
+        }
+        self.phonology.lookup_syllable(init, med, fin)
+    }
+
+    /// Deterministic longest-valid-syllable segmentation for 41-key mode.
+    /// Never splits a valid contiguous 2-3 symbol syllable (e.g. `ㄕㄨㄣ` is always `順`),
+    /// respects explicit `Tone` hard anchors, and remediates disordered 2-3 symbol clusters
+    /// (`ㄛㄨˇ` -> `ㄨㄛˇ`, `ㄠㄏˇ` -> `ㄏㄠˇ`).
+    fn segment_41_key_deterministic(&self) -> (Vec<Deterministic41Syllable>, usize) {
+        let n = self.tokens.len();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+
+        while i < n {
+            if matches!(self.tokens[i], InputToken::Tone(_)) {
+                i += 1;
+                continue;
+            }
+
+            // 1. Check if a Tone anchor sits 1..3 tokens ahead: try canonical order first, then disordered remediation!
+            let mut matched_before_tone = false;
+            for len in (1..=3usize).rev() {
+                if i + len < n && matches!(self.tokens[i + len], InputToken::Tone(_)) {
+                    let InputToken::Tone(tone) = self.tokens[i + len] else {
+                        unreachable!()
+                    };
+                    let slice = &self.tokens[i..i + len];
+                    if slice.iter().all(|t| matches!(t, InputToken::ExactSymbol(_))) {
+                        if let Some(sid) = self
+                            .match_exact_ordered_syllable(slice)
+                            .or_else(|| self.match_exact_disordered_syllable(slice))
+                        {
+                            out.push(Deterministic41Syllable {
+                                start: i,
+                                end: i + len + 1,
+                                syllable_id: sid,
+                                tone_filter: tone,
+                            });
+                            i += len + 1;
+                            matched_before_tone = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_before_tone {
+                continue;
+            }
+
+            // 2. Standard greedy longest valid ordered syllable (3 -> 2 -> 1)
+            let mut best_ordered: Option<(usize, u16)> = None;
+            for len in (1..=3usize).rev() {
+                if i + len > n {
+                    continue;
+                }
+                let slice = &self.tokens[i..i + len];
+                if let Some(sid) = self.match_exact_ordered_syllable(slice) {
+                    best_ordered = Some((len, sid));
+                    break;
+                }
+            }
+
+            // 3. If ordered match only consumed 1 symbol (or none) at a disordered 2-3 symbol cluster
+            //    where the very next symbol can't start cleanly (e.g. `ㄛㄨ` or `ㄠㄏ`), try disordered remediation!
+            let mut chosen = best_ordered;
+            if best_ordered.map(|(l, _)| l <= 1).unwrap_or(true) {
+                for len in (2..=3usize).rev() {
+                    if i + len <= n {
+                        let slice = &self.tokens[i..i + len];
+                        if let Some(sid) = self.match_exact_disordered_syllable(slice) {
+                            // Only remediate when the cluster is at the end OR followed by a Tone / initial
+                            let at_boundary = i + len == n
+                                || matches!(self.tokens[i + len], InputToken::Tone(_))
+                                || matches!(self.tokens[i + len], InputToken::ExactSymbol(s) if is_initial(s));
+                            if at_boundary {
+                                chosen = Some((len, sid));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((len, sid)) = chosen {
+                let (end_pos, tone_filter) = if i + len < n {
+                    if let InputToken::Tone(t) = self.tokens[i + len] {
+                        (i + len + 1, t)
+                    } else {
+                        (i + len, 0)
+                    }
+                } else {
+                    (i + len, 0)
+                };
+                out.push(Deterministic41Syllable {
+                    start: i,
+                    end: end_pos,
+                    syllable_id: sid,
+                    tone_filter,
+                });
+                i = end_pos;
+            } else {
+                // Trailing incomplete initial (e.g. bare `ㄅ`, `ㄋ`, `ㄏ`) -> stop deterministic syllables here
+                break;
+            }
+        }
+
+        (out, i)
+    }
+
+    /// Format immutable raw composing text for 41-key mode: strictly preserves user-typed symbols
+    /// and user-typed explicit tones ONLY (never injects dictionary tone marks!).
+    fn format_41_key_immutable_raw(&self, syls: &[Deterministic41Syllable], consumed_end: usize) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(syls.len() + 1);
+        for s in syls {
+            let mut chunk = String::new();
+            for &tok in &self.tokens[s.start..s.end] {
+                match tok {
+                    InputToken::ExactSymbol(id) => {
+                        if let Some(ch) = sym_to_char(id) {
+                            chunk.push(ch);
+                        }
+                    }
+                    InputToken::Tone(t) => {
+                        if let Some(tc) = tone_to_char(t) {
+                            chunk.push(tc);
+                        }
+                    }
+                    InputToken::FuzzyKey(_) => {}
+                }
+            }
+            if !chunk.is_empty() {
+                parts.push(chunk);
+            }
+        }
+        if consumed_end < self.tokens.len() {
+            let tail = self.format_raw_tail(consumed_end);
+            if !tail.is_empty() {
+                parts.push(tail);
+            }
+        }
+        parts.join(" ")
+    }
+
+    /// Safe 41-key Super-Zhuyin initial abbreviation lookup (e.g. `ㄋㄏ` -> `你好`, `ㄅㄓㄉ` -> `不知道`).
+    fn lookup_41_key_abbreviation(&self) -> Option<Candidate> {
+        if !self.layout.id.is_41_key() || self.tokens.len() < 2 || self.tokens.len() > 5 {
+            return None;
+        }
+        let mut raw = String::with_capacity(self.tokens.len() * 3);
+        for &tok in &self.tokens {
+            let InputToken::ExactSymbol(id) = tok else {
+                return None;
+            };
+            raw.push(sym_to_char(id)?);
+        }
+        for &(abbr, text, reading) in &ABBREV_41KEY {
+            if raw == abbr && (self.private_mode || !self.personal.is_excluded(text)) {
+                return Some(Candidate {
+                    text: text.to_string(),
+                    reading: reading.to_string(),
+                    consumed_tokens: self.tokens.len(),
+                    score: -100,
+                    is_full_sentence: true,
+                    is_correction: false,
+                });
+            }
+        }
+        None
+    }
+
+    /// Build memoized Bigram DAG-DP tables over the deterministic 41-key syllable sequence.
+    fn rebuild_41_key_dp(&mut self) {
+        self.reset_memo_tables();
+        let n = self.tokens.len();
+        if n == 0 {
+            return;
+        }
+        for _ in 0..n {
+            self.trie_states.push(Vec::new());
+            self.syl_spans_ending.push(Vec::new());
+            self.dag_edges_to.push(Vec::new());
+            self.beam.push(Vec::new());
+        }
+
+        let (syls, _) = self.segment_41_key_deterministic();
+        for s in syls {
+            let valid_mask = self.phonology.valid_tones_mask(s.syllable_id);
+            let tone_mismatch = s.tone_filter != 0 && (valid_mask & (1u8 << (s.tone_filter - 1))) == 0;
+            let span = SylSpan {
+                start: s.start as u16,
+                syllable_id: s.syllable_id,
+                tone_filter: if tone_mismatch { 0 } else { s.tone_filter },
+                tone_mismatch,
+            };
+            self.syl_spans_ending[s.end].push(span);
+            self.populate_dp_at_pos(s.end, &[span]);
+        }
+    }
+
+    /// ------------------------------------------------------------------------
+    /// NINE-GRID INCREMENTAL MEMOIZED DAG-DP PIPELINE
+    /// ------------------------------------------------------------------------
 
     fn compute_syl_spans_ending_at(&self, end_pos: usize) -> Vec<SylSpan> {
         let mut spans = Vec::new();
@@ -540,7 +911,6 @@ impl DecoderEngine {
                 break;
             }
             let start = sym_end - len;
-            // Hard boundary anchor: never cross an embedded Tone token!
             if matches!(self.tokens[start], InputToken::Tone(_)) {
                 break;
             }
@@ -557,12 +927,17 @@ impl DecoderEngine {
                     0
                 },
             ];
-            self.match_syllables_for_masks(start as u16, len, &masks, tone_filter, false, &mut spans);
+            self.match_syllables_for_masks(
+                start as u16,
+                end_pos,
+                len,
+                &masks,
+                tone_filter,
+                false,
+                &mut spans,
+            );
         }
 
-        // If an explicit tone anchor matched zero syllables (e.g. accidental wrong tone),
-        // emit heavily demoted toneless fallback spans so the user is never dead-ended,
-        // while keeping valid tone-anchored paths strictly on top.
         if spans.is_empty() && tone_filter != 0 {
             for len in 1..=3usize {
                 if len > sym_end {
@@ -585,23 +960,42 @@ impl DecoderEngine {
                         0
                     },
                 ];
-                self.match_syllables_for_masks(start as u16, len, &masks, 0, true, &mut spans);
+                self.match_syllables_for_masks(
+                    start as u16,
+                    end_pos,
+                    len,
+                    &masks,
+                    0,
+                    true,
+                    &mut spans,
+                );
             }
         }
         spans
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_syllables_for_masks(
         &self,
         start: u16,
+        end_pos: usize,
         len: usize,
         masks: &[u64; 3],
         tone_filter: u8,
         tone_mismatch: bool,
         out: &mut Vec<SylSpan>,
     ) {
+        let head_lock = self.head_syllable_lock;
         let mut push_if_valid = |init: u8, med: u8, fin: u8| {
             if let Some(sid) = self.phonology.lookup_syllable(init, med, fin) {
+                // Enforce Lingxi left-sidebar head-syllable lock at token 0
+                if start == 0 {
+                    if let Some((locked_sid, locked_end)) = head_lock {
+                        if sid != locked_sid || end_pos != locked_end {
+                            return;
+                        }
+                    }
+                }
                 if tone_filter != 0 {
                     let valid_tones = self.phonology.valid_tones_mask(sid);
                     if (valid_tones & (1u8 << (tone_filter - 1))) == 0 {
@@ -680,7 +1074,6 @@ impl DecoderEngine {
         }
     }
 
-    /// Look up Bigram transition bonus between `prev_word` and `next_word` (with boundary fallback).
     #[inline]
     fn compute_bigram_bonus(&self, prev_word: &str, next_word: &str) -> i32 {
         if prev_word.is_empty() || next_word.is_empty() {
@@ -719,16 +1112,18 @@ impl DecoderEngine {
         0
     }
 
-    /// Cross-sentence Bigram bonus from the trailing 1..4 chars of `left_context`.
+    /// Zero-allocation cross-sentence Bigram lookup using precomputed `left_context_tails`.
+    #[inline]
     fn compute_left_context_bigram(&self, next_word: &str) -> i32 {
         if self.private_mode || self.left_context.is_empty() || next_word.is_empty() {
             return 0;
         }
-        let chars: Vec<char> = self.left_context.chars().collect();
-        let n = chars.len();
-        for len in (1..=4.min(n)).rev() {
-            let tail: String = chars[n - len..].iter().collect();
-            let b = self.lexicon.bigram_bonus(&tail, next_word);
+        for len_idx in (0..4).rev() {
+            let tail = self.left_context_tails[len_idx].as_str();
+            if tail.is_empty() {
+                continue;
+            }
+            let b = self.lexicon.bigram_bonus(tail, next_word);
             if b != 0 {
                 return b;
             }
@@ -737,9 +1132,12 @@ impl DecoderEngine {
             let mut fbuf = [0u8; 4];
             let first_s = first_ch.encode_utf8(&mut fbuf);
             if first_s != next_word {
-                for len in (1..=3.min(n)).rev() {
-                    let tail: String = chars[n - len..].iter().collect();
-                    let b = self.lexicon.bigram_bonus(&tail, first_s);
+                for len_idx in (0..3).rev() {
+                    let tail = self.left_context_tails[len_idx].as_str();
+                    if tail.is_empty() {
+                        continue;
+                    }
+                    let b = self.lexicon.bigram_bonus(tail, first_s);
                     if b != 0 {
                         return b;
                     }
@@ -749,7 +1147,6 @@ impl DecoderEngine {
         0
     }
 
-    /// 64-character left-context recurrence boost for multi-character words.
     #[inline]
     fn compute_recurrence_boost(&self, word: &str) -> i32 {
         if self.private_mode || self.left_context.is_empty() {
@@ -774,16 +1171,22 @@ impl DecoderEngine {
         out
     }
 
-    fn push_token_internal(&mut self, tok: InputToken) {
+    fn push_token_nine_grid(&mut self, tok: InputToken) {
         self.tokens.push(tok);
         let end_pos = self.tokens.len();
-
         let spans = self.compute_syl_spans_ending_at(end_pos);
+        self.syl_spans_ending.push(spans.clone());
+        self.trie_states.push(Vec::new());
+        self.dag_edges_to.push(Vec::new());
+        self.beam.push(Vec::new());
+        self.populate_dp_at_pos(end_pos, &spans);
+    }
+
+    fn populate_dp_at_pos(&mut self, end_pos: usize, spans: &[SylSpan]) {
         let mut new_trie_states: Vec<TriePrefixState> = Vec::new();
         let mut candidates_beam: Vec<BeamNode> = Vec::new();
         let mut new_dag_edges: Vec<DagPhraseEdge> = Vec::new();
 
-        // Check if a session lock terminates cleanly at `end_pos`
         if let Some(lock) = self.lock_ending_at(end_pos).cloned() {
             let start = lock.start_token;
             if !self.beam[start].is_empty() {
@@ -793,6 +1196,7 @@ impl DecoderEngine {
                     text: lock.text.clone(),
                     reading: lock.reading.clone(),
                     base_step_score: 0,
+                    raw_entry_score: 0,
                     last_syllable_id: u16::MAX,
                     locked: true,
                     tone_mismatch: false,
@@ -804,10 +1208,10 @@ impl DecoderEngine {
             let mut matched_entries: Vec<LexiconEntry<'_>> =
                 Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
 
-            for &span in &spans {
+            for &span in spans {
                 let start = span.start as usize;
 
-                // 1. Depth-1 Trie transition (single-syllable words)
+                // 1. Depth-1 Trie transition
                 if !self.span_violates_lock(start, end_pos) {
                     if let Some(best_prev) = self.beam[start].first() {
                         if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
@@ -902,7 +1306,37 @@ impl DecoderEngine {
             }
         }
 
-        // Prune active Trie prefix states
+        // Trusted Dictionary Hit protection: when `0..end_pos` directly hits a single strong
+        // multi-char dictionary phrase that leads competing direct phrases by >= 250 milli-log10,
+        // shield it against noisy single-char Bigram patchwork (e.g. 優化 vs 有+化).
+        let mut best_direct: Option<(usize, i32)> = None;
+        let mut second_direct_score = i32::MIN;
+        for (idx, e) in new_dag_edges.iter().enumerate() {
+            if e.start == 0 && !e.tone_mismatch && !e.locked && e.text.chars().count() >= 2 {
+                let sc = e.raw_entry_score as i32;
+                if sc >= TRUSTED_DICT_SCORE_FLOOR {
+                    match best_direct {
+                        None => best_direct = Some((idx, sc)),
+                        Some((_, bsc)) if sc > bsc => {
+                            second_direct_score = bsc;
+                            best_direct = Some((idx, sc));
+                        }
+                        Some(_) if sc > second_direct_score => {
+                            second_direct_score = sc;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some((best_idx, best_sc)) = best_direct {
+            if second_direct_score == i32::MIN || best_sc >= second_direct_score + 250 {
+                new_dag_edges[best_idx].base_step_score += TRUSTED_DICT_HIT_BONUS;
+                let trusted_edge = new_dag_edges[best_idx].clone();
+                self.expand_single_edge(&trusted_edge, &mut candidates_beam);
+            }
+        }
+
         if new_trie_states.len() > MAX_TRIE_STATES_PER_POS {
             new_trie_states.sort_unstable_by(|a, b| {
                 let ka = a.best_prefix_score + (a.syl_len as i32) * 350;
@@ -912,7 +1346,6 @@ impl DecoderEngine {
             new_trie_states.truncate(MAX_TRIE_STATES_PER_POS);
         }
 
-        // Deduplicate and bound DAG edges ending at `end_pos` for fast Yen's KSP
         new_dag_edges.sort_unstable_by(|a, b| b.base_step_score.cmp(&a.base_step_score));
         let mut dedup_edges: Vec<DagPhraseEdge> =
             Vec::with_capacity(new_dag_edges.len().min(MAX_DAG_EDGES_PER_POS));
@@ -926,7 +1359,6 @@ impl DecoderEngine {
             }
         }
 
-        // Sort & deduplicate beam hypotheses, strictly enforcing <= MAX_BEAM_NODES (<= 170)
         candidates_beam.sort_unstable_by(|a, b| b.score.cmp(&a.score));
         let mut pruned_beam: Vec<BeamNode> =
             Vec::with_capacity(candidates_beam.len().min(MAX_BEAM_NODES));
@@ -940,10 +1372,9 @@ impl DecoderEngine {
             }
         }
 
-        self.syl_spans_ending.push(spans);
-        self.trie_states.push(new_trie_states);
-        self.dag_edges_to.push(dedup_edges);
-        self.beam.push(pruned_beam);
+        self.trie_states[end_pos] = new_trie_states;
+        self.dag_edges_to[end_pos] = dedup_edges;
+        self.beam[end_pos] = pruned_beam;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -963,7 +1394,8 @@ impl DecoderEngine {
             return;
         }
         let explicit_tones_count = req_tones.iter().filter(|&&t| t != 0).count() as i32;
-        let cohesion_bonus = ((syl_len as i32) - 1) * PHRASE_COHESION_BONUS_PER_SYL;
+        // McBopomofo Unigram word-length compensation: 2.7^(len - 1)
+        let length_comp = ((syl_len as i32) - 1) * PHRASE_LENGTH_COMPENSATION_PER_SYL;
         let mismatch_pen = if tone_mismatch { TONE_MISMATCH_PENALTY } else { 0 };
         let last_sid = syl_ids[(syl_len as usize) - 1];
 
@@ -978,7 +1410,7 @@ impl DecoderEngine {
             };
             let recurrence_boost = self.compute_recurrence_boost(entry.text);
             let base_step_score = (entry.score as i32) - WORD_BOUNDARY_PENALTY
-                + cohesion_bonus
+                + length_comp
                 + explicit_tones_count * EXPLICIT_TONE_BONUS
                 + personal_boost
                 + recurrence_boost
@@ -993,6 +1425,7 @@ impl DecoderEngine {
                     entry.tones_packed,
                 ),
                 base_step_score,
+                raw_entry_score: entry.score,
                 last_syllable_id: last_sid,
                 locked: false,
                 tone_mismatch,
@@ -1007,7 +1440,7 @@ impl DecoderEngine {
         if self.beam[start].is_empty() {
             return;
         }
-        let prev_limit = self.beam[start].len().min(16);
+        let prev_limit = self.beam[start].len().min(10);
         for (prev_idx, prev_node) in self.beam[start][..prev_limit].iter().enumerate() {
             let bigram_bonus = if start == 0 {
                 self.compute_left_context_bigram(&edge.text)
@@ -1029,7 +1462,6 @@ impl DecoderEngine {
         }
     }
 
-    /// Reconstruct segments, full surface text, and canonical reading from `beam[end_pos][beam_idx]`.
     fn reconstruct_segments(&self, end_pos: usize, beam_idx: usize) -> Vec<ComposingSegment> {
         let mut segs: Vec<ComposingSegment> = Vec::new();
         let mut pos = end_pos;
@@ -1052,17 +1484,16 @@ impl DecoderEngine {
         segs
     }
 
-    /// Yen's K-Shortest Path over `dag_edges_to[0..=n]` to yield diverse, globally optimal
-    /// full-coverage sentences scored with Bigram transitions.
+    /// Bounded Yen's K-Shortest Path (K <= 8) with zero-copy spur search.
     fn extract_yen_k_shortest_paths(&self, k_target: usize) -> Vec<Candidate> {
         let n = self.tokens.len();
         if n == 0 || self.beam[n].is_empty() {
             return Vec::new();
         }
+        let k_capped = k_target.min(8);
 
-        // Convert top beam path into edge sequence A[0]
-        let mut accepted: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::with_capacity(k_target);
-        let mut accepted_texts: HashSet<String> = HashSet::with_capacity(k_target * 2);
+        let mut accepted: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::with_capacity(k_capped);
+        let mut accepted_texts: HashSet<String> = HashSet::with_capacity(k_capped * 2);
 
         let top_segs = self.reconstruct_segments(n, 0);
         let mut top_edges: Vec<DagPhraseEdge> = Vec::with_capacity(top_segs.len());
@@ -1079,6 +1510,7 @@ impl DecoderEngine {
                     text: seg.text.clone(),
                     reading: seg.reading.clone(),
                     base_step_score: 0,
+                    raw_entry_score: 0,
                     last_syllable_id: u16::MAX,
                     locked: seg.locked,
                     tone_mismatch: false,
@@ -1089,47 +1521,50 @@ impl DecoderEngine {
         accepted_texts.insert(top_text);
         accepted.push((self.beam[n][0].score, top_edges));
 
-        // Candidate pool B for Yen's spur deviations
         let mut pool_b: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::new();
         let mut pool_b_texts: HashSet<String> = HashSet::new();
 
-        for k in 1..k_target {
+        for k in 1..k_capped {
             let prev_edges = &accepted[k - 1].1;
             let mut root_score = 0i32;
+            // Bound spur expansion to at most the last 6 segments for O(1) bounded long-sentence latency
+            let spur_window_start = prev_edges.len().saturating_sub(6);
 
             for spur_idx in 0..prev_edges.len() {
                 let spur_pos = prev_edges[spur_idx].start as usize;
                 let root_slice = &prev_edges[..spur_idx];
                 let root_last_word = root_slice.last().map(|e| e.text.as_str()).unwrap_or("");
 
-                // Forbid spur edges already taken by any accepted path sharing `root_slice`
-                let mut forbidden: HashSet<(u16, u16, &str)> = HashSet::new();
-                for (_, path) in &accepted {
-                    if path.len() > spur_idx
-                        && path[..spur_idx]
-                            .iter()
-                            .zip(root_slice.iter())
-                            .all(|(a, b)| a.start == b.start && a.end == b.end && a.text == b.text)
+                if spur_idx >= spur_window_start {
+                    let mut forbidden: HashSet<(u16, u16, &str)> = HashSet::new();
+                    for (_, path) in &accepted {
+                        if path.len() > spur_idx
+                            && path[..spur_idx]
+                                .iter()
+                                .zip(root_slice.iter())
+                                .all(|(a, b)| {
+                                    a.start == b.start && a.end == b.end && a.text == b.text
+                                })
+                        {
+                            let fe = &path[spur_idx];
+                            forbidden.insert((fe.start, fe.end, fe.text.as_str()));
+                        }
+                    }
+
+                    if let Some((spur_score, spur_edges)) =
+                        self.best_path_from_spur(spur_pos, root_last_word, &forbidden)
                     {
-                        let fe = &path[spur_idx];
-                        forbidden.insert((fe.start, fe.end, fe.text.as_str()));
+                        let total_score = root_score + spur_score;
+                        let mut combined = Vec::with_capacity(root_slice.len() + spur_edges.len());
+                        combined.extend_from_slice(root_slice);
+                        combined.extend(spur_edges);
+                        let surf: String = combined.iter().map(|e| e.text.as_str()).collect();
+                        if !accepted_texts.contains(&surf) && pool_b_texts.insert(surf) {
+                            pool_b.push((total_score, combined));
+                        }
                     }
                 }
 
-                if let Some((spur_score, spur_edges)) =
-                    self.best_path_from_spur(spur_pos, root_last_word, &forbidden)
-                {
-                    let total_score = root_score + spur_score;
-                    let mut combined = Vec::with_capacity(root_slice.len() + spur_edges.len());
-                    combined.extend_from_slice(root_slice);
-                    combined.extend(spur_edges);
-                    let surf: String = combined.iter().map(|e| e.text.as_str()).collect();
-                    if !accepted_texts.contains(&surf) && pool_b_texts.insert(surf) {
-                        pool_b.push((total_score, combined));
-                    }
-                }
-
-                // Advance root_score along prev_edges[spur_idx]
                 let cur_e = &prev_edges[spur_idx];
                 let bg = if spur_pos == 0 {
                     self.compute_left_context_bigram(&cur_e.text)
@@ -1142,7 +1577,6 @@ impl DecoderEngine {
             if pool_b.is_empty() {
                 break;
             }
-            // Pick highest-scoring spur candidate from B
             let mut best_i = 0usize;
             for i in 1..pool_b.len() {
                 if pool_b[i].0 > pool_b[best_i].0 {
@@ -1155,7 +1589,6 @@ impl DecoderEngine {
             accepted.push(best);
         }
 
-        // Convert accepted Yen's paths into immutable Candidates
         accepted
             .into_iter()
             .map(|(score, edges)| {
@@ -1178,7 +1611,6 @@ impl DecoderEngine {
             .collect()
     }
 
-    /// Fast zero-string-clone forward Bigram DP from `spur_pos` to `n` avoiding `forbidden` spur edges.
     fn best_path_from_spur<'a>(
         &'a self,
         spur_pos: usize,
@@ -1204,12 +1636,11 @@ impl DecoderEngine {
             last_word: root_last_word,
         });
 
-        let mut cands: Vec<SpurNode<'a>> = Vec::with_capacity(32);
+        let mut cands: Vec<SpurNode<'a>> = Vec::with_capacity(24);
         for pos in (spur_pos + 1)..=n {
             cands.clear();
             let edges = &self.dag_edges_to[pos];
-            // Only examine top 24 incoming edges per position for bounded sub-millisecond KSP
-            let edge_limit = edges.len().min(24);
+            let edge_limit = edges.len().min(16);
             for (e_idx, edge) in edges[..edge_limit].iter().enumerate() {
                 let st = edge.start as usize;
                 if st < spur_pos || dp[st].is_empty() {
@@ -1238,11 +1669,11 @@ impl DecoderEngine {
                 continue;
             }
             cands.sort_unstable_by(|a, b| b.score.cmp(&a.score));
-            let mut kept: Vec<SpurNode<'a>> = Vec::with_capacity(3);
+            let mut kept: Vec<SpurNode<'a>> = Vec::with_capacity(2);
             for &c in &cands {
                 if !kept.iter().any(|k| k.last_word == c.last_word) {
                     kept.push(c);
-                    if kept.len() >= 3 {
+                    if kept.len() >= 2 {
                         break;
                     }
                 }
@@ -1265,16 +1696,179 @@ impl DecoderEngine {
         Some((best_score, path))
     }
 
-    /// Conservative adjacent-key typo correction:
-    /// Triggered ONLY when original keys lack a reasonable phrase/sentence match (`n <= 9`),
-    /// and replacing a single fuzzy key with an orthogonally adjacent key yields a high-frequency
-    /// full-coverage lexicon phrase (`score >= CORRECTION_HIGH_FREQ_FLOOR`).
+    /// Compute Lingxi-style left sidebar exact starting-syllable options for nine-grid mode.
+    /// Always enumerates ALL valid starting syllables from `tokens[0..1..4]` (ignoring active head lock
+    /// so the user can freely switch between locked syllables or tap again to unlock!).
+    pub fn compute_head_syllables(&self) -> Vec<HeadSyllableOption> {
+        let n = self.tokens.len();
+        if self.layout.id.is_41_key() || n == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(i32, HeadSyllableOption)> = Vec::new();
+        let mut seen: HashSet<(u16, usize)> = HashSet::new();
+
+        let max_end = n.min(4);
+        for end_pos in 1..=max_end {
+            let (sym_end, tone_filter) = match self.tokens[end_pos - 1] {
+                InputToken::Tone(t) => (end_pos - 1, t),
+                _ => (end_pos, 0u8),
+            };
+            if sym_end == 0 || sym_end > 3 {
+                continue;
+            }
+            if self.tokens[..sym_end]
+                .iter()
+                .any(|t| matches!(t, InputToken::Tone(_)))
+            {
+                continue;
+            }
+            let masks = [
+                self.token_sym_mask(self.tokens[0]),
+                if sym_end >= 2 {
+                    self.token_sym_mask(self.tokens[1])
+                } else {
+                    0
+                },
+                if sym_end >= 3 {
+                    self.token_sym_mask(self.tokens[2])
+                } else {
+                    0
+                },
+            ];
+            let mut tmp_spans = Vec::new();
+            // Temporarily evaluate without head_syllable_lock filter
+            self.match_syllables_unfiltered(0, sym_end, &masks, tone_filter, &mut tmp_spans);
+            for sp in tmp_spans {
+                if !seen.insert((sp.syllable_id, end_pos)) {
+                    continue;
+                }
+                let Some(root_node) = self.lexicon.root_child(sp.syllable_id) else {
+                    continue;
+                };
+                let best_entry_sc = self
+                    .lexicon
+                    .node_entry(root_node, 0)
+                    .map(|e| e.score as i32)
+                    .unwrap_or(-9000);
+                // Prefer longer valid starting syllables slightly (e.g. ㄊㄞ over bare ㄜ)
+                let rank_sc = best_entry_sc + (sym_end as i32) * 420;
+                let selected = self.head_syllable_lock == Some((sp.syllable_id, end_pos));
+                scored.push((
+                    rank_sc,
+                    HeadSyllableOption {
+                        syllable_id: sp.syllable_id,
+                        text: SYLLABLES[sp.syllable_id as usize].text.to_string(),
+                        end_token: end_pos,
+                        selected,
+                    },
+                ));
+            }
+        }
+
+        scored.sort_unstable_by(|a, b| {
+            b.1.selected
+                .cmp(&a.1.selected)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        scored.into_iter().take(8).map(|(_, opt)| opt).collect()
+    }
+
+    fn match_syllables_unfiltered(
+        &self,
+        start: u16,
+        len: usize,
+        masks: &[u64; 3],
+        tone_filter: u8,
+        out: &mut Vec<SylSpan>,
+    ) {
+        let mut push_if_valid = |init: u8, med: u8, fin: u8| {
+            if let Some(sid) = self.phonology.lookup_syllable(init, med, fin) {
+                if tone_filter != 0 {
+                    let valid_tones = self.phonology.valid_tones_mask(sid);
+                    if (valid_tones & (1u8 << (tone_filter - 1))) == 0 {
+                        return;
+                    }
+                }
+                out.push(SylSpan {
+                    start,
+                    syllable_id: sid,
+                    tone_filter,
+                    tone_mismatch: false,
+                });
+            }
+        };
+        match len {
+            1 => {
+                let mut m = masks[0];
+                while m != 0 {
+                    let s = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    if is_initial(s) {
+                        push_if_valid(s, NONE_SYM, NONE_SYM);
+                    } else if is_medial(s) {
+                        push_if_valid(NONE_SYM, s, NONE_SYM);
+                    } else if is_final(s) {
+                        push_if_valid(NONE_SYM, NONE_SYM, s);
+                    }
+                }
+            }
+            2 => {
+                let mut a = masks[0];
+                while a != 0 {
+                    let s0 = a.trailing_zeros() as u8;
+                    a &= a - 1;
+                    let mut b = masks[1];
+                    while b != 0 {
+                        let s1 = b.trailing_zeros() as u8;
+                        b &= b - 1;
+                        if is_initial(s0) && is_medial(s1) {
+                            push_if_valid(s0, s1, NONE_SYM);
+                        } else if is_initial(s0) && is_final(s1) {
+                            push_if_valid(s0, NONE_SYM, s1);
+                        } else if is_medial(s0) && is_final(s1) {
+                            push_if_valid(NONE_SYM, s0, s1);
+                        }
+                    }
+                }
+            }
+            3 => {
+                let mut a = masks[0] & INITIALS_MASK;
+                let b_all = masks[1] & crate::phonology::MEDIALS_MASK;
+                let c_all = masks[2] & crate::phonology::FINALS_MASK;
+                if a == 0 || b_all == 0 || c_all == 0 {
+                    return;
+                }
+                while a != 0 {
+                    let s0 = a.trailing_zeros() as u8;
+                    a &= a - 1;
+                    let mut b = b_all;
+                    while b != 0 {
+                        let s1 = b.trailing_zeros() as u8;
+                        b &= b - 1;
+                        let mut c = c_all;
+                        while c != 0 {
+                            let s2 = c.trailing_zeros() as u8;
+                            c &= c - 1;
+                            push_if_valid(s0, s1, s2);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn find_conservative_neighbor_correction(
         &self,
         already_seen: &HashSet<String>,
     ) -> Option<Candidate> {
         let n = self.tokens.len();
-        if !(2..=9).contains(&n) || !self.locks.is_empty() || self.focus_span.is_some() {
+        if self.layout.id.is_41_key()
+            || !(2..=9).contains(&n)
+            || !self.locks.is_empty()
+            || self.head_syllable_lock.is_some()
+            || self.focus_span.is_some()
+        {
             return None;
         }
         let fuzzy_positions: Vec<usize> = self
@@ -1290,11 +1884,9 @@ impl DecoderEngine {
             return None;
         }
 
-        // Fast-path exit: skip whenever original keys already match a strong lexicon phrase
-        // or decode cleanly as a high-confidence multi-word sequence.
         let has_strong_direct_phrase = self.dag_edges_to[n]
             .iter()
-            .any(|e| e.start == 0 && !e.tone_mismatch && e.base_step_score >= -4300);
+            .any(|e| e.start == 0 && !e.tone_mismatch && (e.raw_entry_score as i32) >= -4300);
         if has_strong_direct_phrase {
             return None;
         }
@@ -1336,7 +1928,6 @@ impl DecoderEngine {
         })
     }
 
-    /// Lightweight Trie walk checking if `toks[0..len]` directly matches a single lexicon phrase.
     fn lookup_direct_full_phrase_for_tokens(
         &self,
         toks: &[InputToken],
@@ -1376,14 +1967,7 @@ impl DecoderEngine {
                         0
                     },
                 ];
-                self.match_syllables_for_masks(
-                    start as u16,
-                    len,
-                    &masks,
-                    tone_filter,
-                    false,
-                    &mut spans,
-                );
+                self.match_syllables_unfiltered(start as u16, len, &masks, tone_filter, &mut spans);
             }
 
             for span in spans {
@@ -1411,8 +1995,8 @@ impl DecoderEngine {
                     }
                 }
             }
-            if states[end_pos].len() > 64 {
-                states[end_pos].truncate(64);
+            if states[end_pos].len() > 48 {
+                states[end_pos].truncate(48);
             }
         }
 
@@ -1433,7 +2017,8 @@ impl DecoderEngine {
                 }
                 let sc = e.score as i32;
                 if best.as_ref().map(|b| sc > b.0).unwrap_or(true) {
-                    let reading = Self::format_phrase_reading(&sids[..*slen as usize], e.tones_packed);
+                    let reading =
+                        Self::format_phrase_reading(&sids[..*slen as usize], e.tones_packed);
                     best = Some((sc, e.text.to_string(), reading));
                 }
             }
@@ -1441,12 +2026,10 @@ impl DecoderEngine {
         best
     }
 
-    /// Collect candidates strictly matching token span `[fs..fe]` for on-spot composing edit.
     fn collect_focus_span_candidates(&self, fs: usize, fe: usize, limit: usize) -> Vec<Candidate> {
         let mut raw: Vec<Candidate> = Vec::new();
         let mut entries = Vec::new();
 
-        // 1. Lexicon phrases matching exactly `[fs..fe]`
         for st in &self.trie_states[fe] {
             if st.phrase_start as usize != fs {
                 continue;
@@ -1480,7 +2063,6 @@ impl DecoderEngine {
             }
         }
 
-        // 2. Also include single-syllable readings spanning `[fs..fe]` directly from `syl_spans_ending`
         for span in &self.syl_spans_ending[fe] {
             if span.start as usize != fs {
                 continue;
@@ -1633,11 +2215,6 @@ impl DecoderEngine {
         out
     }
 
-    /// Produce an immutable Top-K candidate snapshot following Phase 2 strict ranking:
-    /// 1. Full-coverage Yen's KSP sentences first
-    /// 2. Multi-length head phrases in 4 / 3 / 2 round-robin order
-    /// 3. Single characters (and isolated-tone / mismatch paths demoted to tail)
-    /// 4. Conservative adjacent-key typo correction inserted strictly at slot #4 (index 3) if triggered.
     pub fn snapshot(&self, session_id: u64, top_k: usize) -> DecodeSnapshot {
         let n = self.tokens.len();
         let active_tone = match self.tokens.last() {
@@ -1656,6 +2233,7 @@ impl DecoderEngine {
                 valid_tones_mask,
                 active_tone: 0,
                 token_count: 0,
+                head_syllables: Vec::new(),
                 segments: Vec::new(),
                 focus_start: None,
                 focus_end: None,
@@ -1664,11 +2242,30 @@ impl DecoderEngine {
         }
 
         let limit = top_k.max(4);
+        let is_41 = self.layout.id.is_41_key();
+        let head_syllables = if is_41 {
+            Vec::new()
+        } else {
+            self.compute_head_syllables()
+        };
+
         let mut candidates: Vec<Candidate> = Vec::with_capacity(limit);
         let mut seen_texts: HashSet<String> = HashSet::with_capacity(limit * 2);
 
-        // Reconstruct top segments & primary reading
-        let (segments, composing_reading) = if !self.beam[n].is_empty() {
+        // Compute composing reading & segments:
+        // In 41-key mode, `composing_reading` is strictly immutable raw typed Bopomofo (no injected tones!).
+        let (segments, composing_reading) = if is_41 {
+            let (syls, consumed_end) = self.segment_41_key_deterministic();
+            let raw_reading = self.format_41_key_immutable_raw(&syls, consumed_end);
+            let segs = if !self.beam[n].is_empty() {
+                self.reconstruct_segments(n, 0)
+            } else if consumed_end > 0 && !self.beam[consumed_end].is_empty() {
+                self.reconstruct_segments(consumed_end, 0)
+            } else {
+                Vec::new()
+            };
+            (segs, raw_reading)
+        } else if !self.beam[n].is_empty() {
             let segs = self.reconstruct_segments(n, 0);
             let reading = segs
                 .iter()
@@ -1714,7 +2311,7 @@ impl DecoderEngine {
             }
         };
 
-        // If on-spot edit focus is active, prioritize replacement candidates for `[fs..fe]`
+        // Focus-edit mode
         if let Some((fs, fe)) = self.focus_span {
             let focus_cands = self.collect_focus_span_candidates(fs, fe, limit);
             return DecodeSnapshot {
@@ -1725,6 +2322,7 @@ impl DecoderEngine {
                 valid_tones_mask,
                 active_tone,
                 token_count: n,
+                head_syllables,
                 segments,
                 focus_start: Some(fs),
                 focus_end: Some(fe),
@@ -1732,7 +2330,16 @@ impl DecoderEngine {
             };
         }
 
-        // Tier 1: Full-coverage Yen's K-Shortest Path sentences
+        // 41-key safe Super-Zhuyin abbreviation (strictly 41-key mode only!)
+        if is_41 {
+            if let Some(abbr_cand) = self.lookup_41_key_abbreviation() {
+                if seen_texts.insert(abbr_cand.text.clone()) {
+                    candidates.push(abbr_cand);
+                }
+            }
+        }
+
+        // Tier 1: Full-coverage Yen's K-Shortest Path sentences (K <= 8)
         if !self.beam[n].is_empty() {
             let yen_cap = if n <= 4 { YEN_K_PATHS.min(limit) } else { 3.min(limit) };
             for c in self.extract_yen_k_shortest_paths(yen_cap) {
@@ -1744,7 +2351,6 @@ impl DecoderEngine {
                 }
             }
         } else if !segments.is_empty() {
-            // Incomplete tail: show best valid prefix
             let valid_end = segments
                 .iter()
                 .filter(|s| s.end_token < n)
@@ -1772,7 +2378,7 @@ impl DecoderEngine {
             }
         }
 
-        // Tier 2 & Tier 3: Head candidates grouped by char length (4 / 3 / 2 round-robin -> 1-char -> demoted)
+        // Tier 2 & Tier 3: Head candidates in strict 4 / 3 / 2 round-robin -> 1-char -> demoted
         if candidates.len() < limit {
             let mut buckets: HashMap<usize, Vec<Candidate>> = HashMap::new();
             let mut demoted: Vec<Candidate> = Vec::new();
@@ -1802,7 +2408,7 @@ impl DecoderEngine {
                         };
                         let bg = self.compute_left_context_bigram(entry.text);
                         let sort_score = (entry.score as i32)
-                            + ((st.syl_len as i32) - 1) * PHRASE_COHESION_BONUS_PER_SYL
+                            + ((st.syl_len as i32) - 1) * PHRASE_LENGTH_COMPENSATION_PER_SYL
                             + personal_boost
                             + bg;
 
@@ -1824,7 +2430,6 @@ impl DecoderEngine {
                 }
             }
 
-            // Sort each length bucket by score descending
             for list in buckets.values_mut() {
                 list.sort_unstable_by(|a, b| {
                     b.score
@@ -1833,7 +2438,6 @@ impl DecoderEngine {
                 });
             }
 
-            // First emit any full-coverage single-phrase matches (e.g. 5+ char idioms)
             for (&len, list) in &buckets {
                 if len >= 5 {
                     for c in list {
@@ -1847,7 +2451,6 @@ impl DecoderEngine {
                 }
             }
 
-            // Strict 4 -> 3 -> 2 multi-length round-robin polling
             let mut idx_4 = 0usize;
             let mut idx_3 = 0usize;
             let mut idx_2 = 0usize;
@@ -1889,7 +2492,6 @@ impl DecoderEngine {
                 }
             }
 
-            // Tier 3: Single characters (demoting standalone isolated tone chars to the tail)
             if let Some(b1) = buckets.get(&1) {
                 for c in b1 {
                     if candidates.len() >= limit {
@@ -1906,7 +2508,6 @@ impl DecoderEngine {
                 }
             }
 
-            // Tail: strictly demoted tone-mismatch / isolated-tone entries
             demoted.sort_unstable_by(|a, b| b.score.cmp(&a.score));
             for c in demoted {
                 if candidates.len() >= limit {
@@ -1927,7 +2528,6 @@ impl DecoderEngine {
             }
         }
 
-        // Fallback preview for single-key incomplete initial (e.g. Nokia10 key '1' = ㄅㄆㄇㄈ)
         if candidates.is_empty() && n == 1 {
             let mask = self.token_sym_mask(self.tokens[0]);
             let mut m = mask;
@@ -1958,6 +2558,7 @@ impl DecoderEngine {
             valid_tones_mask,
             active_tone,
             token_count: n,
+            head_syllables,
             segments,
             focus_start: None,
             focus_end: None,

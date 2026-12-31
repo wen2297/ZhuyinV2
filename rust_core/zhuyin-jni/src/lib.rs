@@ -348,6 +348,36 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLockHeadSyllable<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    syllable_id: jint,
+    end_token: jint,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        if syllable_id < 0 || end_token <= 0 {
+            h.engine.clear_head_syllable_lock();
+        } else {
+            let _ = h
+                .engine
+                .lock_head_syllable(syllable_id as u16, end_token as usize);
+        }
+        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
+        to_utf8_byte_array(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeForgetCandidate<
     'local,
 >(

@@ -11,6 +11,8 @@ pub enum LayoutId {
     Nokia10 = 1,
     /// Experimental: 嚴格 9 鍵聲韻正交實驗組
     Orthogonal9 = 2,
+    /// Full 41-key standard Daqian keyboard (exact symbols + deterministic pipeline)
+    Daqian41 = 3,
 }
 
 impl LayoutId {
@@ -18,8 +20,14 @@ impl LayoutId {
         match v {
             1 => LayoutId::Nokia10,
             2 => LayoutId::Orthogonal9,
+            3 => LayoutId::Daqian41,
             _ => LayoutId::Daqian11,
         }
+    }
+
+    #[inline]
+    pub fn is_41_key(self) -> bool {
+        self == LayoutId::Daqian41
     }
 
     pub fn key_definitions(self) -> &'static [(u8, &'static str)] {
@@ -27,6 +35,7 @@ impl LayoutId {
             LayoutId::Daqian11 => &DAQIAN11_KEYS,
             LayoutId::Nokia10 => &NOKIA10_KEYS,
             LayoutId::Orthogonal9 => &ORTHOGONAL9_KEYS,
+            LayoutId::Daqian41 => &[],
         }
     }
 }
@@ -193,6 +202,7 @@ impl LayoutMap {
                 b'9' => b"68",
                 _ => b"",
             },
+            LayoutId::Daqian41 => b"",
         }
     }
 }

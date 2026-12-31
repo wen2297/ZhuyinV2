@@ -32,6 +32,8 @@ enum class KeyboardHeightPreset(val id: Int, val label: String, val gridHeightDp
 @Immutable
 data class ImeSettings(
     val layout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
+    /** Remembers user's preferred nine-grid layout so 九宮格 ⇄ 41 鍵 toggle returns to it. */
+    val lastNineGridLayout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
     /** Invisible hitbox inset percentage on each edge (0..20, default 5). */
     val hitboxInsetPercent: Int = 5,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -59,25 +61,57 @@ class ImePreferences(context: Context) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
 
-    private fun readSettings(): ImeSettings = ImeSettings(
-        layout = KeyboardLayout.fromId(prefs.getInt(KEY_LAYOUT, KeyboardLayout.DAQIAN_11.id)),
-        hitboxInsetPercent = prefs.getInt(KEY_HITBOX_INSET, 5).coerceIn(0, 20),
-        themeMode = ThemeMode.fromId(prefs.getInt(KEY_THEME, ThemeMode.SYSTEM.id)),
-        keyboardHeight = KeyboardHeightPreset.fromId(
-            prefs.getInt(KEY_HEIGHT_PRESET, KeyboardHeightPreset.STANDARD.id)
-        ),
-        extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
-        hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
-        maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
-    )
+    private fun readSettings(): ImeSettings {
+        val current = KeyboardLayout.fromId(prefs.getInt(KEY_LAYOUT, KeyboardLayout.DAQIAN_11.id))
+        val storedNineGrid = KeyboardLayout.fromId(
+            prefs.getInt(KEY_LAST_NINE_GRID_LAYOUT, KeyboardLayout.DAQIAN_11.id)
+        )
+        val safeNineGrid = if (storedNineGrid.isNineGrid) storedNineGrid else KeyboardLayout.DAQIAN_11
+        return ImeSettings(
+            layout = current,
+            lastNineGridLayout = if (current.isNineGrid) current else safeNineGrid,
+            hitboxInsetPercent = prefs.getInt(KEY_HITBOX_INSET, 5).coerceIn(0, 20),
+            themeMode = ThemeMode.fromId(prefs.getInt(KEY_THEME, ThemeMode.SYSTEM.id)),
+            keyboardHeight = KeyboardHeightPreset.fromId(
+                prefs.getInt(KEY_HEIGHT_PRESET, KeyboardHeightPreset.STANDARD.id)
+            ),
+            extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
+            hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
+            maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
+        )
+    }
 
     fun refresh() {
         _settings.value = readSettings()
     }
 
     fun setLayout(layout: KeyboardLayout) {
-        prefs.edit().putInt(KEY_LAYOUT, layout.id).apply()
-        _settings.value = _settings.value.copy(layout = layout)
+        val edit = prefs.edit().putInt(KEY_LAYOUT, layout.id)
+        val nextNineGrid = if (layout.isNineGrid) {
+            edit.putInt(KEY_LAST_NINE_GRID_LAYOUT, layout.id)
+            layout
+        } else {
+            _settings.value.lastNineGridLayout
+        }
+        edit.apply()
+        _settings.value = _settings.value.copy(
+            layout = layout,
+            lastNineGridLayout = nextNineGrid,
+        )
+    }
+
+    /**
+     * One-tap instant toggle between 41-key Daqian full keyboard and user's preferred nine-grid layout.
+     */
+    fun toggle41KeyMode(): KeyboardLayout {
+        val cur = _settings.value
+        val target = if (cur.layout.is41Key) {
+            cur.lastNineGridLayout
+        } else {
+            KeyboardLayout.DAQIAN_41
+        }
+        setLayout(target)
+        return target
     }
 
     fun setHitboxInsetPercent(percent: Int) {
@@ -120,6 +154,7 @@ class ImePreferences(context: Context) {
     companion object {
         private const val PREFS_NAME = "zhuyin_v2_prefs"
         private const val KEY_LAYOUT = "layout_id"
+        private const val KEY_LAST_NINE_GRID_LAYOUT = "last_nine_grid_layout_id"
         private const val KEY_HITBOX_INSET = "hitbox_inset_pct"
         private const val KEY_THEME = "theme_mode"
         private const val KEY_HEIGHT_PRESET = "keyboard_height_preset"

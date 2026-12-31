@@ -14,6 +14,20 @@ object BopomofoSymbols {
         if (idx < 0) return true
         return (dimmingMask and (1L shl idx)) != 0L
     }
+
+    /**
+     * Packs legality bits for a single keycap's symbols into an Int so Compose can skip
+     * recomposing unaffected keycaps when dimmingMask changes on other keys.
+     */
+    fun keyDimBits(dimmingMask: Long, symbols: String): Int {
+        var bits = 0
+        for (i in symbols.indices) {
+            if (isSymbolBright(dimmingMask, symbols[i])) {
+                bits = bits or (1 shl i)
+            }
+        }
+        return bits
+    }
 }
 
 @Immutable
@@ -22,6 +36,87 @@ data class KeySpec(
     val symbols: String,
     val primaryLabel: String = symbols,
 )
+
+@Immutable
+sealed interface Daqian41Key {
+    val label: String
+
+    @Immutable
+    data class Bopomofo(
+        val symbol: Char,
+        val symId: Int = BopomofoSymbols.symbolIndex(symbol),
+    ) : Daqian41Key {
+        override val label: String = symbol.toString()
+    }
+
+    @Immutable
+    data class Tone(
+        val symbol: Char,
+        val toneId: Int,
+        /** Extra bottom edge inset + downward-slip rejection to avoid accidental Row 2 hits. */
+        val guardDownward: Boolean = true,
+    ) : Daqian41Key {
+        override val label: String = symbol.toString()
+    }
+}
+
+/**
+ * Standard Taiwan Daqian 41-key full Bopomofo keyboard layout (37 phonetic symbols + 4 tone keys).
+ * Row 1 contains the 4 tone keys (ˇ ˋ ˊ ˙) with downward anti-mis-touch protection.
+ */
+object Daqian41Layout {
+    val ROW_1: List<Daqian41Key> = listOf(
+        Daqian41Key.Bopomofo('ㄅ'),
+        Daqian41Key.Bopomofo('ㄉ'),
+        Daqian41Key.Tone('ˇ', toneId = 3, guardDownward = true),
+        Daqian41Key.Tone('ˋ', toneId = 4, guardDownward = true),
+        Daqian41Key.Bopomofo('ㄓ'),
+        Daqian41Key.Tone('ˊ', toneId = 2, guardDownward = true),
+        Daqian41Key.Tone('˙', toneId = 5, guardDownward = true),
+        Daqian41Key.Bopomofo('ㄚ'),
+        Daqian41Key.Bopomofo('ㄞ'),
+        Daqian41Key.Bopomofo('ㄢ'),
+        Daqian41Key.Bopomofo('ㄦ'),
+    )
+    val ROW_2: List<Daqian41Key> = listOf(
+        Daqian41Key.Bopomofo('ㄆ'),
+        Daqian41Key.Bopomofo('ㄊ'),
+        Daqian41Key.Bopomofo('ㄍ'),
+        Daqian41Key.Bopomofo('ㄐ'),
+        Daqian41Key.Bopomofo('ㄔ'),
+        Daqian41Key.Bopomofo('ㄗ'),
+        Daqian41Key.Bopomofo('ㄧ'),
+        Daqian41Key.Bopomofo('ㄛ'),
+        Daqian41Key.Bopomofo('ㄟ'),
+        Daqian41Key.Bopomofo('ㄣ'),
+    )
+    val ROW_3: List<Daqian41Key> = listOf(
+        Daqian41Key.Bopomofo('ㄇ'),
+        Daqian41Key.Bopomofo('ㄋ'),
+        Daqian41Key.Bopomofo('ㄎ'),
+        Daqian41Key.Bopomofo('ㄑ'),
+        Daqian41Key.Bopomofo('ㄕ'),
+        Daqian41Key.Bopomofo('ㄘ'),
+        Daqian41Key.Bopomofo('ㄨ'),
+        Daqian41Key.Bopomofo('ㄜ'),
+        Daqian41Key.Bopomofo('ㄠ'),
+        Daqian41Key.Bopomofo('ㄤ'),
+    )
+    val ROW_4: List<Daqian41Key> = listOf(
+        Daqian41Key.Bopomofo('ㄈ'),
+        Daqian41Key.Bopomofo('ㄌ'),
+        Daqian41Key.Bopomofo('ㄏ'),
+        Daqian41Key.Bopomofo('ㄒ'),
+        Daqian41Key.Bopomofo('ㄖ'),
+        Daqian41Key.Bopomofo('ㄙ'),
+        Daqian41Key.Bopomofo('ㄩ'),
+        Daqian41Key.Bopomofo('ㄝ'),
+        Daqian41Key.Bopomofo('ㄡ'),
+        Daqian41Key.Bopomofo('ㄥ'),
+    )
+
+    val ALL_ROWS: List<List<Daqian41Key>> = listOf(ROW_1, ROW_2, ROW_3, ROW_4)
+}
 
 enum class KeyboardLayout(
     val id: Int,
@@ -33,7 +128,7 @@ enum class KeyboardLayout(
     DAQIAN_11(
         id = 0,
         displayName = "大千交錯 11 鍵",
-        subtitle = "預設・低碰撞交錯分佈（最大同碼桶 6）",
+        subtitle = "預設九宮格・低碰撞交錯分佈（最大同碼桶 6）",
         gridKeys = listOf(
             KeySpec('1', "ㄅㄉㄚ"),
             KeySpec('2', "ㄍㄐㄞ"),
@@ -53,7 +148,7 @@ enum class KeyboardLayout(
     NOKIA_10(
         id = 1,
         displayName = "傳統 Nokia 10 鍵",
-        subtitle = "經典順序排法（聲母 1–6、介音 7、韻母 8–0）",
+        subtitle = "經典九宮格順序排法（聲母 1–6、介音 7、韻母 8–0）",
         gridKeys = listOf(
             KeySpec('1', "ㄅㄆㄇㄈ"),
             KeySpec('2', "ㄉㄊㄋㄌ"),
@@ -72,7 +167,7 @@ enum class KeyboardLayout(
     ORTHOGONAL_9(
         id = 2,
         displayName = "嚴格 9 鍵聲韻正交",
-        subtitle = "實驗組・純 3×3 九鍵正交配對（最大同碼桶 6）",
+        subtitle = "九宮格實驗組・純 3×3 九鍵正交配對（最大同碼桶 6）",
         gridKeys = listOf(
             KeySpec('1', "ㄅㄇㄩㄚ"),
             KeySpec('2', "ㄆㄈㄜㄞ"),
@@ -85,7 +180,20 @@ enum class KeyboardLayout(
             KeySpec('9', "ㄕㄘㄙㄥㄦ"),
         ),
         extraBottomKeys = emptyList(),
+    ),
+    DAQIAN_41(
+        id = 3,
+        displayName = "大千 41 鍵（標準全鍵盤）",
+        subtitle = "確定性最長切分・支援安全聲母縮寫與亂序補救",
+        gridKeys = emptyList(),
+        extraBottomKeys = emptyList(),
     );
+
+    val is41Key: Boolean
+        get() = this == DAQIAN_41
+
+    val isNineGrid: Boolean
+        get() = this != DAQIAN_41
 
     companion object {
         fun fromId(id: Int): KeyboardLayout = entries.firstOrNull { it.id == id } ?: DAQIAN_11
@@ -111,6 +219,54 @@ data class CandidateItem(
 )
 
 @Immutable
+data class HeadSyllableOption(
+    val syllableId: Int,
+    val text: String,
+    val endToken: Int,
+    val selected: Boolean = false,
+)
+
+/**
+ * Isolated Compose UI state for the top reading bar & candidate strip/grid.
+ * Updates here NEVER recompose the keycap grid.
+ */
+@Immutable
+data class CandidateBarState(
+    val composingReading: String = "",
+    val segments: List<ComposingSegment> = emptyList(),
+    val focusStart: Int = -1,
+    val focusEnd: Int = -1,
+    val candidates: List<CandidateItem> = emptyList(),
+    val tokenCount: Int = 0,
+) {
+    val isComposing: Boolean
+        get() = tokenCount > 0 || composingReading.isNotEmpty()
+
+    val isFocusEditing: Boolean
+        get() = focusStart >= 0 && focusEnd > focusStart
+
+    companion object {
+        val EMPTY = CandidateBarState()
+    }
+}
+
+/**
+ * Isolated Compose UI state for keycap dimming, tone legality, and Lingxi left syllable sidebar.
+ */
+@Immutable
+data class KeycapVisualState(
+    val dimmingMask: Long = BopomofoSymbols.ALL_MASK,
+    val validTonesMask: Int = 0x1F,
+    val activeTone: Int = 0,
+    val hasTokens: Boolean = false,
+    val headSyllables: List<HeadSyllableOption> = emptyList(),
+) {
+    companion object {
+        val EMPTY = KeycapVisualState()
+    }
+}
+
+@Immutable
 data class DecodeSnapshot(
     val sessionId: Long = 0L,
     val layoutId: Int = KeyboardLayout.DAQIAN_11.id,
@@ -123,9 +279,27 @@ data class DecodeSnapshot(
     val focusStart: Int = -1,
     val focusEnd: Int = -1,
     val candidates: List<CandidateItem> = emptyList(),
+    val headSyllables: List<HeadSyllableOption> = emptyList(),
 ) {
     val isFocusEditing: Boolean
         get() = focusStart >= 0 && focusEnd > focusStart
+
+    fun toCandidateBarState(): CandidateBarState = CandidateBarState(
+        composingReading = composingReading,
+        segments = segments,
+        focusStart = focusStart,
+        focusEnd = focusEnd,
+        candidates = candidates,
+        tokenCount = tokenCount,
+    )
+
+    fun toKeycapVisualState(): KeycapVisualState = KeycapVisualState(
+        dimmingMask = dimmingMask,
+        validTonesMask = validTonesMask,
+        activeTone = activeTone,
+        hasTokens = tokenCount > 0,
+        headSyllables = headSyllables,
+    )
 
     companion object {
         val EMPTY = DecodeSnapshot()
@@ -166,6 +340,21 @@ data class DecodeSnapshot(
                         )
                     }
                 }
+                val headArr = json.optJSONArray("headSyllables")
+                val headList = ArrayList<HeadSyllableOption>(headArr?.length() ?: 0)
+                if (headArr != null) {
+                    for (i in 0 until headArr.length()) {
+                        val hObj = headArr.getJSONObject(i)
+                        headList.add(
+                            HeadSyllableOption(
+                                syllableId = hObj.optInt("id", 0),
+                                text = hObj.optString("text", ""),
+                                endToken = hObj.optInt("endToken", 1),
+                                selected = hObj.optBoolean("selected", false),
+                            )
+                        )
+                    }
+                }
                 DecodeSnapshot(
                     sessionId = json.optLong("sessionId", 0L),
                     layoutId = json.optInt("layout", 0),
@@ -178,6 +367,7 @@ data class DecodeSnapshot(
                     focusStart = json.optInt("focusStart", -1),
                     focusEnd = json.optInt("focusEnd", -1),
                     candidates = list,
+                    headSyllables = headList,
                 )
             }.getOrNull()
         }

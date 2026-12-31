@@ -1,11 +1,9 @@
 package com.zhuyinv2.ime.ui
 
 import android.view.HapticFeedbackConstants
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -18,42 +16,54 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhuyinv2.ime.bridge.BopomofoSymbols
+import com.zhuyinv2.ime.bridge.CandidateBarState
 import com.zhuyinv2.ime.bridge.CandidateItem
 import com.zhuyinv2.ime.bridge.ComposingSegment
-import com.zhuyinv2.ime.bridge.DecodeSnapshot
+import com.zhuyinv2.ime.bridge.Daqian41Key
+import com.zhuyinv2.ime.bridge.Daqian41Layout
+import com.zhuyinv2.ime.bridge.HeadSyllableOption
 import com.zhuyinv2.ime.bridge.KeySpec
 import com.zhuyinv2.ime.bridge.KeyboardLayout
+import com.zhuyinv2.ime.bridge.KeycapVisualState
 import com.zhuyinv2.ime.prefs.TouchCalibrator
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -68,19 +78,18 @@ private enum class KeyboardPanelMode {
 }
 
 /**
- * Layer 1 Lingxi-style minimalist clean nine-grid Zhuyin keyboard UI (Phase 2).
+ * Layer 1 Lingxi-style minimalist dual-mode (Nine-Grid ⇄ 41-Key Daqian) Zhuyin keyboard UI (Phase 2.5).
  *
- * Highlights:
- * - Idle state collapses top reading bar to 0dp; composing shows single-line clickable segments
- *   for on-spot reading replacement and session locking.
- * - Crisp thin vertical hairline dividers in LazyRow candidate bar + right-side 「⌄」 expand panel
- *   (grouped into 詞組 / 單字 with quick tone filter) + long-press candidate to forget/exclude.
- * - Unified 4-column grid alignment across all 4 rows (left 3x 1f + right 1.25f).
- * - 100% full visual keycaps + 0–20% invisible hitbox inset + 4-bucket 800-tap Gaussian spatial
- *   touch calibration + lift-off anti-slip hysteresis + native KEYBOARD_TAP haptics.
- * - One-handed gestures: Spacebar long-press horizontal drag moves cursor (locking out other keys);
- *   Backspace left-swipe clears composing or deletes previous word chunk.
- * - Number & Taiwan Punctuation sub-panels that cleanly commit pending composing text before inserting.
+ * Hot-path architecture:
+ * - Strictly isolates Compose recomposition: [ZhuyinKeyboardRoot] NEVER collects decode flows directly.
+ *   [TopHeaderHost] collects ONLY [candidateBarStateFlow], while [KeyboardBodyHost] collects ONLY
+ *   [keycapVisualStateFlow] with per-key dimming bitmasks so keycaps never recompose on candidate updates.
+ * - Instant `ACTION_DOWN` (`PointerEventPass.Initial`) linear haptic feedback (`KEYBOARD_TAP`) & pressed
+ *   visual state before finger lift or Rust JNI round-trip.
+ * - Custom [candidateTapOrLongPressGesture] ensures short taps on single-line and expanded candidates
+ *   100% commit reliably without being swallowed by `LazyRow` or `combinedClickable` lag.
+ * - Lingxi left vertical head-syllable lock sidebar in nine-grid mode during composition.
+ * - Standard 41-key Daqian full keyboard mode with Row 1 tone downward anti-mis-touch guard.
  */
 @Composable
 fun ZhuyinKeyboardRoot(
@@ -90,12 +99,16 @@ fun ZhuyinKeyboardRoot(
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
     touchCalibrator: TouchCalibrator,
-    snapshot: DecodeSnapshot,
+    candidateBarStateFlow: StateFlow<CandidateBarState>,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     isPrivateMode: Boolean,
     navBarBottomPx: Int,
     onFuzzyKey: (Char) -> Unit,
     onExactSymbol: (Int) -> Unit,
+    onPushTone: (Int) -> Unit,
     onCycleTone: () -> Unit,
+    onLockHeadSyllable: (Int, Int) -> Unit,
+    onToggle41KeyMode: () -> Unit,
     onCandidateClick: (CandidateItem) -> Unit,
     onForgetCandidate: (String) -> Unit,
     onSegmentTap: (ComposingSegment) -> Unit,
@@ -111,6 +124,7 @@ fun ZhuyinKeyboardRoot(
     val palette = LocalKeyboardPalette.current
     val density = LocalDensity.current
     val hostView = LocalView.current
+    // Single authoritative bottom inset source for Android 15–17 / HyperOS 4 Edge-to-Edge.
     val bottomPadding = with(density) { navBarBottomPx.coerceAtLeast(0).toDp() } +
         6.dp + extraBottomMarginDp.coerceIn(0, 24).dp
 
@@ -118,11 +132,6 @@ fun ZhuyinKeyboardRoot(
     var panelMode by remember { mutableStateOf(KeyboardPanelMode.ZHUYIN) }
     var pendingForgetCandidate by remember { mutableStateOf<String?>(null) }
     var cursorDragging by remember { mutableStateOf(false) }
-
-    val isComposing = snapshot.tokenCount > 0 || snapshot.composingReading.isNotEmpty()
-    if (!isComposing && panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
-        panelMode = KeyboardPanelMode.ZHUYIN
-    }
 
     val triggerHaptic: () -> Unit = remember(hostView, hapticEnabled) {
         {
@@ -138,116 +147,47 @@ fun ZhuyinKeyboardRoot(
             .background(palette.boardBackground)
             .padding(bottom = bottomPadding),
     ) {
-        // 1. Single-line composing reading & clickable segment bar (0dp when idle)
-        if (isComposing) {
-            SingleLineComposingBar(
-                reading = snapshot.composingReading,
-                segments = snapshot.segments,
-                focusStart = snapshot.focusStart,
-                focusEnd = snapshot.focusEnd,
-                isPrivateMode = isPrivateMode,
-                hasTokens = snapshot.tokenCount > 0,
-                onSegmentTap = { seg ->
-                    triggerHaptic()
-                    exactPickerKey = null
-                    pendingForgetCandidate = null
-                    onSegmentTap(seg)
-                },
-                onClear = {
-                    triggerHaptic()
-                    exactPickerKey = null
-                    pendingForgetCandidate = null
-                    onClearComposing()
-                },
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.75.dp)
-                    .background(palette.hairlineDivider)
-            )
-        }
-
-        // 2. Top strip: Forget confirm / Exact picker / Candidate + quick-punct strip
-        when {
-            pendingForgetCandidate != null -> {
-                ForgetConfirmStrip(
-                    word = pendingForgetCandidate!!,
-                    onConfirm = {
-                        triggerHaptic()
-                        val w = pendingForgetCandidate!!
-                        pendingForgetCandidate = null
-                        onForgetCandidate(w)
-                    },
-                    onCancel = { pendingForgetCandidate = null },
-                )
-            }
-            exactPickerKey != null -> {
-                ExactSymbolPickerStrip(
-                    keySpec = exactPickerKey!!,
-                    dimmingMask = snapshot.dimmingMask,
-                    onSelectExact = { ch ->
-                        triggerHaptic()
-                        val symId = BopomofoSymbols.symbolIndex(ch)
-                        if (symId >= 0) {
-                            onExactSymbol(symId)
-                        }
-                        exactPickerKey = null
-                    },
-                    onDismiss = { exactPickerKey = null },
-                )
-            }
-            else -> {
-                CandidateStrip(
-                    candidates = snapshot.candidates,
-                    isFocusEditing = snapshot.isFocusEditing,
-                    isExpanded = panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES,
-                    panelMode = panelMode,
-                    onCandidateClick = { item ->
-                        triggerHaptic()
-                        if (panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
-                            panelMode = KeyboardPanelMode.ZHUYIN
-                        }
-                        onCandidateClick(item)
-                    },
-                    onCandidateLongPress = { item ->
-                        if (!isPrivateMode) {
-                            triggerHaptic()
-                            pendingForgetCandidate = item.text
-                        }
-                    },
-                    onPunctuation = { punct ->
-                        triggerHaptic()
-                        onCommitRawSymbol(punct)
-                    },
-                    onToggleExpand = {
-                        triggerHaptic()
-                        panelMode = if (panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
-                            KeyboardPanelMode.ZHUYIN
-                        } else {
-                            KeyboardPanelMode.EXPANDED_CANDIDATES
-                        }
-                    },
-                    onToggleNumberPad = {
-                        triggerHaptic()
-                        panelMode = if (panelMode == KeyboardPanelMode.NUMBER_PAD) {
-                            KeyboardPanelMode.ZHUYIN
-                        } else {
-                            KeyboardPanelMode.NUMBER_PAD
-                        }
-                    },
-                    onTogglePunctPad = {
-                        triggerHaptic()
-                        panelMode = if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) {
-                            KeyboardPanelMode.ZHUYIN
-                        } else {
-                            KeyboardPanelMode.PUNCTUATION_PAD
-                        }
-                    },
-                    onExitFocusEdit = onClearFocusSpan,
-                )
-            }
-        }
+        // 1 & 2. Isolated Top Header: Composing bar + Candidate/Toolbar/ExactPicker strip
+        TopHeaderHost(
+            layout = layout,
+            candidateBarStateFlow = candidateBarStateFlow,
+            keycapVisualStateFlow = keycapVisualStateFlow,
+            isPrivateMode = isPrivateMode,
+            panelMode = panelMode,
+            exactPickerKey = exactPickerKey,
+            pendingForgetCandidate = pendingForgetCandidate,
+            triggerHaptic = triggerHaptic,
+            onDismissExactPicker = { exactPickerKey = null },
+            onDismissForget = { pendingForgetCandidate = null },
+            onRequestForget = { word -> pendingForgetCandidate = word },
+            onPanelModeChange = { panelMode = it },
+            onExactSymbol = onExactSymbol,
+            onToggle41KeyMode = {
+                exactPickerKey = null
+                pendingForgetCandidate = null
+                panelMode = KeyboardPanelMode.ZHUYIN
+                onToggle41KeyMode()
+            },
+            onCandidateClick = { item ->
+                if (panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
+                    panelMode = KeyboardPanelMode.ZHUYIN
+                }
+                onCandidateClick(item)
+            },
+            onForgetCandidate = onForgetCandidate,
+            onSegmentTap = { seg ->
+                exactPickerKey = null
+                pendingForgetCandidate = null
+                onSegmentTap(seg)
+            },
+            onClearFocusSpan = onClearFocusSpan,
+            onClearComposing = {
+                exactPickerKey = null
+                pendingForgetCandidate = null
+                onClearComposing()
+            },
+            onCommitRawSymbol = onCommitRawSymbol,
+        )
 
         Box(
             modifier = Modifier
@@ -256,32 +196,29 @@ fun ZhuyinKeyboardRoot(
                 .background(palette.hairlineDivider)
         )
 
-        // 3. Main keyboard body (Zhuyin 4x4 grid / Expanded Candidate Grid / Number Pad / Punctuation Pad)
+        // 3. Isolated Keyboard Body
         val gridHeight = keyboardHeightDp.coerceIn(210, 310).dp
-        val keyGap = 6.dp
         val insetFraction = (hitboxInsetPercent.coerceIn(0, 20)) / 100f
 
         when (panelMode) {
             KeyboardPanelMode.EXPANDED_CANDIDATES -> {
-                ExpandedCandidateGrid(
+                ExpandedCandidateGridHost(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(gridHeight),
-                    candidates = snapshot.candidates,
+                    candidateBarStateFlow = candidateBarStateFlow,
                     isPrivateMode = isPrivateMode,
+                    triggerHaptic = triggerHaptic,
                     onCandidateClick = { item ->
-                        triggerHaptic()
                         panelMode = KeyboardPanelMode.ZHUYIN
                         onCandidateClick(item)
                     },
                     onCandidateLongPress = { item ->
                         if (!isPrivateMode) {
-                            triggerHaptic()
                             pendingForgetCandidate = item.text
                         }
                     },
                     onClose = {
-                        triggerHaptic()
                         panelMode = KeyboardPanelMode.ZHUYIN
                     },
                 )
@@ -292,28 +229,14 @@ fun ZhuyinKeyboardRoot(
                         .fillMaxWidth()
                         .height(gridHeight)
                         .padding(horizontal = 6.dp, vertical = 6.dp),
-                    keyGap = keyGap,
+                    keyGap = 6.dp,
                     insetFraction = insetFraction,
-                    onSymbol = { sym ->
-                        triggerHaptic()
-                        onCommitRawSymbol(sym)
-                    },
-                    onBackspace = {
-                        triggerHaptic()
-                        onBackspace()
-                    },
-                    onEnter = {
-                        triggerHaptic()
-                        onEnter()
-                    },
-                    onSwitchToZhuyin = {
-                        triggerHaptic()
-                        panelMode = KeyboardPanelMode.ZHUYIN
-                    },
-                    onSwitchToPunct = {
-                        triggerHaptic()
-                        panelMode = KeyboardPanelMode.PUNCTUATION_PAD
-                    },
+                    triggerHaptic = triggerHaptic,
+                    onSymbol = onCommitRawSymbol,
+                    onBackspace = onBackspace,
+                    onEnter = onEnter,
+                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                    onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
                 )
             }
             KeyboardPanelMode.PUNCTUATION_PAD -> {
@@ -322,405 +245,1029 @@ fun ZhuyinKeyboardRoot(
                         .fillMaxWidth()
                         .height(gridHeight)
                         .padding(horizontal = 6.dp, vertical = 6.dp),
-                    keyGap = keyGap,
+                    keyGap = 6.dp,
                     insetFraction = insetFraction,
-                    onSymbol = { sym ->
-                        triggerHaptic()
-                        onCommitRawSymbol(sym)
-                    },
-                    onBackspace = {
-                        triggerHaptic()
-                        onBackspace()
-                    },
-                    onSwitchToZhuyin = {
-                        triggerHaptic()
-                        panelMode = KeyboardPanelMode.ZHUYIN
-                    },
-                    onSwitchToNumber = {
-                        triggerHaptic()
-                        panelMode = KeyboardPanelMode.NUMBER_PAD
-                    },
+                    triggerHaptic = triggerHaptic,
+                    onSymbol = onCommitRawSymbol,
+                    onBackspace = onBackspace,
+                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                    onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
                 )
             }
             KeyboardPanelMode.ZHUYIN -> {
-                Column(
+                if (layout.is41Key) {
+                    Daqian41KeyboardHost(
+                        gridHeight = gridHeight,
+                        insetFraction = insetFraction,
+                        keycapVisualStateFlow = keycapVisualStateFlow,
+                        cursorDragging = cursorDragging,
+                        triggerHaptic = triggerHaptic,
+                        onExactSymbol = { symId ->
+                            pendingForgetCandidate = null
+                            onExactSymbol(symId)
+                        },
+                        onPushTone = { toneId ->
+                            pendingForgetCandidate = null
+                            onPushTone(toneId)
+                        },
+                        onBackspace = {
+                            pendingForgetCandidate = null
+                            onBackspace()
+                        },
+                        onBackspaceSwipeClear = {
+                            pendingForgetCandidate = null
+                            onBackspaceSwipeClear()
+                        },
+                        onCursorDragStateChange = { dragging ->
+                            if (dragging) triggerHaptic()
+                            cursorDragging = dragging
+                        },
+                        onCursorMove = { step ->
+                            triggerHaptic()
+                            onCursorMove(step)
+                        },
+                        onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
+                        onEnter = {
+                            pendingForgetCandidate = null
+                            onEnter()
+                        },
+                        onCommitRawSymbol = onCommitRawSymbol,
+                        onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
+                        onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
+                    )
+                } else {
+                    NineGridKeyboardHost(
+                        layout = layout,
+                        gridHeight = gridHeight,
+                        insetFraction = insetFraction,
+                        touchCalibrator = touchCalibrator,
+                        keycapVisualStateFlow = keycapVisualStateFlow,
+                        isPrivateMode = isPrivateMode,
+                        cursorDragging = cursorDragging,
+                        triggerHaptic = triggerHaptic,
+                        onFuzzyKey = { keyByte ->
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onFuzzyKey(keyByte)
+                        },
+                        onLongPressKey = { spec ->
+                            exactPickerKey = spec
+                        },
+                        onLockHeadSyllable = { sid, endTok ->
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onLockHeadSyllable(sid, endTok)
+                        },
+                        onCycleTone = {
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onCycleTone()
+                        },
+                        onBackspace = {
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onBackspace()
+                        },
+                        onBackspaceSwipeClear = {
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onBackspaceSwipeClear()
+                        },
+                        onClearComposing = {
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onClearComposing()
+                        },
+                        onCursorDragStateChange = { dragging ->
+                            if (dragging) triggerHaptic()
+                            cursorDragging = dragging
+                        },
+                        onCursorMove = { step ->
+                            triggerHaptic()
+                            onCursorMove(step)
+                        },
+                        onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
+                        onEnter = {
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onEnter()
+                        },
+                        onCommitRawSymbol = onCommitRawSymbol,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Isolated top-bar host collecting ONLY [candidateBarStateFlow].
+ * Changes to candidates/reading recompose ONLY this composable, never the keycap grid.
+ */
+@Composable
+private fun TopHeaderHost(
+    layout: KeyboardLayout,
+    candidateBarStateFlow: StateFlow<CandidateBarState>,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    isPrivateMode: Boolean,
+    panelMode: KeyboardPanelMode,
+    exactPickerKey: KeySpec?,
+    pendingForgetCandidate: String?,
+    triggerHaptic: () -> Unit,
+    onDismissExactPicker: () -> Unit,
+    onDismissForget: () -> Unit,
+    onRequestForget: (String) -> Unit,
+    onPanelModeChange: (KeyboardPanelMode) -> Unit,
+    onExactSymbol: (Int) -> Unit,
+    onToggle41KeyMode: () -> Unit,
+    onCandidateClick: (CandidateItem) -> Unit,
+    onForgetCandidate: (String) -> Unit,
+    onSegmentTap: (ComposingSegment) -> Unit,
+    onClearFocusSpan: () -> Unit,
+    onClearComposing: () -> Unit,
+    onCommitRawSymbol: (String) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    val barState by candidateBarStateFlow.collectAsState()
+
+    // 1. Single-line composing reading & clickable segment bar (0dp when idle)
+    if (barState.isComposing) {
+        SingleLineComposingBar(
+            reading = barState.composingReading,
+            segments = barState.segments,
+            focusStart = barState.focusStart,
+            focusEnd = barState.focusEnd,
+            isPrivateMode = isPrivateMode,
+            hasTokens = barState.tokenCount > 0,
+            onSegmentTap = { seg ->
+                triggerHaptic()
+                onSegmentTap(seg)
+            },
+            onClear = {
+                triggerHaptic()
+                onClearComposing()
+            },
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.75.dp)
+                .background(palette.hairlineDivider)
+        )
+    }
+
+    // 2. Top strip: Forget confirm / Exact picker / Candidate + toolbar + quick-punct strip
+    when {
+        pendingForgetCandidate != null -> {
+            ForgetConfirmStrip(
+                word = pendingForgetCandidate,
+                onConfirm = {
+                    triggerHaptic()
+                    onDismissForget()
+                    onForgetCandidate(pendingForgetCandidate)
+                },
+                onCancel = onDismissForget,
+            )
+        }
+        exactPickerKey != null -> {
+            ExactSymbolPickerHost(
+                keySpec = exactPickerKey,
+                keycapVisualStateFlow = keycapVisualStateFlow,
+                onSelectExact = { ch ->
+                    triggerHaptic()
+                    val symId = BopomofoSymbols.symbolIndex(ch)
+                    if (symId >= 0) {
+                        onExactSymbol(symId)
+                    }
+                    onDismissExactPicker()
+                },
+                onDismiss = onDismissExactPicker,
+            )
+        }
+        else -> {
+            CandidateStrip(
+                candidates = barState.candidates,
+                is41KeyMode = layout.is41Key,
+                isFocusEditing = barState.isFocusEditing,
+                isExpanded = panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES,
+                panelMode = panelMode,
+                triggerHaptic = triggerHaptic,
+                onCandidateClick = onCandidateClick,
+                onCandidateLongPress = { item ->
+                    if (!isPrivateMode) {
+                        onRequestForget(item.text)
+                    }
+                },
+                onPunctuation = { punct ->
+                    triggerHaptic()
+                    onCommitRawSymbol(punct)
+                },
+                onToggle41KeyMode = {
+                    triggerHaptic()
+                    onToggle41KeyMode()
+                },
+                onToggleExpand = {
+                    triggerHaptic()
+                    onPanelModeChange(
+                        if (panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
+                            KeyboardPanelMode.ZHUYIN
+                        } else {
+                            KeyboardPanelMode.EXPANDED_CANDIDATES
+                        }
+                    )
+                },
+                onToggleNumberPad = {
+                    triggerHaptic()
+                    onPanelModeChange(
+                        if (panelMode == KeyboardPanelMode.NUMBER_PAD) {
+                            KeyboardPanelMode.ZHUYIN
+                        } else {
+                            KeyboardPanelMode.NUMBER_PAD
+                        }
+                    )
+                },
+                onTogglePunctPad = {
+                    triggerHaptic()
+                    onPanelModeChange(
+                        if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) {
+                            KeyboardPanelMode.ZHUYIN
+                        } else {
+                            KeyboardPanelMode.PUNCTUATION_PAD
+                        }
+                    )
+                },
+                onExitFocusEdit = {
+                    triggerHaptic()
+                    onClearFocusSpan()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExactSymbolPickerHost(
+    keySpec: KeySpec,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    onSelectExact: (Char) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val visual by keycapVisualStateFlow.collectAsState()
+    ExactSymbolPickerStrip(
+        keySpec = keySpec,
+        dimmingMask = visual.dimmingMask,
+        onSelectExact = onSelectExact,
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+private fun ExpandedCandidateGridHost(
+    modifier: Modifier,
+    candidateBarStateFlow: StateFlow<CandidateBarState>,
+    isPrivateMode: Boolean,
+    triggerHaptic: () -> Unit,
+    onCandidateClick: (CandidateItem) -> Unit,
+    onCandidateLongPress: (CandidateItem) -> Unit,
+    onClose: () -> Unit,
+) {
+    val barState by candidateBarStateFlow.collectAsState()
+    LaunchedEffect(barState.isComposing) {
+        if (!barState.isComposing) {
+            onClose()
+        }
+    }
+    ExpandedCandidateGrid(
+        modifier = modifier,
+        candidates = barState.candidates,
+        isPrivateMode = isPrivateMode,
+        triggerHaptic = triggerHaptic,
+        onCandidateClick = onCandidateClick,
+        onCandidateLongPress = onCandidateLongPress,
+        onClose = {
+            triggerHaptic()
+            onClose()
+        },
+    )
+}
+
+/**
+ * Isolated Nine-Grid keyboard host collecting ONLY [keycapVisualStateFlow].
+ * Displays the Lingxi left vertical head-syllable lock sidebar during composition.
+ */
+@Composable
+private fun NineGridKeyboardHost(
+    layout: KeyboardLayout,
+    gridHeight: Dp,
+    insetFraction: Float,
+    touchCalibrator: TouchCalibrator,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    isPrivateMode: Boolean,
+    cursorDragging: Boolean,
+    triggerHaptic: () -> Unit,
+    onFuzzyKey: (Char) -> Unit,
+    onLongPressKey: (KeySpec) -> Unit,
+    onLockHeadSyllable: (Int, Int) -> Unit,
+    onCycleTone: () -> Unit,
+    onBackspace: () -> Unit,
+    onBackspaceSwipeClear: () -> Unit,
+    onClearComposing: () -> Unit,
+    onCursorDragStateChange: (Boolean) -> Unit,
+    onCursorMove: (Int) -> Unit,
+    onCommitPrimaryOrSpace: () -> Unit,
+    onEnter: () -> Unit,
+    onCommitRawSymbol: (String) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    val visual by keycapVisualStateFlow.collectAsState()
+    val keyGap = 6.dp
+    val showHeadSidebar = visual.hasTokens && visual.headSyllables.isNotEmpty()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(gridHeight)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(keyGap),
+    ) {
+        // Lingxi left vertical sidebar: exact legal head syllables for instant disambiguation
+        if (showHeadSidebar) {
+            LingxiHeadSyllableSidebar(
+                modifier = Modifier
+                    .width(50.dp)
+                    .fillMaxHeight(),
+                options = visual.headSyllables,
+                triggerHaptic = triggerHaptic,
+                onSelectOption = { opt ->
+                    if (opt.selected) {
+                        onLockHeadSyllable(-1, 0)
+                    } else {
+                        onLockHeadSyllable(opt.syllableId, opt.endToken)
+                    }
+                },
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(keyGap),
+        ) {
+            // Row 1: gridKeys[0..2] + Backspace (with left-swipe quick clear / delete word)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(keyGap),
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
                 ) {
-                    // Row 1: gridKeys[0..2] + Backspace (with left-swipe quick clear / delete word)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(keyGap),
-                    ) {
-                        Row(
+                    for (colIdx in 0 until 3) {
+                        val spec = layout.gridKeys[colIdx]
+                        val bucket = touchCalibrator.bucketForGridCell(0, colIdx)
+                        val dimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, spec.symbols)
+                        NineGridKeyCap(
                             modifier = Modifier
-                                .weight(LEFT_GRID_GROUP_WEIGHT)
+                                .weight(1f)
                                 .fillMaxHeight(),
-                            horizontalArrangement = Arrangement.spacedBy(keyGap),
-                        ) {
-                            for (colIdx in 0 until 3) {
-                                val spec = layout.gridKeys[colIdx]
-                                val bucket = touchCalibrator.bucketForGridCell(0, colIdx)
-                                NineGridKeyCap(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                    keySpec = spec,
-                                    dimmingMask = snapshot.dimmingMask,
-                                    insetFraction = insetFraction,
-                                    bucket = bucket,
-                                    touchCalibrator = touchCalibrator,
-                                    isPrivateMode = isPrivateMode,
-                                    disabled = cursorDragging,
-                                    onTap = {
-                                        triggerHaptic()
-                                        exactPickerKey = null
-                                        pendingForgetCandidate = null
-                                        onFuzzyKey(spec.keyByte)
-                                    },
-                                    onLongPress = {
-                                        triggerHaptic()
-                                        exactPickerKey = spec
-                                    },
-                                )
-                            }
-                        }
-                        BackspaceActionKeyCap(
-                            modifier = Modifier
-                                .weight(RIGHT_ACTION_COLUMN_WEIGHT)
-                                .fillMaxHeight(),
+                            keySpec = spec,
+                            keyDimBits = dimBits,
                             insetFraction = insetFraction,
+                            bucket = bucket,
+                            touchCalibrator = touchCalibrator,
+                            isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
-                            onTap = {
-                                triggerHaptic()
-                                exactPickerKey = null
-                                pendingForgetCandidate = null
-                                onBackspace()
-                            },
-                            onSwipeLeftOrLongPress = {
-                                triggerHaptic()
-                                exactPickerKey = null
-                                pendingForgetCandidate = null
-                                onBackspaceSwipeClear()
-                            },
+                            onTouchDownHaptic = triggerHaptic,
+                            onTap = { onFuzzyKey(spec.keyByte) },
+                            onLongPress = { onLongPressKey(spec) },
                         )
                     }
+                }
+                BackspaceActionKeyCap(
+                    modifier = Modifier
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = onBackspace,
+                    onSwipeLeftOrLongPress = onBackspaceSwipeClear,
+                )
+            }
 
-                    // Row 2: gridKeys[3..5] + Side Tone key (一 / 二 / 三 / 四 / 輕)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(keyGap),
-                    ) {
-                        Row(
+            // Row 2: gridKeys[3..5] + Side Tone key (一 / 二 / 三 / 四 / 輕)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                ) {
+                    for (colIdx in 3 until 6) {
+                        val spec = layout.gridKeys[colIdx]
+                        val bucket = touchCalibrator.bucketForGridCell(1, colIdx - 3)
+                        val dimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, spec.symbols)
+                        NineGridKeyCap(
                             modifier = Modifier
-                                .weight(LEFT_GRID_GROUP_WEIGHT)
+                                .weight(1f)
                                 .fillMaxHeight(),
-                            horizontalArrangement = Arrangement.spacedBy(keyGap),
-                        ) {
-                            for (colIdx in 3 until 6) {
-                                val spec = layout.gridKeys[colIdx]
-                                val bucket = touchCalibrator.bucketForGridCell(1, colIdx - 3)
-                                NineGridKeyCap(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                    keySpec = spec,
-                                    dimmingMask = snapshot.dimmingMask,
-                                    insetFraction = insetFraction,
-                                    bucket = bucket,
-                                    touchCalibrator = touchCalibrator,
-                                    isPrivateMode = isPrivateMode,
-                                    disabled = cursorDragging,
-                                    onTap = {
-                                        triggerHaptic()
-                                        exactPickerKey = null
-                                        pendingForgetCandidate = null
-                                        onFuzzyKey(spec.keyByte)
-                                    },
-                                    onLongPress = {
-                                        triggerHaptic()
-                                        exactPickerKey = spec
-                                    },
-                                )
-                            }
-                        }
-                        SideToneKeyCap(
-                            modifier = Modifier
-                                .weight(RIGHT_ACTION_COLUMN_WEIGHT)
-                                .fillMaxHeight(),
-                            activeTone = snapshot.activeTone,
-                            validTonesMask = snapshot.validTonesMask,
-                            hasTokens = snapshot.tokenCount > 0,
+                            keySpec = spec,
+                            keyDimBits = dimBits,
                             insetFraction = insetFraction,
+                            bucket = bucket,
+                            touchCalibrator = touchCalibrator,
+                            isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
-                            onTap = {
-                                triggerHaptic()
-                                exactPickerKey = null
-                                pendingForgetCandidate = null
-                                onCycleTone()
-                            },
+                            onTouchDownHaptic = triggerHaptic,
+                            onTap = { onFuzzyKey(spec.keyByte) },
+                            onLongPress = { onLongPressKey(spec) },
                         )
                     }
+                }
+                SideToneKeyCap(
+                    modifier = Modifier
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
+                    activeTone = visual.activeTone,
+                    validTonesMask = visual.validTonesMask,
+                    hasTokens = visual.hasTokens,
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = onCycleTone,
+                )
+            }
 
-                    // Row 3: gridKeys[6..8] + Contextual key (composing: 清空 / idle: 。)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(keyGap),
-                    ) {
-                        Row(
+            // Row 3: gridKeys[6..8] + Contextual key (composing: 清空 / idle: 。)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                ) {
+                    for (colIdx in 6 until 9) {
+                        val spec = layout.gridKeys[colIdx]
+                        val bucket = touchCalibrator.bucketForGridCell(2, colIdx - 6)
+                        val dimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, spec.symbols)
+                        NineGridKeyCap(
                             modifier = Modifier
-                                .weight(LEFT_GRID_GROUP_WEIGHT)
+                                .weight(1f)
                                 .fillMaxHeight(),
-                            horizontalArrangement = Arrangement.spacedBy(keyGap),
-                        ) {
-                            for (colIdx in 6 until 9) {
-                                val spec = layout.gridKeys[colIdx]
-                                val bucket = touchCalibrator.bucketForGridCell(2, colIdx - 6)
-                                NineGridKeyCap(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight(),
-                                    keySpec = spec,
-                                    dimmingMask = snapshot.dimmingMask,
-                                    insetFraction = insetFraction,
-                                    bucket = bucket,
-                                    touchCalibrator = touchCalibrator,
-                                    isPrivateMode = isPrivateMode,
-                                    disabled = cursorDragging,
-                                    onTap = {
-                                        triggerHaptic()
-                                        exactPickerKey = null
-                                        pendingForgetCandidate = null
-                                        onFuzzyKey(spec.keyByte)
-                                    },
-                                    onLongPress = {
-                                        triggerHaptic()
-                                        exactPickerKey = spec
-                                    },
-                                )
-                            }
-                        }
-                        ActionKeyCap(
-                            modifier = Modifier
-                                .weight(RIGHT_ACTION_COLUMN_WEIGHT)
-                                .fillMaxHeight(),
-                            label = if (snapshot.tokenCount > 0) "清空" else "。",
-                            fontSizeSp = if (snapshot.tokenCount > 0) 15f else 19f,
-                            backgroundColor = palette.keyActionSurface,
-                            textColor = if (snapshot.tokenCount > 0) palette.textSecondary else palette.textPrimary,
+                            keySpec = spec,
+                            keyDimBits = dimBits,
                             insetFraction = insetFraction,
+                            bucket = bucket,
+                            touchCalibrator = touchCalibrator,
+                            isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
-                            onTap = {
-                                triggerHaptic()
-                                if (snapshot.tokenCount > 0) {
-                                    exactPickerKey = null
-                                    pendingForgetCandidate = null
-                                    onClearComposing()
-                                } else {
-                                    onCommitRawSymbol("。")
-                                }
-                            },
+                            onTouchDownHaptic = triggerHaptic,
+                            onTap = { onFuzzyKey(spec.keyByte) },
+                            onLongPress = { onLongPressKey(spec) },
                         )
                     }
-
-                    // Row 4: Strictly aligned 4-column bottom row + Spacebar cursor-drag + Enter (↵ / 送出)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(keyGap),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(LEFT_GRID_GROUP_WEIGHT)
-                                .fillMaxHeight(),
-                            horizontalArrangement = Arrangement.spacedBy(keyGap),
-                        ) {
-                            when (layout.extraBottomKeys.size) {
-                                2 -> {
-                                    // Daqian 11-key: Col 1 (1f) ㄈㄌㄝ | Col 2 (1f) ㄖㄥㄩ | Col 3 (1f) 空白
-                                    val k0 = layout.extraBottomKeys[0]
-                                    val kv = layout.extraBottomKeys[1]
-                                    NineGridKeyCap(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight(),
-                                        keySpec = k0,
-                                        dimmingMask = snapshot.dimmingMask,
-                                        insetFraction = insetFraction,
-                                        bucket = touchCalibrator.bucketForGridCell(3, 0),
-                                        touchCalibrator = touchCalibrator,
-                                        isPrivateMode = isPrivateMode,
-                                        disabled = cursorDragging,
-                                        onTap = {
-                                            triggerHaptic()
-                                            exactPickerKey = null
-                                            pendingForgetCandidate = null
-                                            onFuzzyKey(k0.keyByte)
-                                        },
-                                        onLongPress = {
-                                            triggerHaptic()
-                                            exactPickerKey = k0
-                                        },
-                                    )
-                                    NineGridKeyCap(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight(),
-                                        keySpec = kv,
-                                        dimmingMask = snapshot.dimmingMask,
-                                        insetFraction = insetFraction,
-                                        bucket = touchCalibrator.bucketForGridCell(3, 1),
-                                        touchCalibrator = touchCalibrator,
-                                        isPrivateMode = isPrivateMode,
-                                        disabled = cursorDragging,
-                                        onTap = {
-                                            triggerHaptic()
-                                            exactPickerKey = null
-                                            pendingForgetCandidate = null
-                                            onFuzzyKey(kv.keyByte)
-                                        },
-                                        onLongPress = {
-                                            triggerHaptic()
-                                            exactPickerKey = kv
-                                        },
-                                    )
-                                    SpaceCursorKeyCap(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight(),
-                                        label = when {
-                                            cursorDragging -> "◀ 游標 ▶"
-                                            snapshot.tokenCount > 0 -> "選字"
-                                            else -> "空白"
-                                        },
-                                        insetFraction = insetFraction,
-                                        allowCursorDrag = snapshot.tokenCount == 0,
-                                        onCursorDragStateChange = { dragging ->
-                                            if (dragging) triggerHaptic()
-                                            cursorDragging = dragging
-                                        },
-                                        onCursorMove = { step ->
-                                            triggerHaptic()
-                                            onCursorMove(step)
-                                        },
-                                        onTap = {
-                                            triggerHaptic()
-                                            onCommitPrimaryOrSpace()
-                                        },
-                                    )
-                                }
-                                1 -> {
-                                    // Nokia 10-key: Col 1 (1f) ㄢㄣㄤㄥㄦ | Col 2+3 (2f) 空白
-                                    val k0 = layout.extraBottomKeys[0]
-                                    NineGridKeyCap(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight(),
-                                        keySpec = k0,
-                                        dimmingMask = snapshot.dimmingMask,
-                                        insetFraction = insetFraction,
-                                        bucket = touchCalibrator.bucketForGridCell(3, 0),
-                                        touchCalibrator = touchCalibrator,
-                                        isPrivateMode = isPrivateMode,
-                                        disabled = cursorDragging,
-                                        onTap = {
-                                            triggerHaptic()
-                                            exactPickerKey = null
-                                            pendingForgetCandidate = null
-                                            onFuzzyKey(k0.keyByte)
-                                        },
-                                        onLongPress = {
-                                            triggerHaptic()
-                                            exactPickerKey = k0
-                                        },
-                                    )
-                                    SpaceCursorKeyCap(
-                                        modifier = Modifier
-                                            .weight(2f)
-                                            .fillMaxHeight(),
-                                        label = when {
-                                            cursorDragging -> "◀ 滑動移標 ▶"
-                                            snapshot.tokenCount > 0 -> "選字"
-                                            else -> "空白"
-                                        },
-                                        insetFraction = insetFraction,
-                                        allowCursorDrag = snapshot.tokenCount == 0,
-                                        onCursorDragStateChange = { dragging ->
-                                            if (dragging) triggerHaptic()
-                                            cursorDragging = dragging
-                                        },
-                                        onCursorMove = { step ->
-                                            triggerHaptic()
-                                            onCursorMove(step)
-                                        },
-                                        onTap = {
-                                            triggerHaptic()
-                                            onCommitPrimaryOrSpace()
-                                        },
-                                    )
-                                }
-                                else -> {
-                                    // Orthogonal 9-key: Col 1+2+3 (3f) full-width 空白
-                                    SpaceCursorKeyCap(
-                                        modifier = Modifier
-                                            .weight(3f)
-                                            .fillMaxHeight(),
-                                        label = when {
-                                            cursorDragging -> "◀ 滑動移標 ▶"
-                                            snapshot.tokenCount > 0 -> "選字"
-                                            else -> "空白"
-                                        },
-                                        insetFraction = insetFraction,
-                                        allowCursorDrag = snapshot.tokenCount == 0,
-                                        onCursorDragStateChange = { dragging ->
-                                            if (dragging) triggerHaptic()
-                                            cursorDragging = dragging
-                                        },
-                                        onCursorMove = { step ->
-                                            triggerHaptic()
-                                            onCursorMove(step)
-                                        },
-                                        onTap = {
-                                            triggerHaptic()
-                                            onCommitPrimaryOrSpace()
-                                        },
-                                    )
-                                }
-                            }
+                }
+                ActionKeyCap(
+                    modifier = Modifier
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
+                    label = if (visual.hasTokens) "清空" else "。",
+                    fontSizeSp = if (visual.hasTokens) 15f else 19f,
+                    backgroundColor = palette.keyActionSurface,
+                    textColor = if (visual.hasTokens) palette.textSecondary else palette.textPrimary,
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = {
+                        if (visual.hasTokens) {
+                            onClearComposing()
+                        } else {
+                            onCommitRawSymbol("。")
                         }
+                    },
+                )
+            }
 
-                        // Col 4 (1.25f): Enter / Confirm
-                        ActionKeyCap(
+            // Row 4: Strictly aligned 4-column bottom row + Spacebar cursor-drag + Enter (↵ / 送出)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(keyGap),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(LEFT_GRID_GROUP_WEIGHT)
+                        .fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(keyGap),
+                ) {
+                    when (layout.extraBottomKeys.size) {
+                        2 -> {
+                            val k0 = layout.extraBottomKeys[0]
+                            val kv = layout.extraBottomKeys[1]
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = k0,
+                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, k0.symbols),
+                                insetFraction = insetFraction,
+                                bucket = touchCalibrator.bucketForGridCell(3, 0),
+                                touchCalibrator = touchCalibrator,
+                                isPrivateMode = isPrivateMode,
+                                disabled = cursorDragging,
+                                onTouchDownHaptic = triggerHaptic,
+                                onTap = { onFuzzyKey(k0.keyByte) },
+                                onLongPress = { onLongPressKey(k0) },
+                            )
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = kv,
+                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, kv.symbols),
+                                insetFraction = insetFraction,
+                                bucket = touchCalibrator.bucketForGridCell(3, 1),
+                                touchCalibrator = touchCalibrator,
+                                isPrivateMode = isPrivateMode,
+                                disabled = cursorDragging,
+                                onTouchDownHaptic = triggerHaptic,
+                                onTap = { onFuzzyKey(kv.keyByte) },
+                                onLongPress = { onLongPressKey(kv) },
+                            )
+                            SpaceCursorKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                label = when {
+                                    cursorDragging -> "◀ 游標 ▶"
+                                    visual.hasTokens -> "選字"
+                                    else -> "空白"
+                                },
+                                insetFraction = insetFraction,
+                                allowCursorDrag = !visual.hasTokens,
+                                onTouchDownHaptic = triggerHaptic,
+                                onCursorDragStateChange = onCursorDragStateChange,
+                                onCursorMove = onCursorMove,
+                                onTap = onCommitPrimaryOrSpace,
+                            )
+                        }
+                        1 -> {
+                            val k0 = layout.extraBottomKeys[0]
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = k0,
+                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, k0.symbols),
+                                insetFraction = insetFraction,
+                                bucket = touchCalibrator.bucketForGridCell(3, 0),
+                                touchCalibrator = touchCalibrator,
+                                isPrivateMode = isPrivateMode,
+                                disabled = cursorDragging,
+                                onTouchDownHaptic = triggerHaptic,
+                                onTap = { onFuzzyKey(k0.keyByte) },
+                                onLongPress = { onLongPressKey(k0) },
+                            )
+                            SpaceCursorKeyCap(
+                                modifier = Modifier
+                                    .weight(2f)
+                                    .fillMaxHeight(),
+                                label = when {
+                                    cursorDragging -> "◀ 滑動移標 ▶"
+                                    visual.hasTokens -> "選字"
+                                    else -> "空白"
+                                },
+                                insetFraction = insetFraction,
+                                allowCursorDrag = !visual.hasTokens,
+                                onTouchDownHaptic = triggerHaptic,
+                                onCursorDragStateChange = onCursorDragStateChange,
+                                onCursorMove = onCursorMove,
+                                onTap = onCommitPrimaryOrSpace,
+                            )
+                        }
+                        else -> {
+                            SpaceCursorKeyCap(
+                                modifier = Modifier
+                                    .weight(3f)
+                                    .fillMaxHeight(),
+                                label = when {
+                                    cursorDragging -> "◀ 滑動移標 ▶"
+                                    visual.hasTokens -> "選字"
+                                    else -> "空白"
+                                },
+                                insetFraction = insetFraction,
+                                allowCursorDrag = !visual.hasTokens,
+                                onTouchDownHaptic = triggerHaptic,
+                                onCursorDragStateChange = onCursorDragStateChange,
+                                onCursorMove = onCursorMove,
+                                onTap = onCommitPrimaryOrSpace,
+                            )
+                        }
+                    }
+                }
+
+                ActionKeyCap(
+                    modifier = Modifier
+                        .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                        .fillMaxHeight(),
+                    label = if (visual.hasTokens) "送出" else "↵",
+                    fontSizeSp = if (visual.hasTokens) 16f else 20f,
+                    backgroundColor = palette.keyPrimaryAccent,
+                    textColor = palette.keyPrimaryOnAccent,
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = onEnter,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Lingxi-style left vertical syllable sidebar for nine-grid mode.
+ * Lists exact legal starting Bopomofo syllables for token 0; tapping locks/unlocks instantly.
+ */
+@Composable
+private fun LingxiHeadSyllableSidebar(
+    modifier: Modifier,
+    options: List<HeadSyllableOption>,
+    triggerHaptic: () -> Unit,
+    onSelectOption: (HeadSyllableOption) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    LazyColumn(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.keyActionSurface.copy(alpha = 0.65f))
+            .padding(vertical = 4.dp, horizontal = 3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        items(
+            items = options,
+            key = { opt -> "${opt.syllableId}_${opt.endToken}" },
+        ) { opt ->
+            val currentOpt by rememberUpdatedState(opt)
+            val currentSelect by rememberUpdatedState(onSelectOption)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        if (opt.selected) palette.keyPrimaryAccent else palette.keySurface
+                    )
+                    .clickable {
+                        triggerHaptic()
+                        currentSelect(currentOpt)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = opt.text,
+                    color = if (opt.selected) palette.keyPrimaryOnAccent else palette.textPrimary,
+                    fontSize = if (opt.text.length >= 3) 12.sp else 14.sp,
+                    fontWeight = if (opt.selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Isolated 41-Key Standard Daqian full keyboard host collecting ONLY [keycapVisualStateFlow].
+ * - 4 phonetic rows (Row 1: 11 keys with downward-guarded tone keys ˇ ˋ ˊ ˙, Row 2–4: 10 keys + ⌫)
+ * - Row 5 action bar (123 / 符 / ， / wide 空白 with cursor drag / 。 / ↵)
+ */
+@Composable
+private fun Daqian41KeyboardHost(
+    gridHeight: Dp,
+    insetFraction: Float,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    cursorDragging: Boolean,
+    triggerHaptic: () -> Unit,
+    onExactSymbol: (Int) -> Unit,
+    onPushTone: (Int) -> Unit,
+    onBackspace: () -> Unit,
+    onBackspaceSwipeClear: () -> Unit,
+    onCursorDragStateChange: (Boolean) -> Unit,
+    onCursorMove: (Int) -> Unit,
+    onCommitPrimaryOrSpace: () -> Unit,
+    onEnter: () -> Unit,
+    onCommitRawSymbol: (String) -> Unit,
+    onSwitchToNumber: () -> Unit,
+    onSwitchToPunct: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    val visual by keycapVisualStateFlow.collectAsState()
+    val hGap = 3.dp
+    val vGap = 5.dp
+    // Give 5-row 41-key layout slightly more comfortable vertical room while honoring preset.
+    val fullHeight = (gridHeight + 18.dp).coerceIn(234.dp, 320.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(fullHeight)
+            .padding(horizontal = 4.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(vGap),
+    ) {
+        // Row 1 (11 keys): ㄅ ㄉ ˇ ˋ ㄓ ˊ ˙ ㄚ ㄞ ㄢ ㄦ (tone keys have downward anti-mis-touch guard)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(hGap),
+        ) {
+            Daqian41Layout.ROW_1.forEach { key ->
+                when (key) {
+                    is Daqian41Key.Bopomofo -> {
+                        val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, key.symbol)
+                        Daqian41KeyCap(
                             modifier = Modifier
-                                .weight(RIGHT_ACTION_COLUMN_WEIGHT)
+                                .weight(1f)
                                 .fillMaxHeight(),
-                            label = if (snapshot.tokenCount > 0) "送出" else "↵",
-                            fontSizeSp = if (snapshot.tokenCount > 0) 16f else 20f,
-                            backgroundColor = palette.keyPrimaryAccent,
-                            textColor = palette.keyPrimaryOnAccent,
+                            label = key.label,
+                            isToneKey = false,
+                            isLegal = isLegal,
+                            guardDownward = false,
                             insetFraction = insetFraction,
                             disabled = cursorDragging,
-                            onTap = {
-                                triggerHaptic()
-                                exactPickerKey = null
-                                pendingForgetCandidate = null
-                                onEnter()
-                            },
+                            onTouchDownHaptic = triggerHaptic,
+                            onTap = { onExactSymbol(key.symId) },
+                        )
+                    }
+                    is Daqian41Key.Tone -> {
+                        val isLegal = !visual.hasTokens ||
+                            (visual.validTonesMask and (1 shl (key.toneId - 1))) != 0
+                        Daqian41KeyCap(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            label = key.label,
+                            isToneKey = true,
+                            isLegal = isLegal,
+                            guardDownward = key.guardDownward,
+                            insetFraction = insetFraction,
+                            disabled = cursorDragging,
+                            onTouchDownHaptic = triggerHaptic,
+                            onTap = { onPushTone(key.toneId) },
                         )
                     }
                 }
             }
         }
+
+        // Row 2 (10 keys): ㄆ ㄊ ㄍ ㄐ ㄔ ㄗ ㄧ ㄛ ㄟ ㄣ
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(hGap),
+        ) {
+            Daqian41Layout.ROW_2.forEach { key ->
+                val b = key as Daqian41Key.Bopomofo
+                val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
+                Daqian41KeyCap(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    label = b.label,
+                    isToneKey = false,
+                    isLegal = isLegal,
+                    guardDownward = false,
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onExactSymbol(b.symId) },
+                )
+            }
+        }
+
+        // Row 3 (10 keys): ㄇ ㄋ ㄎ ㄑ ㄕ ㄘ ㄨ ㄜ ㄠ ㄤ
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(hGap),
+        ) {
+            Daqian41Layout.ROW_3.forEach { key ->
+                val b = key as Daqian41Key.Bopomofo
+                val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
+                Daqian41KeyCap(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    label = b.label,
+                    isToneKey = false,
+                    isLegal = isLegal,
+                    guardDownward = false,
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onExactSymbol(b.symId) },
+                )
+            }
+        }
+
+        // Row 4 (10 keys + Backspace): ㄈ ㄌ ㄏ ㄒ ㄖ ㄙ ㄩ ㄝ ㄡ ㄥ + ⌫
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(hGap),
+        ) {
+            Daqian41Layout.ROW_4.forEach { key ->
+                val b = key as Daqian41Key.Bopomofo
+                val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
+                Daqian41KeyCap(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    label = b.label,
+                    isToneKey = false,
+                    isLegal = isLegal,
+                    guardDownward = false,
+                    insetFraction = insetFraction,
+                    disabled = cursorDragging,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onExactSymbol(b.symId) },
+                )
+            }
+            BackspaceActionKeyCap(
+                modifier = Modifier
+                    .weight(1.35f)
+                    .fillMaxHeight(),
+                insetFraction = insetFraction,
+                disabled = cursorDragging,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onBackspace,
+                onSwipeLeftOrLongPress = onBackspaceSwipeClear,
+            )
+        }
+
+        // Row 5 (Action Row): 123 | 符 | ， | 空白 (cursor drag) | 。 | ↵/送出
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(hGap),
+        ) {
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.25f)
+                    .fillMaxHeight(),
+                label = "123",
+                fontSizeSp = 13f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                disabled = cursorDragging,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onSwitchToNumber,
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.0f)
+                    .fillMaxHeight(),
+                label = "符",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                disabled = cursorDragging,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onSwitchToPunct,
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.0f)
+                    .fillMaxHeight(),
+                label = "，",
+                fontSizeSp = 17f,
+                backgroundColor = palette.keySurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                disabled = cursorDragging,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onCommitRawSymbol("，") },
+            )
+            SpaceCursorKeyCap(
+                modifier = Modifier
+                    .weight(3.8f)
+                    .fillMaxHeight(),
+                label = when {
+                    cursorDragging -> "◀ 滑動移標 ▶"
+                    visual.hasTokens -> "空白 / 一聲"
+                    else -> "空白"
+                },
+                insetFraction = insetFraction,
+                allowCursorDrag = !visual.hasTokens,
+                onTouchDownHaptic = triggerHaptic,
+                onCursorDragStateChange = onCursorDragStateChange,
+                onCursorMove = onCursorMove,
+                onTap = onCommitPrimaryOrSpace,
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.0f)
+                    .fillMaxHeight(),
+                label = "。",
+                fontSizeSp = 17f,
+                backgroundColor = palette.keySurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                disabled = cursorDragging,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onCommitRawSymbol("。") },
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.65f)
+                    .fillMaxHeight(),
+                label = if (visual.hasTokens) "送出" else "↵",
+                fontSizeSp = if (visual.hasTokens) 14f else 18f,
+                backgroundColor = palette.keyPrimaryAccent,
+                textColor = palette.keyPrimaryOnAccent,
+                insetFraction = insetFraction,
+                disabled = cursorDragging,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onEnter,
+            )
+        }
+    }
+}
+
+@Composable
+private fun Daqian41KeyCap(
+    modifier: Modifier,
+    label: String,
+    isToneKey: Boolean,
+    isLegal: Boolean,
+    guardDownward: Boolean,
+    insetFraction: Float,
+    disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
+    onTap: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    var pressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(
+                when {
+                    pressed -> palette.keySurfacePressed
+                    isToneKey -> palette.keyActionSurface
+                    else -> palette.keySurface
+                }
+            )
+            .antiSlipInsetGesture(
+                insetFraction = insetFraction,
+                bucket = -1,
+                touchCalibrator = null,
+                isPrivateMode = true,
+                disabled = disabled,
+                guardDownward = guardDownward,
+                onPressedChange = { pressed = it },
+                onTouchDownHaptic = onTouchDownHaptic,
+                onTap = onTap,
+                onLongPress = null,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = when {
+                isToneKey && isLegal -> palette.keyPrimaryAccent
+                isLegal -> palette.textPrimary
+                else -> palette.textDimmed
+            },
+            fontSize = if (isToneKey) 17.sp else 16.sp,
+            fontWeight = if (isLegal) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -888,16 +1435,18 @@ private fun ForgetConfirmStrip(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CandidateStrip(
     candidates: List<CandidateItem>,
+    is41KeyMode: Boolean,
     isFocusEditing: Boolean,
     isExpanded: Boolean,
     panelMode: KeyboardPanelMode,
+    triggerHaptic: () -> Unit,
     onCandidateClick: (CandidateItem) -> Unit,
     onCandidateLongPress: (CandidateItem) -> Unit,
     onPunctuation: (String) -> Unit,
+    onToggle41KeyMode: () -> Unit,
     onToggleExpand: () -> Unit,
     onToggleNumberPad: () -> Unit,
     onTogglePunctPad: () -> Unit,
@@ -914,18 +1463,39 @@ private fun CandidateStrip(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (candidates.isEmpty()) {
-            // Idle strip: compact 123 / 符 toggles + quick punctuation LazyRow
+            // Idle toolbar: one-tap 九宮格 ⇄ 41 鍵 toggle + 123 + 符 + quick punctuation
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onToggle41KeyMode)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (is41KeyMode) "九宮格" else "41鍵",
+                    color = palette.keyPrimaryAccent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(0.75.dp)
+                    .height(20.dp)
+                    .background(palette.hairlineDivider)
+            )
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .clickable(onClick = onToggleNumberPad)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = if (panelMode == KeyboardPanelMode.NUMBER_PAD) "注音" else "123",
                     color = if (panelMode == KeyboardPanelMode.NUMBER_PAD) palette.keyPrimaryAccent else palette.textPrimary,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                 )
             }
@@ -939,13 +1509,13 @@ private fun CandidateStrip(
                 modifier = Modifier
                     .fillMaxHeight()
                     .clickable(onClick = onTogglePunctPad)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) "注音" else "符",
                     color = if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) palette.keyPrimaryAccent else palette.textPrimary,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                 )
             }
@@ -975,7 +1545,7 @@ private fun CandidateStrip(
                         modifier = Modifier
                             .fillMaxHeight()
                             .clickable { onPunctuation(punct) }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -1029,25 +1599,13 @@ private fun CandidateStrip(
                                 .background(palette.hairlineDivider)
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .combinedClickable(
-                                onClick = { onCandidateClick(item) },
-                                onLongClick = { onCandidateLongPress(item) },
-                            )
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (item.isCorrection) "${item.text}*" else item.text,
-                            color = if (idx == 0) palette.keyPrimaryAccent else palette.textPrimary,
-                            fontSize = 18.sp,
-                            fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
+                    CandidateChipCell(
+                        item = item,
+                        isPrimary = idx == 0,
+                        triggerHaptic = triggerHaptic,
+                        onTap = onCandidateClick,
+                        onLongPress = onCandidateLongPress,
+                    )
                 }
             }
             // Right-side expand toggle button 「⌄ / ⌃」
@@ -1075,16 +1633,58 @@ private fun CandidateStrip(
     }
 }
 
+@Composable
+private fun CandidateChipCell(
+    item: CandidateItem,
+    isPrimary: Boolean,
+    triggerHaptic: () -> Unit,
+    onTap: (CandidateItem) -> Unit,
+    onLongPress: (CandidateItem) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    var pressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxHeight()
+            .background(if (pressed) palette.keySurfacePressed else Color.Transparent)
+            .candidateTapOrLongPressGesture(
+                itemKey = "${item.text}_${item.consumedTokens}",
+                onPressedChange = { pressed = it },
+                onTap = {
+                    triggerHaptic()
+                    onTap(item)
+                },
+                onLongPress = {
+                    triggerHaptic()
+                    onLongPress(item)
+                },
+            )
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (item.isCorrection) "${item.text}*" else item.text,
+            color = if (isPrimary) palette.keyPrimaryAccent else palette.textPrimary,
+            fontSize = 18.sp,
+            fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
 /**
  * Expanded candidate grid categorized into 「詞組」 (phrases) and 「單字」 (single chars)
- * with a quick tone filter bar and long-press forget support.
+ * with a quick tone filter bar and reliable short-tap + long-press forget support.
  */
-@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExpandedCandidateGrid(
     modifier: Modifier,
     candidates: List<CandidateItem>,
     isPrivateMode: Boolean,
+    triggerHaptic: () -> Unit,
     onCandidateClick: (CandidateItem) -> Unit,
     onCandidateLongPress: (CandidateItem) -> Unit,
     onClose: () -> Unit,
@@ -1122,7 +1722,10 @@ private fun ExpandedCandidateGrid(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (active) palette.keyPrimaryAccent else palette.keyActionSurface)
-                        .clickable { selectedToneFilter = toneId }
+                        .clickable {
+                            triggerHaptic()
+                            selectedToneFilter = toneId
+                        }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
                     Text(
@@ -1163,25 +1766,15 @@ private fun ExpandedCandidateGrid(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     phrases.forEach { item ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.keySurface)
-                                .combinedClickable(
-                                    onClick = { onCandidateClick(item) },
-                                    onLongClick = {
-                                        if (!isPrivateMode) onCandidateLongPress(item)
-                                    },
-                                )
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                        ) {
-                            Text(
-                                text = item.text,
-                                color = palette.textPrimary,
-                                fontSize = 16.sp,
-                                maxLines = 1,
-                            )
-                        }
+                        ExpandedCandidatePill(
+                            item = item,
+                            horizontalPad = 12.dp,
+                            fontSizeSp = 16f,
+                            isPrivateMode = isPrivateMode,
+                            triggerHaptic = triggerHaptic,
+                            onTap = onCandidateClick,
+                            onLongPress = onCandidateLongPress,
+                        )
                     }
                 }
             }
@@ -1197,25 +1790,15 @@ private fun ExpandedCandidateGrid(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     singles.forEach { item ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(palette.keySurface)
-                                .combinedClickable(
-                                    onClick = { onCandidateClick(item) },
-                                    onLongClick = {
-                                        if (!isPrivateMode) onCandidateLongPress(item)
-                                    },
-                                )
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                        ) {
-                            Text(
-                                text = item.text,
-                                color = palette.textPrimary,
-                                fontSize = 17.sp,
-                                maxLines = 1,
-                            )
-                        }
+                        ExpandedCandidatePill(
+                            item = item,
+                            horizontalPad = 14.dp,
+                            fontSizeSp = 17f,
+                            isPrivateMode = isPrivateMode,
+                            triggerHaptic = triggerHaptic,
+                            onTap = onCandidateClick,
+                            onLongPress = onCandidateLongPress,
+                        )
                     }
                 }
             }
@@ -1229,6 +1812,48 @@ private fun ExpandedCandidateGrid(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ExpandedCandidatePill(
+    item: CandidateItem,
+    horizontalPad: Dp,
+    fontSizeSp: Float,
+    isPrivateMode: Boolean,
+    triggerHaptic: () -> Unit,
+    onTap: (CandidateItem) -> Unit,
+    onLongPress: (CandidateItem) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    var pressed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (pressed) palette.keySurfacePressed else palette.keySurface)
+            .candidateTapOrLongPressGesture(
+                itemKey = "exp_${item.text}_${item.consumedTokens}",
+                onPressedChange = { pressed = it },
+                onTap = {
+                    triggerHaptic()
+                    onTap(item)
+                },
+                onLongPress = {
+                    if (!isPrivateMode) {
+                        triggerHaptic()
+                        onLongPress(item)
+                    }
+                },
+            )
+            .padding(horizontal = horizontalPad, vertical = 8.dp),
+    ) {
+        Text(
+            text = item.text,
+            color = palette.textPrimary,
+            fontSize = fontSizeSp.sp,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1248,8 +1873,9 @@ private fun matchesToneFilter(reading: String, toneId: Int): Boolean {
 @Composable
 private fun NumberPadGrid(
     modifier: Modifier,
-    keyGap: androidx.compose.ui.unit.Dp,
+    keyGap: Dp,
     insetFraction: Float,
+    triggerHaptic: () -> Unit,
     onSymbol: (String) -> Unit,
     onBackspace: () -> Unit,
     onEnter: () -> Unit,
@@ -1292,6 +1918,7 @@ private fun NumberPadGrid(
                             backgroundColor = palette.keySurface,
                             textColor = palette.textPrimary,
                             insetFraction = insetFraction,
+                            onTouchDownHaptic = triggerHaptic,
                             onTap = { onSymbol(d) },
                         )
                     }
@@ -1306,6 +1933,7 @@ private fun NumberPadGrid(
                         backgroundColor = palette.keyActionSurface,
                         textColor = palette.textPrimary,
                         insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
                         onTap = onBackspace,
                     )
                     1 -> ActionKeyCap(
@@ -1317,6 +1945,7 @@ private fun NumberPadGrid(
                         backgroundColor = palette.keyActionSurface,
                         textColor = palette.textPrimary,
                         insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
                         onTap = { onSymbol(".") },
                     )
                     else -> ActionKeyCap(
@@ -1328,12 +1957,12 @@ private fun NumberPadGrid(
                         backgroundColor = palette.keyActionSurface,
                         textColor = palette.textPrimary,
                         insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
                         onTap = onSwitchToPunct,
                     )
                 }
             }
         }
-        // Row 4: 注音 | 0 | 空白 | ↵
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1355,6 +1984,7 @@ private fun NumberPadGrid(
                     backgroundColor = palette.keyActionSurface,
                     textColor = palette.keyPrimaryAccent,
                     insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
                     onTap = onSwitchToZhuyin,
                 )
                 ActionKeyCap(
@@ -1366,6 +1996,7 @@ private fun NumberPadGrid(
                     backgroundColor = palette.keySurface,
                     textColor = palette.textPrimary,
                     insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
                     onTap = { onSymbol("0") },
                 )
                 ActionKeyCap(
@@ -1377,6 +2008,7 @@ private fun NumberPadGrid(
                     backgroundColor = palette.keyActionSurface,
                     textColor = palette.textPrimary,
                     insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
                     onTap = { onSymbol(" ") },
                 )
             }
@@ -1389,6 +2021,7 @@ private fun NumberPadGrid(
                 backgroundColor = palette.keyPrimaryAccent,
                 textColor = palette.keyPrimaryOnAccent,
                 insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
                 onTap = onEnter,
             )
         }
@@ -1398,8 +2031,9 @@ private fun NumberPadGrid(
 @Composable
 private fun PunctuationPadGrid(
     modifier: Modifier,
-    keyGap: androidx.compose.ui.unit.Dp,
+    keyGap: Dp,
     insetFraction: Float,
+    triggerHaptic: () -> Unit,
     onSymbol: (String) -> Unit,
     onBackspace: () -> Unit,
     onSwitchToZhuyin: () -> Unit,
@@ -1435,6 +2069,7 @@ private fun PunctuationPadGrid(
                         backgroundColor = palette.keySurface,
                         textColor = palette.textPrimary,
                         insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
                         onTap = { onSymbol(s) },
                     )
                 }
@@ -1455,6 +2090,7 @@ private fun PunctuationPadGrid(
                 backgroundColor = palette.keyActionSurface,
                 textColor = palette.keyPrimaryAccent,
                 insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
                 onTap = onSwitchToZhuyin,
             )
             ActionKeyCap(
@@ -1466,6 +2102,7 @@ private fun PunctuationPadGrid(
                 backgroundColor = palette.keyActionSurface,
                 textColor = palette.textPrimary,
                 insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
                 onTap = onSwitchToNumber,
             )
             ActionKeyCap(
@@ -1477,6 +2114,7 @@ private fun PunctuationPadGrid(
                 backgroundColor = palette.keySurface,
                 textColor = palette.textPrimary,
                 insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
                 onTap = { onSymbol("—") },
             )
             ActionKeyCap(
@@ -1488,6 +2126,7 @@ private fun PunctuationPadGrid(
                 backgroundColor = palette.keyActionSurface,
                 textColor = palette.textPrimary,
                 insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
                 onTap = onBackspace,
             )
         }
@@ -1553,12 +2192,13 @@ private fun ExactSymbolPickerStrip(
 private fun NineGridKeyCap(
     modifier: Modifier,
     keySpec: KeySpec,
-    dimmingMask: Long,
+    keyDimBits: Int,
     insetFraction: Float,
     bucket: Int,
     touchCalibrator: TouchCalibrator,
     isPrivateMode: Boolean,
     disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -1575,7 +2215,9 @@ private fun NineGridKeyCap(
                 touchCalibrator = touchCalibrator,
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
+                guardDownward = false,
                 onPressedChange = { pressed = it },
+                onTouchDownHaptic = onTouchDownHaptic,
                 onTap = onTap,
                 onLongPress = onLongPress,
             ),
@@ -1585,8 +2227,8 @@ private fun NineGridKeyCap(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            keySpec.symbols.forEach { ch ->
-                val isLegal = BopomofoSymbols.isSymbolBright(dimmingMask, ch)
+            keySpec.symbols.forEachIndexed { idx, ch ->
+                val isLegal = (keyDimBits and (1 shl idx)) != 0
                 Text(
                     text = ch.toString(),
                     color = if (isLegal) palette.textPrimary else palette.textDimmed,
@@ -1607,6 +2249,7 @@ private fun SideToneKeyCap(
     hasTokens: Boolean,
     insetFraction: Float,
     disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
@@ -1623,7 +2266,9 @@ private fun SideToneKeyCap(
                 touchCalibrator = null,
                 isPrivateMode = true,
                 disabled = disabled,
+                guardDownward = false,
                 onPressedChange = { pressed = it },
+                onTouchDownHaptic = onTouchDownHaptic,
                 onTap = onTap,
                 onLongPress = null,
             ),
@@ -1679,6 +2324,7 @@ private fun SpaceCursorKeyCap(
     label: String,
     insetFraction: Float,
     allowCursorDrag: Boolean,
+    onTouchDownHaptic: () -> Unit,
     onCursorDragStateChange: (Boolean) -> Unit,
     onCursorMove: (Int) -> Unit,
     onTap: () -> Unit,
@@ -1686,14 +2332,21 @@ private fun SpaceCursorKeyCap(
     val palette = LocalKeyboardPalette.current
     var pressed by remember { mutableStateOf(false) }
     val stepPx = with(LocalDensity.current) { 14.dp.toPx() }
+    val curHaptic by rememberUpdatedState(onTouchDownHaptic)
+    val curDragState by rememberUpdatedState(onCursorDragStateChange)
+    val curMove by rememberUpdatedState(onCursorMove)
+    val curTap by rememberUpdatedState(onTap)
 
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) palette.keySurfacePressed else palette.keyActionSurface)
-            .pointerInput(insetFraction, allowCursorDrag, stepPx, onTap, onCursorMove) {
+            .pointerInput(insetFraction, allowCursorDrag, stepPx) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial,
+                    )
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val h = size.height.toFloat().coerceAtLeast(1f)
                     val insetX = w * insetFraction
@@ -1705,6 +2358,7 @@ private fun SpaceCursorKeyCap(
                     }
 
                     pressed = true
+                    curHaptic()
                     val downTime = down.uptimeMillis
                     var lastX = down.position.x
                     var accumDx = 0f
@@ -1722,7 +2376,7 @@ private fun SpaceCursorKeyCap(
                                 inCursorMode = true
                                 lastX = cur.x
                                 accumDx = 0f
-                                onCursorDragStateChange(true)
+                                curDragState(true)
                             }
 
                             if (inCursorMode) {
@@ -1733,7 +2387,7 @@ private fun SpaceCursorKeyCap(
                                 if (abs(accumDx) >= stepPx) {
                                     val steps = (accumDx / stepPx).toInt()
                                     if (steps != 0) {
-                                        onCursorMove(steps)
+                                        curMove(steps)
                                         accumDx -= steps * stepPx
                                     }
                                 }
@@ -1746,7 +2400,7 @@ private fun SpaceCursorKeyCap(
 
                             if (!change.pressed) {
                                 if (!inCursorMode && !movedOutOfSlip) {
-                                    onTap()
+                                    curTap()
                                 }
                                 break
                             }
@@ -1754,7 +2408,7 @@ private fun SpaceCursorKeyCap(
                     } finally {
                         pressed = false
                         if (inCursorMode) {
-                            onCursorDragStateChange(false)
+                            curDragState(false)
                         }
                     }
                 }
@@ -1764,7 +2418,7 @@ private fun SpaceCursorKeyCap(
         Text(
             text = label,
             color = palette.textPrimary,
-            fontSize = 15.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
@@ -1779,20 +2433,27 @@ private fun BackspaceActionKeyCap(
     modifier: Modifier,
     insetFraction: Float,
     disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
     onSwipeLeftOrLongPress: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
     var pressed by remember { mutableStateOf(false) }
     val swipeThresholdPx = with(LocalDensity.current) { 36.dp.toPx() }
+    val curHaptic by rememberUpdatedState(onTouchDownHaptic)
+    val curTap by rememberUpdatedState(onTap)
+    val curSwipe by rememberUpdatedState(onSwipeLeftOrLongPress)
 
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) palette.keySurfacePressed else palette.keyActionSurface)
-            .pointerInput(insetFraction, disabled, swipeThresholdPx, onTap, onSwipeLeftOrLongPress) {
+            .pointerInput(insetFraction, disabled, swipeThresholdPx) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial,
+                    )
                     if (disabled) return@awaitEachGesture
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val h = size.height.toFloat().coerceAtLeast(1f)
@@ -1805,6 +2466,7 @@ private fun BackspaceActionKeyCap(
                     }
 
                     pressed = true
+                    curHaptic()
                     val downTime = down.uptimeMillis
                     val downX = down.position.x
                     val downY = down.position.y
@@ -1821,18 +2483,20 @@ private fun BackspaceActionKeyCap(
                             if (!specialFired && dx <= -swipeThresholdPx && abs(dy) < swipeThresholdPx) {
                                 specialFired = true
                                 change.consume()
-                                onSwipeLeftOrLongPress()
+                                curHaptic()
+                                curSwipe()
                                 break
                             }
                             val elapsed = change.uptimeMillis - downTime
                             if (!specialFired && elapsed >= 360L && hypot(dx.toDouble(), dy.toDouble()) < 24.0) {
                                 specialFired = true
-                                onSwipeLeftOrLongPress()
+                                curHaptic()
+                                curSwipe()
                                 break
                             }
                             if (!change.pressed) {
                                 if (!specialFired) {
-                                    onTap()
+                                    curTap()
                                 }
                                 break
                             }
@@ -1847,7 +2511,7 @@ private fun BackspaceActionKeyCap(
         Text(
             text = "⌫",
             color = palette.textPrimary,
-            fontSize = 20.sp,
+            fontSize = 19.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
@@ -1863,6 +2527,7 @@ private fun ActionKeyCap(
     insetFraction: Float,
     fontSizeSp: Float = 15f,
     disabled: Boolean = false,
+    onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
     onLongPress: (() -> Unit)? = null,
 ) {
@@ -1879,7 +2544,9 @@ private fun ActionKeyCap(
                 touchCalibrator = null,
                 isPrivateMode = true,
                 disabled = disabled,
+                guardDownward = false,
                 onPressedChange = { pressed = it },
+                onTouchDownHaptic = onTouchDownHaptic,
                 onTap = onTap,
                 onLongPress = onLongPress,
             ),
@@ -1896,11 +2563,83 @@ private fun ActionKeyCap(
 }
 
 /**
- * Custom pointer gesture modifier combining:
- * 1. 4-bucket unordered Gaussian spatial touch offset compensation (`TouchCalibrator`).
- * 2. Invisible hitbox inset (`insetFraction`, 0.0–0.20) on initial touch-down.
- * 3. Lift-off anti-slip hysteresis (+28% outer release margin).
- * 4. Optional long-press detection (>= 320 ms) for exact Bopomofo symbol picker.
+ * Reliable short-tap + long-press gesture for candidate items inside `LazyRow` and `FlowRow`.
+ *
+ * Unlike `combinedClickable`, this fires immediately on pointer-up with zero long-press
+ * disambiguation lag, never gets cancelled by recomposing lambdas (`rememberUpdatedState`),
+ * and cleanly yields to horizontal/vertical container scrolls when pointer moves past touchSlop.
+ */
+private fun Modifier.candidateTapOrLongPressGesture(
+    itemKey: String,
+    onPressedChange: (Boolean) -> Unit,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+): Modifier = composed {
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val curPressed by rememberUpdatedState(onPressedChange)
+    val curTap by rememberUpdatedState(onTap)
+    val curLongPress by rememberUpdatedState(onLongPress)
+
+    pointerInput(itemKey, touchSlop) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val downX = down.position.x
+            val downY = down.position.y
+            val downTime = down.uptimeMillis
+            val slopLimit = touchSlop * 1.4f
+            var movedPastSlop = false
+            var longPressFired = false
+            curPressed(true)
+
+            try {
+                while (true) {
+                    val event = if (!movedPastSlop && !longPressFired) {
+                        val remaining = (420L - (currentEvent.changes.firstOrNull()?.uptimeMillis?.minus(downTime) ?: 0L))
+                            .coerceAtLeast(1L)
+                        withTimeoutOrNull(remaining) {
+                            awaitPointerEvent(PointerEventPass.Main)
+                        }
+                    } else {
+                        awaitPointerEvent(PointerEventPass.Main)
+                    }
+
+                    if (event == null) {
+                        if (!movedPastSlop && !longPressFired) {
+                            longPressFired = true
+                            curLongPress()
+                        }
+                        continue
+                    }
+
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    val dx = change.position.x - downX
+                    val dy = change.position.y - downY
+                    if (!movedPastSlop && (abs(dx) > slopLimit || abs(dy) > slopLimit)) {
+                        movedPastSlop = true
+                        curPressed(false)
+                    }
+                    if (!change.pressed) {
+                        if (!movedPastSlop && !longPressFired) {
+                            change.consume()
+                            curTap()
+                        }
+                        break
+                    }
+                }
+            } finally {
+                curPressed(false)
+            }
+        }
+    }
+}
+
+/**
+ * Custom zero-allocation pointer gesture modifier combining:
+ * 1. Instant `ACTION_DOWN` (`PointerEventPass.Initial`) haptic + pressed state.
+ * 2. 4-bucket unordered Gaussian spatial touch offset compensation (`TouchCalibrator.adjustX/Y`).
+ * 3. Invisible hitbox inset (`insetFraction`, 0.0–0.20) + optional Row 1 tone downward guard.
+ * 4. Lift-off anti-slip hysteresis (+28% outer release margin, tightened to +8% bottom if guarded).
+ * 5. Stable `pointerInput` keys using `rememberUpdatedState` so typing NEVER restarts coroutines.
  */
 private fun Modifier.antiSlipInsetGesture(
     insetFraction: Float,
@@ -1908,72 +2647,110 @@ private fun Modifier.antiSlipInsetGesture(
     touchCalibrator: TouchCalibrator?,
     isPrivateMode: Boolean,
     disabled: Boolean,
+    guardDownward: Boolean,
     onPressedChange: (Boolean) -> Unit,
+    onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
     onLongPress: (() -> Unit)?,
-): Modifier = pointerInput(insetFraction, bucket, isPrivateMode, disabled, onTap, onLongPress) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        if (disabled) return@awaitEachGesture
-        val w = size.width.toFloat().coerceAtLeast(1f)
-        val h = size.height.toFloat().coerceAtLeast(1f)
-        val insetX = w * insetFraction
-        val insetY = h * insetFraction
+): Modifier = composed {
+    val curPressed by rememberUpdatedState(onPressedChange)
+    val curHaptic by rememberUpdatedState(onTouchDownHaptic)
+    val curTap by rememberUpdatedState(onTap)
+    val curLongPress by rememberUpdatedState(onLongPress)
 
-        val rawP = down.position
-        val (adjX, adjY) = if (touchCalibrator != null && bucket >= 0) {
-            touchCalibrator.adjustTouch(bucket, rawP.x, rawP.y, w, h)
-        } else {
-            rawP.x to rawP.y
-        }
+    pointerInput(insetFraction, bucket, isPrivateMode, disabled, guardDownward) {
+        awaitEachGesture {
+            val down = awaitFirstDown(
+                requireUnconsumed = false,
+                pass = PointerEventPass.Initial,
+            )
+            if (disabled) return@awaitEachGesture
+            val w = size.width.toFloat().coerceAtLeast(1f)
+            val h = size.height.toFloat().coerceAtLeast(1f)
+            val insetX = w * insetFraction
+            val topInsetY = h * insetFraction
+            val bottomInsetY = h * if (guardDownward) maxOf(insetFraction, 0.14f) else insetFraction
 
-        // Enforce invisible hitbox inset on spatially calibrated touch-down point
-        if (adjX < insetX || adjX > w - insetX || adjY < insetY || adjY > h - insetY) {
-            return@awaitEachGesture
-        }
-
-        val downTime = down.uptimeMillis
-        val downPos = rawP
-        var longPressTriggered = false
-        onPressedChange(true)
-
-        val slipMarginX = w * 0.28f
-        val slipMarginY = h * 0.28f
-        var withinHysteresis = true
-
-        try {
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Main)
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                val cur = change.position
-                val insideReleaseBox = cur.x >= -slipMarginX &&
-                    cur.x <= w + slipMarginX &&
-                    cur.y >= -slipMarginY &&
-                    cur.y <= h + slipMarginY
-                withinHysteresis = insideReleaseBox
-
-                if (!change.pressed) {
-                    if (!longPressTriggered && withinHysteresis) {
-                        if (touchCalibrator != null && bucket >= 0) {
-                            val dxNorm = (downPos.x - w * 0.5f) / w
-                            val dyNorm = (downPos.y - h * 0.5f) / h
-                            touchCalibrator.recordTap(bucket, dxNorm, dyNorm, isPrivateMode)
-                        }
-                        onTap()
-                    }
-                    break
-                }
-
-                val elapsed = change.uptimeMillis - downTime
-                val moved = hypot((cur.x - downPos.x).toDouble(), (cur.y - downPos.y).toDouble())
-                if (onLongPress != null && !longPressTriggered && elapsed >= 320L && moved < 24.0) {
-                    longPressTriggered = true
-                    onLongPress()
-                    break
-                }
+            val rawX = down.position.x
+            val rawY = down.position.y
+            val adjX = if (touchCalibrator != null && bucket >= 0) {
+                touchCalibrator.adjustX(bucket, rawX, w)
+            } else {
+                rawX
             }
-        } finally {
-            onPressedChange(false)
+            val adjY = if (touchCalibrator != null && bucket >= 0) {
+                touchCalibrator.adjustY(bucket, rawY, h)
+            } else {
+                rawY
+            }
+
+            // Enforce invisible hitbox inset on spatially calibrated touch-down point
+            if (adjX < insetX || adjX > w - insetX || adjY < topInsetY || adjY > h - bottomInsetY) {
+                return@awaitEachGesture
+            }
+
+            val downTime = down.uptimeMillis
+            var longPressTriggered = false
+            // Immediate ACTION_DOWN feedback — never waits for finger lift or Rust JNI!
+            curPressed(true)
+            curHaptic()
+
+            val slipMarginX = w * 0.28f
+            val slipTopY = h * 0.28f
+            val slipBottomY = if (guardDownward) h * 0.08f else h * 0.28f
+            var withinHysteresis = true
+            var lastX = rawX
+            var lastY = rawY
+
+            try {
+                while (true) {
+                    val lp = curLongPress
+                    val event = if (lp != null && !longPressTriggered) {
+                        val elapsed = (currentEvent.changes.firstOrNull()?.uptimeMillis ?: downTime) - downTime
+                        val remaining = (320L - elapsed).coerceAtLeast(1L)
+                        withTimeoutOrNull(remaining) {
+                            awaitPointerEvent(PointerEventPass.Main)
+                        }
+                    } else {
+                        awaitPointerEvent(PointerEventPass.Main)
+                    }
+
+                    if (event == null) {
+                        val moved = hypot((lastX - rawX).toDouble(), (lastY - rawY).toDouble())
+                        if (lp != null && !longPressTriggered && moved < 24.0) {
+                            longPressTriggered = true
+                            curHaptic()
+                            lp()
+                            break
+                        }
+                        continue
+                    }
+
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    val curX = change.position.x
+                    val curY = change.position.y
+                    lastX = curX
+                    lastY = curY
+                    withinHysteresis = curX >= -slipMarginX &&
+                        curX <= w + slipMarginX &&
+                        curY >= -slipTopY &&
+                        curY <= h + slipBottomY
+
+                    if (!change.pressed) {
+                        if (!longPressTriggered && withinHysteresis) {
+                            if (touchCalibrator != null && bucket >= 0) {
+                                val dxNorm = (rawX - w * 0.5f) / w
+                                val dyNorm = (rawY - h * 0.5f) / h
+                                touchCalibrator.recordTap(bucket, dxNorm, dyNorm, isPrivateMode)
+                            }
+                            curTap()
+                        }
+                        break
+                    }
+                }
+            } finally {
+                curPressed(false)
+            }
         }
     }
 }

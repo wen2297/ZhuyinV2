@@ -14,7 +14,6 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import com.zhuyinv2.ime.bridge.CandidateItem
 import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.prefs.ImePreferences
@@ -32,8 +31,13 @@ import java.io.File
  * Layer 1 Android InputMethodService hosting Jetpack Compose UI over
  * Layer 2 DecoderSessionCoordinator and Layer 3/4 Rust mmap engine.
  *
- * Maintenance I/O (personal lexicon + touch calibration) is strictly isolated
- * to background Dispatchers.IO on startup and `onFinishInputView`, never on keystroke hot paths.
+ * Phase 2.5 hot-path guarantees:
+ * - Isolated StateFlows (`candidateBarState` vs `keycapVisualState`) are passed down to Compose
+ *   so keycaps NEVER recompose when candidates refresh.
+ * - Candidate selection commits text synchronously via [CandidateCommitController] +
+ *   [SafeInputConnection] so taps are never swallowed or dropped by async Session IDs.
+ * - Maintenance I/O (personal lexicon + touch calibration) runs strictly on Dispatchers.IO
+ *   on startup and `onFinishInputView`, never on keystroke hot paths.
  */
 class ZhuyinV2InputMethodService : InputMethodService() {
 
@@ -49,6 +53,31 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private lateinit var touchCalibrationFile: File
     private lateinit var preferences: ImePreferences
     private lateinit var coordinator: DecoderSessionCoordinator
+    private lateinit var commitController: CandidateCommitController
+
+    private val editorCommitSink = object : EditorCommitSink {
+        override fun commitText(text: CharSequence): Boolean =
+            SafeInputConnection.commitText(currentInputConnection, text)
+
+        override fun setComposing(text: CharSequence): Boolean =
+            SafeInputConnection.setComposing(currentInputConnection, text)
+
+        override fun commitAndUpdateComposing(
+            committed: CharSequence,
+            remainingComposing: CharSequence,
+        ): Boolean = SafeInputConnection.commitAndUpdateComposing(
+            currentInputConnection,
+            committed = committed,
+            remainingComposing = remainingComposing,
+        )
+
+        override fun finishComposing(): Boolean =
+            SafeInputConnection.finishComposing(currentInputConnection)
+
+        override fun onAfterCommit() {
+            refreshLeftContextIfAllowed()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -59,6 +88,12 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         lastMaintenanceRevision = preferences.settings.value.maintenanceRevision
 
         coordinator = DecoderSessionCoordinator()
+        commitController = CandidateCommitController(
+            coordinator = coordinator,
+            sink = editorCommitSink,
+            runOnMain = { block -> mainHandler.post(block) },
+        )
+
         // Non-blocking mmap lexicon load + async personal lexicon hydration off main thread.
         coordinator.initializeFromAssets(
             assets = assets,
@@ -103,7 +138,6 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
             setContent {
                 val settings by preferences.settings.collectAsState()
-                val snapshot by coordinator.snapshot.collectAsState()
                 val isPrivate by coordinator.privateMode.collectAsState()
                 val bottomInsetPx by navBarBottomPx
 
@@ -115,7 +149,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         touchCalibrator = touchCalibrator,
-                        snapshot = snapshot,
+                        candidateBarStateFlow = coordinator.candidateBarState,
+                        keycapVisualStateFlow = coordinator.keycapVisualState,
                         isPrivateMode = isPrivate,
                         navBarBottomPx = bottomInsetPx,
                         onFuzzyKey = { keyChar ->
@@ -128,6 +163,22 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 syncComposingOnMain(updated)
                             }
                         },
+                        onPushTone = { toneId ->
+                            if (coordinator.snapshot.value.tokenCount > 0) {
+                                coordinator.pushTone(toneId) { updated ->
+                                    syncComposingOnMain(updated)
+                                }
+                            } else {
+                                val toneChar = when (toneId) {
+                                    2 -> "ˊ"
+                                    3 -> "ˇ"
+                                    4 -> "ˋ"
+                                    5 -> "˙"
+                                    else -> " "
+                                }
+                                SafeInputConnection.commitText(currentInputConnection, toneChar)
+                            }
+                        },
                         onCycleTone = {
                             if (coordinator.snapshot.value.tokenCount > 0) {
                                 coordinator.cycleTone { updated ->
@@ -137,20 +188,23 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 SafeInputConnection.commitText(currentInputConnection, " ")
                             }
                         },
-                        onCandidateClick = { candidate ->
-                            val cur = coordinator.snapshot.value
-                            if (cur.isFocusEditing) {
-                                coordinator.lockSpan(
-                                    startToken = cur.focusStart,
-                                    endToken = cur.focusEnd,
-                                    text = candidate.text,
-                                    reading = candidate.reading,
-                                ) { updated ->
-                                    syncComposingOnMain(updated)
-                                }
-                            } else {
-                                commitCandidate(candidate)
+                        onLockHeadSyllable = { syllableId, endToken ->
+                            coordinator.lockHeadSyllable(syllableId, endToken) { updated ->
+                                syncComposingOnMain(updated)
                             }
+                        },
+                        onToggle41KeyMode = {
+                            val current = coordinator.snapshot.value
+                            if (current.tokenCount > 0) {
+                                SafeInputConnection.finishComposing(currentInputConnection)
+                            }
+                            val nextLayout = preferences.toggle41KeyMode()
+                            coordinator.setLayout(nextLayout) { updated ->
+                                syncComposingOnMain(updated)
+                            }
+                        },
+                        onCandidateClick = { candidate ->
+                            commitController.onCandidateSelected(candidate)
                         },
                         onForgetCandidate = { text ->
                             coordinator.forgetCandidate(text) { updated ->
@@ -182,11 +236,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         },
                         onBackspaceSwipeClear = {
                             if (coordinator.snapshot.value.tokenCount > 0) {
-                                coordinator.clear {
-                                    mainHandler.post {
-                                        SafeInputConnection.setComposing(currentInputConnection, "")
-                                    }
-                                }
+                                SafeInputConnection.setComposing(currentInputConnection, "")
+                                coordinator.clear()
                             } else {
                                 SafeInputConnection.deleteWordBackwardWhenNotComposing(
                                     currentInputConnection
@@ -195,28 +246,14 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onClearComposing = {
-                            coordinator.clear {
-                                mainHandler.post {
-                                    SafeInputConnection.setComposing(currentInputConnection, "")
-                                }
-                            }
+                            SafeInputConnection.setComposing(currentInputConnection, "")
+                            coordinator.clear()
                         },
                         onCommitPrimaryOrSpace = {
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
                             if (current.tokenCount > 0 && top != null) {
-                                if (current.isFocusEditing) {
-                                    coordinator.lockSpan(
-                                        startToken = current.focusStart,
-                                        endToken = current.focusEnd,
-                                        text = top.text,
-                                        reading = top.reading,
-                                    ) { updated ->
-                                        syncComposingOnMain(updated)
-                                    }
-                                } else {
-                                    commitCandidate(top)
-                                }
+                                commitController.onCandidateSelected(top)
                             } else {
                                 SafeInputConnection.commitText(currentInputConnection, " ")
                             }
@@ -231,7 +268,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
                             if (current.tokenCount > 0 && top != null) {
-                                commitCandidate(top)
+                                commitController.onCandidateSelected(top)
                             } else {
                                 SafeInputConnection.performEnterOrAction(
                                     currentInputConnection,
@@ -241,23 +278,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onCommitRawSymbol = { rawText ->
-                            val current = coordinator.snapshot.value
-                            val top = current.candidates.firstOrNull()
-                            if (current.tokenCount > 0 && top != null) {
-                                coordinator.commitCandidate(top) {
-                                    mainHandler.post {
-                                        SafeInputConnection.commitAndUpdateComposing(
-                                            currentInputConnection,
-                                            committed = top.text + rawText,
-                                            remainingComposing = "",
-                                        )
-                                        refreshLeftContextIfAllowed()
-                                    }
-                                }
-                            } else {
-                                SafeInputConnection.commitText(currentInputConnection, rawText)
-                                refreshLeftContextIfAllowed()
-                            }
+                            commitController.onCommitPrimaryAndRawSymbol(rawText)
                         },
                     )
                 }
@@ -353,34 +374,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     private fun syncComposingOnMain(snapshot: DecodeSnapshot) {
         mainHandler.post {
-            val preview = if (snapshot.segments.isNotEmpty()) {
-                snapshot.segments.joinToString(separator = "") { it.text }
-            } else {
-                snapshot.candidates.firstOrNull()?.text ?: snapshot.composingReading
-            }
-            SafeInputConnection.setComposing(currentInputConnection, preview)
-        }
-    }
-
-    private fun commitCandidate(candidate: CandidateItem) {
-        coordinator.commitCandidate(candidate) { remaining ->
-            mainHandler.post {
-                val nextPreview = if (remaining.tokenCount > 0) {
-                    if (remaining.segments.isNotEmpty()) {
-                        remaining.segments.joinToString(separator = "") { it.text }
-                    } else {
-                        remaining.candidates.firstOrNull()?.text ?: remaining.composingReading
-                    }
-                } else {
-                    ""
-                }
-                SafeInputConnection.commitAndUpdateComposing(
-                    currentInputConnection,
-                    committed = candidate.text,
-                    remainingComposing = nextPreview,
-                )
-                refreshLeftContextIfAllowed()
-            }
+            SafeInputConnection.setComposing(
+                currentInputConnection,
+                CandidateCommitController.previewForSnapshot(snapshot),
+            )
         }
     }
 }

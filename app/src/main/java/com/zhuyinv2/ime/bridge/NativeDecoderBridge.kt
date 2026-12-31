@@ -26,6 +26,12 @@ interface DecoderBackend {
         sessionId: Long,
         topK: Int,
     ): DecodeSnapshot?
+    fun lockHeadSyllable(
+        syllableId: Int,
+        endToken: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot?
     fun forgetCandidate(text: String, sessionId: Long, topK: Int): DecodeSnapshot?
     fun exportPersonalJson(): String?
     fun importPersonalJson(json: String, replace: Boolean): Int
@@ -107,6 +113,15 @@ object NativeDecoderBridge {
         endToken: Int,
         textUtf8: ByteArray,
         readingUtf8: ByteArray,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeLockHeadSyllable(
+        handle: Long,
+        syllableId: Int,
+        endToken: Int,
         sessionId: Long,
         topK: Int,
     ): ByteArray?
@@ -252,6 +267,24 @@ class JniDecoderBackend : DecoderBackend {
                 endToken,
                 text.toByteArray(Charsets.UTF_8),
                 reading.toByteArray(Charsets.UTF_8),
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun lockHeadSyllable(
+        syllableId: Int,
+        endToken: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L) return null
+        return DecodeSnapshot.fromUtf8Json(
+            NativeDecoderBridge.nativeLockHeadSyllable(
+                handle,
+                syllableId,
+                endToken,
                 sessionId,
                 topK,
             )

@@ -19,6 +19,8 @@ class TouchCalibratorTest {
         // Adjusted touch shifts back toward center (50, 50)
         assertEquals(50f, adjX, 0.5f)
         assertEquals(50f, adjY, 0.5f)
+        assertEquals(adjX, cal.adjustX(bucket = 0, rawX = 58f, keyWidth = 100f), 0.01f)
+        assertEquals(adjY, cal.adjustY(bucket = 0, rawY = 46f, keyHeight = 100f), 0.01f)
 
         // Private mode strictly ignores tap samples
         cal.recordTap(bucket = 1, dxNorm = 0.1f, dyNorm = 0.1f, privateMode = true)

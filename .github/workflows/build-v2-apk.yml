@@ -66,10 +66,10 @@ jobs:
           python3 scripts/build_lexicon.py
           ls -lh app/src/main/assets/zhuyin_v2_lexicon.bin
 
-      - name: Run Rust unit tests, 46 golden tests, and latency benchmark
+      - name: Run Rust unit tests, 64 golden tests (9-grid + 41-key), and hard latency gate
         run: |
           cargo test --manifest-path rust_core/Cargo.toml -- --nocapture
-          cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark -- --nocapture
+          cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark_hard_budget -- --nocapture
 
       - name: Build arm64-v8a native library (libzhuyin_v2_core.so)
         working-directory: rust_core/zhuyin-jni
@@ -168,7 +168,7 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 2
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 2.5
 
           - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
           - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
@@ -176,7 +176,8 @@ jobs:
           - **Zero-Internet Verified**: \`aapt2 dump permissions\` 通過，無 \`INTERNET\` 權限
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
-          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 623 組台灣同音碰撞 Bigram 與「不」雙調變體）
+          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 150,502 組台灣同音碰撞 Bigram、詞長補償、可信詞庫門控與「不」雙調變體）
+          - **Phase 2.5 亮點**: 徹底修復候選點擊上字、Compose 熱路徑隔離＋按下即時震動、Rust 單鍵 < 1 ms 解碼、靈犀左側首音節鎖定欄、大千 41 鍵雙模切換、64 筆黃金回歸測試（46 九宮格 + 18 四十一鍵）
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -184,10 +185,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (Phase 2)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 2.5)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (Phase 2)" \
+              --title "ZhuyinV2 Latest (Phase 2.5)" \
               --notes "$NOTES" \
               --latest
           fi

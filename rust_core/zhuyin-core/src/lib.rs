@@ -9,7 +9,8 @@ pub mod syllables_data;
 mod tests;
 
 pub use decoder::{
-    Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, InputToken, MAX_BEAM_NODES,
+    Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, HeadSyllableOption, InputToken,
+    MAX_BEAM_NODES,
 };
 pub use layout::{compute_collision_metrics, CollisionMetrics, LayoutId, LayoutMap};
 pub use lexicon::{LexiconEntry, StaticLexicon};
@@ -19,7 +20,9 @@ pub use phonology::PhonologyTable;
 /// Zero-dependency UTF-8 JSON serializer for `DecodeSnapshot` (used across thin JNI ByteArray boundary).
 pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
     let mut out = String::with_capacity(
-        320 + snap.candidates.len() * 56 + snap.segments.len() * 48,
+        384 + snap.candidates.len() * 56
+            + snap.segments.len() * 48
+            + snap.head_syllables.len() * 40,
     );
     out.push_str("{\"sessionId\":");
     out.push_str(&snap.session_id.to_string());
@@ -45,7 +48,22 @@ pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
         Some(v) => out.push_str(&v.to_string()),
         None => out.push_str("-1"),
     }
-    out.push_str(",\"segments\":[");
+    out.push_str(",\"headSyllables\":[");
+    for (i, hs) in snap.head_syllables.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"sid\":");
+        out.push_str(&hs.syllable_id.to_string());
+        out.push_str(",\"text\":");
+        push_json_str(&mut out, &hs.text);
+        out.push_str(",\"end\":");
+        out.push_str(&hs.end_token.to_string());
+        out.push_str(",\"selected\":");
+        out.push_str(if hs.selected { "true" } else { "false" });
+        out.push('}');
+    }
+    out.push_str("],\"segments\":[");
     for (i, seg) in snap.segments.iter().enumerate() {
         if i > 0 {
             out.push(',');

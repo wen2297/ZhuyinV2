@@ -42,6 +42,32 @@ class TouchCalibrator {
     }
 
     /**
+     * Zero-allocation O(1) X coordinate adjustment for hot-path touch-down handling.
+     */
+    fun adjustX(bucket: Int, rawX: Float, keyWidth: Float): Float {
+        val b = bucket.coerceIn(0, BUCKET_COUNT - 1)
+        val dxN = if (counts[b] < MIN_SAMPLES_TO_ACTIVATE) {
+            0f
+        } else {
+            meanDx[b].coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION)
+        }
+        return rawX - dxN * keyWidth
+    }
+
+    /**
+     * Zero-allocation O(1) Y coordinate adjustment for hot-path touch-down handling.
+     */
+    fun adjustY(bucket: Int, rawY: Float, keyHeight: Float): Float {
+        val b = bucket.coerceIn(0, BUCKET_COUNT - 1)
+        val dyN = if (counts[b] < MIN_SAMPLES_TO_ACTIVATE) {
+            0f
+        } else {
+            meanDy[b].coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION)
+        }
+        return rawY - dyN * keyHeight
+    }
+
+    /**
      * Adjusts raw touch point `(rawX, rawY)` inside a keycap of size `(width, height)`
      * by subtracting the bucket's learned spatial bias (clamped safely to ±12% of key size).
      */

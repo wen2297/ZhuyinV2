@@ -265,7 +265,7 @@ private fun SettingsScreen(
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "零聯網・Rust mmap Bigram ＋ DAG-DP ＋ 個人學習詞庫",
+            text = "零聯網・Rust mmap 15 萬碰撞 Bigram ＋ 九宮格 ⇄ 41 鍵雙模",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -308,17 +308,34 @@ private fun SettingsScreen(
             }
         }
 
-        // 2. Layout Switcher
+        // 2. Layout Switcher (Nine-Grid + 41-Key Daqian)
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = "九宮格鍵位配置",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "鍵盤模式與鍵位配置",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    FilterChip(
+                        selected = currentLayout.is41Key,
+                        onClick = {
+                            if (currentLayout.is41Key) {
+                                onSelectLayout(KeyboardLayout.DAQIAN_11)
+                            } else {
+                                onSelectLayout(KeyboardLayout.DAQIAN_41)
+                            }
+                        },
+                        label = { Text(if (currentLayout.is41Key) "目前：41 鍵" else "切至 41 鍵") },
+                    )
+                }
                 KeyboardLayout.entries.forEach { layout ->
                     Row(
                         modifier = Modifier
