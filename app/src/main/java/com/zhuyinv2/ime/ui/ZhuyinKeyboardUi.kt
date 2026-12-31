@@ -69,6 +69,24 @@ import kotlin.math.hypot
 private const val LEFT_GRID_GROUP_WEIGHT = 3f
 private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.25f
 
+/**
+ * Layout-stability invariants: keyboard geometry must NOT change when composition
+ * starts/ends. The head-syllable sidebar column and the composing bar reserve their
+ * space permanently (idle sidebar shows quick punctuation; idle composing bar is a
+ * blank strip), so key widths/heights never jump while typing.
+ */
+internal object KeyboardLayoutInvariants {
+    const val HEAD_SIDEBAR_WIDTH_DP = 50
+    const val COMPOSING_BAR_HEIGHT_DP = 30
+    const val COMPOSING_DIVIDER_HEIGHT_DP = 0.75f
+    const val TOP_STRIP_HEIGHT_DP = 44
+
+    fun headSidebarWidthDp(showHeadSyllables: Boolean): Int = HEAD_SIDEBAR_WIDTH_DP
+    fun composingBarHeightDp(isComposing: Boolean): Float =
+        COMPOSING_BAR_HEIGHT_DP + COMPOSING_DIVIDER_HEIGHT_DP
+    fun topStripHeightDp(hasCandidates: Boolean): Int = TOP_STRIP_HEIGHT_DP
+}
+
 private enum class KeyboardPanelMode {
     ZHUYIN,
     EXPANDED_CANDIDATES,
@@ -389,7 +407,17 @@ private fun TopHeaderHost(
     val palette = LocalKeyboardPalette.current
     val barState by candidateBarStateFlow.collectAsState()
 
-    // 1. Single-line composing reading & clickable segment bar (0dp when idle)
+    // 1. Single-line composing reading & clickable segment bar.
+    // Height is reserved permanently (blank strip when idle) so the keyboard
+    // never grows/shrinks when composition starts or ends.
+    if (!barState.isComposing) {
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(KeyboardLayoutInvariants.composingBarHeightDp(false).dp)
+                .background(palette.stripBackground)
+        )
+    }
     if (barState.isComposing) {
         SingleLineComposingBar(
             reading = barState.composingReading,
@@ -589,11 +617,13 @@ private fun NineGridKeyboardHost(
             .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(keyGap),
     ) {
-        // Lingxi left vertical sidebar: exact legal head syllables for instant disambiguation
+        // Lingxi left vertical sidebar: exact legal head syllables for instant
+        // disambiguation. The column width is reserved permanently; when idle it
+        // shows quick punctuation instead, so keys never resize/shift on compose.
         if (showHeadSidebar) {
             LingxiHeadSyllableSidebar(
                 modifier = Modifier
-                    .width(50.dp)
+                    .width(KeyboardLayoutInvariants.headSidebarWidthDp(true).dp)
                     .fillMaxHeight(),
                 options = visual.headSyllables,
                 triggerHaptic = triggerHaptic,
@@ -604,6 +634,14 @@ private fun NineGridKeyboardHost(
                         onLockHeadSyllable(opt.syllableId, opt.endToken)
                     }
                 },
+            )
+        } else {
+            IdleSidebarPunctuation(
+                modifier = Modifier
+                    .width(KeyboardLayoutInvariants.headSidebarWidthDp(false).dp)
+                    .fillMaxHeight(),
+                triggerHaptic = triggerHaptic,
+                onPunctuation = onCommitRawSymbol,
             )
         }
 
@@ -893,6 +931,51 @@ private fun NineGridKeyboardHost(
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
                     onTap = onEnter,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Idle state of the permanently reserved left sidebar column: quick punctuation.
+ * Same width/background as the head-syllable sidebar so geometry is identical.
+ */
+@Composable
+private fun IdleSidebarPunctuation(
+    modifier: Modifier,
+    triggerHaptic: () -> Unit,
+    onPunctuation: (String) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.keyActionSurface.copy(alpha = 0.65f))
+            .padding(vertical = 4.dp, horizontal = 3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        for (punct in listOf("，", "。", "？", "！")) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.keySurface)
+                    .clickable {
+                        triggerHaptic()
+                        onPunctuation(punct)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = punct,
+                    color = palette.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -1291,7 +1374,7 @@ private fun SingleLineComposingBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(30.dp)
+            .height(KeyboardLayoutInvariants.COMPOSING_BAR_HEIGHT_DP.dp)
             .background(palette.stripBackground)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1394,7 +1477,7 @@ private fun ForgetConfirmStrip(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(KeyboardLayoutInvariants.TOP_STRIP_HEIGHT_DP.dp)
             .background(palette.stripBackground)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1457,7 +1540,7 @@ private fun CandidateStrip(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(KeyboardLayoutInvariants.TOP_STRIP_HEIGHT_DP.dp)
             .background(palette.stripBackground),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2143,7 +2226,7 @@ private fun ExactSymbolPickerStrip(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(KeyboardLayoutInvariants.TOP_STRIP_HEIGHT_DP.dp)
             .background(palette.stripBackground)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
