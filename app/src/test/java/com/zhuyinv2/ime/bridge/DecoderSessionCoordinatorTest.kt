@@ -13,7 +13,7 @@ import org.junit.Test
 private class FakeDecoderBackend : DecoderBackend {
     override var isReady: Boolean = true
     var privateModeEnabled: Boolean = false
-    var leftContext: String = ""
+    var recordedLeftContext: String = ""
     val forgottenWords = mutableSetOf<String>()
     val lockedSpans = mutableListOf<String>()
     val callLog = mutableListOf<String>()
@@ -33,7 +33,7 @@ private class FakeDecoderBackend : DecoderBackend {
     }
 
     override fun setLeftContext(text: String) {
-        leftContext = text
+        recordedLeftContext = text
         callLog.add("ctx:$text")
     }
 
@@ -175,7 +175,7 @@ class DecoderSessionCoordinatorTest {
         coordinator.setLeftContext("我們明天")
         coordinator.setFocusSpan(0, 6)
         advanceUntilIdle()
-        assertEquals("我們明天", fake.leftContext)
+        assertEquals("我們明天", fake.recordedLeftContext)
         assertTrue(coordinator.snapshot.value.isFocusEditing)
 
         coordinator.lockSpan(0, 6, "金天", "ㄐㄧㄣ ㄊㄧㄢ")
