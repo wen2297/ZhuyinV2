@@ -1,10 +1,12 @@
 package com.zhuyinv2.ime.service
 
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
@@ -140,8 +142,12 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onSwitchIme = {
-                            @Suppress("DEPRECATION")
-                            switchToNextInputMethod(false)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                switchToNextInputMethod(false)
+                            } else {
+                                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showInputMethodPicker()
+                            }
                         },
                     )
                 }
