@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - mvp-phase1
   workflow_dispatch:
 
 permissions:
@@ -36,7 +37,7 @@ jobs:
             rust_core/zhuyin-jni -> target
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Ensure Android NDK 27 LTS
         shell: bash
