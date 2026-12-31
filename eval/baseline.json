@@ -1,0 +1,212 @@
+{
+ "chat/dev|daqian11": {
+  "hits": 13,
+  "top1_pct": 31.7,
+  "top5_pct": 48.8,
+  "total": 41,
+  "untypable": 0
+ },
+ "chat/dev|daqian41": {
+  "hits": 29,
+  "top1_pct": 70.7,
+  "top5_pct": 90.2,
+  "total": 41,
+  "untypable": 0
+ },
+ "chat/test|daqian11": {
+  "hits": 12,
+  "top1_pct": 30.0,
+  "top5_pct": 40.0,
+  "total": 40,
+  "untypable": 0
+ },
+ "chat/test|daqian41": {
+  "hits": 26,
+  "top1_pct": 65.0,
+  "top5_pct": 80.0,
+  "total": 40,
+  "untypable": 0
+ },
+ "chat|daqian11": {
+  "hits": 25,
+  "top1_pct": 30.9,
+  "top5_pct": 44.4,
+  "total": 81,
+  "untypable": 0
+ },
+ "chat|daqian41": {
+  "hits": 55,
+  "top1_pct": 67.9,
+  "top5_pct": 85.2,
+  "total": 81,
+  "untypable": 0
+ },
+ "error_cases|daqian11": {
+  "hits": 14,
+  "top1_pct": 63.6,
+  "top5_pct": 77.3,
+  "total": 22,
+  "untypable": 0
+ },
+ "error_cases|daqian41": {
+  "hits": 17,
+  "top1_pct": 77.3,
+  "top5_pct": 81.8,
+  "total": 22,
+  "untypable": 0
+ },
+ "legislative/dev|daqian11": {
+  "hits": 12,
+  "top1_pct": 30.8,
+  "top5_pct": 33.3,
+  "total": 39,
+  "untypable": 0
+ },
+ "legislative/dev|daqian41": {
+  "hits": 16,
+  "top1_pct": 41.0,
+  "top5_pct": 74.4,
+  "total": 39,
+  "untypable": 0
+ },
+ "legislative/test|daqian11": {
+  "hits": 14,
+  "top1_pct": 35.9,
+  "top5_pct": 46.2,
+  "total": 39,
+  "untypable": 0
+ },
+ "legislative/test|daqian41": {
+  "hits": 23,
+  "top1_pct": 59.0,
+  "top5_pct": 74.4,
+  "total": 39,
+  "untypable": 0
+ },
+ "legislative|daqian11": {
+  "hits": 26,
+  "top1_pct": 33.3,
+  "top5_pct": 39.7,
+  "total": 78,
+  "untypable": 0
+ },
+ "legislative|daqian41": {
+  "hits": 39,
+  "top1_pct": 50.0,
+  "top5_pct": 74.4,
+  "total": 78,
+  "untypable": 0
+ },
+ "new3000|daqian11": {
+  "hits": 642,
+  "top1_pct": 21.4,
+  "top5_pct": 27.8,
+  "total": 3000,
+  "untypable": 17
+ },
+ "new3000|daqian41": {
+  "hits": 1307,
+  "top1_pct": 43.6,
+  "top5_pct": 62.1,
+  "total": 3000,
+  "untypable": 17
+ },
+ "news/dev|daqian11": {
+  "hits": 21,
+  "top1_pct": 53.8,
+  "top5_pct": 53.8,
+  "total": 39,
+  "untypable": 0
+ },
+ "news/dev|daqian41": {
+  "hits": 28,
+  "top1_pct": 71.8,
+  "top5_pct": 76.9,
+  "total": 39,
+  "untypable": 0
+ },
+ "news/test|daqian11": {
+  "hits": 20,
+  "top1_pct": 51.3,
+  "top5_pct": 51.3,
+  "total": 39,
+  "untypable": 0
+ },
+ "news/test|daqian41": {
+  "hits": 25,
+  "top1_pct": 64.1,
+  "top5_pct": 84.6,
+  "total": 39,
+  "untypable": 0
+ },
+ "news|daqian11": {
+  "hits": 41,
+  "top1_pct": 52.6,
+  "top5_pct": 52.6,
+  "total": 78,
+  "untypable": 0
+ },
+ "news|daqian41": {
+  "hits": 53,
+  "top1_pct": 67.9,
+  "top5_pct": 80.8,
+  "total": 78,
+  "untypable": 0
+ },
+ "old481|daqian11": {
+  "hits": 278,
+  "top1_pct": 57.8,
+  "top5_pct": 65.5,
+  "total": 481,
+  "untypable": 0
+ },
+ "old481|daqian41": {
+  "hits": 340,
+  "top1_pct": 70.7,
+  "top5_pct": 85.4,
+  "total": 481,
+  "untypable": 0
+ },
+ "ptt/dev|daqian11": {
+  "hits": 17,
+  "top1_pct": 42.5,
+  "top5_pct": 47.5,
+  "total": 40,
+  "untypable": 0
+ },
+ "ptt/dev|daqian41": {
+  "hits": 27,
+  "top1_pct": 67.5,
+  "top5_pct": 85.0,
+  "total": 40,
+  "untypable": 0
+ },
+ "ptt/test|daqian11": {
+  "hits": 15,
+  "top1_pct": 38.5,
+  "top5_pct": 46.2,
+  "total": 39,
+  "untypable": 0
+ },
+ "ptt/test|daqian41": {
+  "hits": 20,
+  "top1_pct": 51.3,
+  "top5_pct": 79.5,
+  "total": 39,
+  "untypable": 0
+ },
+ "ptt|daqian11": {
+  "hits": 32,
+  "top1_pct": 40.5,
+  "top5_pct": 46.8,
+  "total": 79,
+  "untypable": 0
+ },
+ "ptt|daqian41": {
+  "hits": 47,
+  "top1_pct": 59.5,
+  "top5_pct": 82.3,
+  "total": 79,
+  "untypable": 0
+ }
+}

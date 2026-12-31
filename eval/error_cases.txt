@@ -1,0 +1,47 @@
+# error_cases.txt - user-reported / known decoder error regression set
+# HOW CASES GET IN (privacy red line): ONLY sentences the user manually
+# pastes to the assistant, or explicitly exports and hands over. The IME
+# never auto-records input for this set; the visible input-history feature
+# is separate and is NOT mined for cases.
+# Paste format for the user (one per line, in chat):
+#   我想打的句子 | 實際跑出來的句子   (right side optional)
+# Assistant then runs: python3 eval/add_case.py "我想打的句子" --got "實際跑出來的"
+# Format here: words space-separated (same protocol as sentences.txt).
+# Status comments record top1 at time of entry; a case stays in the set
+# forever once added, fixed or not, so regressions are caught.
+#
+# --- known misses after 2027-01-01 bigram batch (unfixed) ---
+# top1 was 我香取慎吾 (unigram mass; next lever freq modernization)
+我 想 去 市場
+# top1 was 我下午大捷運
+我 下午 搭 捷運
+# top1 was 賣水果
+我 去 買 水果
+# --- fixed by bigram batch, kept as regression guards ---
+我 想 喝 咖啡
+你們 今天 喝 咖啡
+# --- guard cases: must never regress (abbreviation hijack, v1 lessons) ---
+# ㄉㄜ must not surface 電腦/必買 in top5 (nine-grid abbreviation off)
+的
+# ㄊㄚ must not surface 台北/淘寶 in top5
+他
+她
+# 41-key abbreviation allowed only when input is not a valid syllable
+台北
+不知道
+# --- homophone completeness (candidate truncation, fixed 2026-12-31) ---
+# ㄐㄧㄢˋ single-char candidates must include 鍵 (checked in Rust tests;
+# sentence-level guard here)
+鍵盤
+我 的 鍵盤 壞 了
+# --- everyday sentences from user typing habits / farm context ---
+我 今天 去 溫室 看 瓜
+美濃瓜 快要 可以 採收 了
+我 明天 要 去 民雄
+今天 晚上 一起 去 台北 車站 吃 晚餐
+我 的 意思 是 這樣
+怎麼會 這樣
+可能 類似 這種 情況
+自己 來 養 字 之類 的
+我 輸入 這個 字
+亂 判斷 字 很 麻煩
