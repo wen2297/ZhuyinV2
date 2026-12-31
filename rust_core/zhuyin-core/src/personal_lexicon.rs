@@ -4,6 +4,10 @@ use std::collections::{HashMap, HashSet};
 const DECAY_LAMBDA: f64 = 0.0045;
 /// Maximum milli-log10 boost granted to a strongly learned personal word.
 const MAX_PERSONAL_BOOST: i32 = 2600;
+/// Gentle cap for a word committed only once (count <= 1): a single selection
+/// (possibly a mis-tap) must never hijack core common words （的/他/這樣）.
+/// Full boost curve only applies from the second commit (count >= 2).
+const SINGLE_COMMIT_BOOST_CAP: i32 = 150;
 /// Maximum stored personal lexicon entries before LRU / weakest-entry eviction.
 const MAX_PERSONAL_ENTRIES: usize = 4096;
 /// Prune entries whose decayed strength falls below this floor during persistence.
@@ -138,9 +142,16 @@ impl PersonalLexicon {
         if eff < PRUNE_STRENGTH_FLOOR as f64 {
             return 0;
         }
-        // Smooth saturating curve: 1st commit ≈ +900, 2nd ≈ +1450, frequent ≈ +2400..2600
+        // Smooth saturating curve: 2nd commit ≈ +1400, frequent ≈ +2400..2600.
+        // A single commit (count <= 1) is capped gently so one mis-selection
+        // cannot hijack core common words; decay above still applies.
         let boost = (eff.ln_1p() * 1280.0).round() as i32;
-        boost.clamp(0, MAX_PERSONAL_BOOST)
+        let cap = if entry.count <= 1 {
+            SINGLE_COMMIT_BOOST_CAP
+        } else {
+            MAX_PERSONAL_BOOST
+        };
+        boost.clamp(0, cap)
     }
 
     pub fn prune_decayed(&mut self) {

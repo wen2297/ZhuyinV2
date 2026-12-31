@@ -833,9 +833,41 @@ impl DecoderEngine {
         parts.join(" ")
     }
 
+    /// True when the whole token buffer can be segmented into legal complete
+    /// syllables (ordered, or disordered-remediated). Abbreviations must stay
+    /// off in that case so they never hijack exact/full-syllable input
+    /// (e.g. `ㄊㄨ` is the syllable 圖， not the abbreviation for 台灣）.
+    fn can_form_complete_syllables(&self) -> bool {
+        let n = self.tokens.len();
+        let mut reachable = vec![false; n + 1];
+        reachable[0] = true;
+        for start in 0..n {
+            if !reachable[start] {
+                continue;
+            }
+            for len in 1..=3usize {
+                if start + len > n {
+                    break;
+                }
+                let slice = &self.tokens[start..start + len];
+                if self.match_exact_ordered_syllable(slice).is_some()
+                    || self.match_exact_disordered_syllable(slice).is_some()
+                {
+                    reachable[start + len] = true;
+                }
+            }
+        }
+        reachable[n]
+    }
+
     /// Safe 41-key Super-Zhuyin initial abbreviation lookup (e.g. `ㄋㄏ` -> `你好`, `ㄅㄓㄉ` -> `不知道`).
+    /// Guard: only when the input cannot form legal complete syllables
+    /// (e.g. `ㄊㄅ` -> 台北， `ㄅㄓㄉ` -> 不知道）; never in nine-grid modes.
     fn lookup_41_key_abbreviation(&self) -> Option<Candidate> {
         if !self.layout.id.is_41_key() || self.tokens.len() < 2 || self.tokens.len() > 5 {
+            return None;
+        }
+        if self.can_form_complete_syllables() {
             return None;
         }
         let mut raw = String::with_capacity(self.tokens.len() * 3);
@@ -2330,15 +2362,6 @@ impl DecoderEngine {
             };
         }
 
-        // 41-key safe Super-Zhuyin abbreviation (strictly 41-key mode only!)
-        if is_41 {
-            if let Some(abbr_cand) = self.lookup_41_key_abbreviation() {
-                if seen_texts.insert(abbr_cand.text.clone()) {
-                    candidates.push(abbr_cand);
-                }
-            }
-        }
-
         // Tier 1: Full-coverage Yen's K-Shortest Path sentences (K <= 8)
         if !self.beam[n].is_empty() {
             let yen_cap = if n <= 4 { YEN_K_PATHS.min(limit) } else { 3.min(limit) };
@@ -2374,6 +2397,18 @@ impl DecoderEngine {
                         is_full_sentence: false,
                         is_correction: false,
                     });
+                }
+            }
+        }
+
+        // 41-key abbreviation sits AFTER Tier 1 exact/full-syllable candidates:
+        // it may lead only when no exact full-coverage candidate exists, and
+        // the lookup itself is guarded to inputs that cannot form legal
+        // complete syllables. Strictly disabled in nine-grid modes.
+        if is_41 && candidates.len() < limit {
+            if let Some(abbr_cand) = self.lookup_41_key_abbreviation() {
+                if seen_texts.insert(abbr_cand.text.clone()) {
+                    candidates.push(abbr_cand);
                 }
             }
         }

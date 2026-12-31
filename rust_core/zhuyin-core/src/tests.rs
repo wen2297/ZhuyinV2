@@ -680,3 +680,72 @@ fn test_consecutive_word_commits_nan_qu_and_json_schema() {
     assert!(engine.import_personal_json(&exported, true).is_ok());
 }
 
+
+/// Batch 1 guardrails (ported from V1): abbreviation guard + gentle
+/// single-commit personal boost. Regression cases from real usage:
+/// nine-grid ㄉㄜ must not surface 電腦/必買， ㄊㄚ must not surface 台北/淘寶；
+/// 41-key ㄊㄅ -> 台北 and ㄅㄓㄉ -> 不知道 still work; an input that already
+/// forms legal complete syllables (ㄊㄨ) must not trigger the abbreviation.
+#[test]
+fn test_batch1_abbreviation_guard_and_personal_boost_cap() {
+    let lex = load_real_lexicon();
+
+    // Nine-grid: abbreviations strictly off, no hijack in top 5.
+    let mut ng = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    feed_fuzzy_with_anchors(&mut ng, LayoutId::Daqian11, "ㄉㄜ", false, &[]);
+    let snap = ng.snapshot(1, 12);
+    assert!(!snap.candidates.is_empty());
+    for bad in ["電腦", "必買"] {
+        assert!(
+            !snap.candidates.iter().take(5).any(|c| c.text == bad),
+            "nine-grid ㄉㄜ top5 must not contain {bad}: {:?}",
+            snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+    ng.clear();
+    feed_fuzzy_with_anchors(&mut ng, LayoutId::Daqian11, "ㄊㄚ", false, &[]);
+    let snap = ng.snapshot(2, 12);
+    assert!(!snap.candidates.is_empty());
+    for bad in ["台北", "淘寶"] {
+        assert!(
+            !snap.candidates.iter().take(5).any(|c| c.text == bad),
+            "nine-grid ㄊㄚ top5 must not contain {bad}: {:?}",
+            snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    // 41-key: initials that cannot form syllables still abbreviate to #1.
+    let mut e41 = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    feed_exact_41key(&mut e41, "ㄊㄅ");
+    assert_eq!(e41.snapshot(3, 12).candidates[0].text, "台北");
+    e41.clear();
+    feed_exact_41key(&mut e41, "ㄅㄓㄉ");
+    assert_eq!(e41.snapshot(4, 12).candidates[0].text, "不知道");
+
+    // 41-key guard: ㄊㄨ is a legal complete syllable, abbreviation stays off
+    // and exact candidates lead.
+    e41.clear();
+    feed_exact_41key(&mut e41, "ㄊㄨ");
+    let snap = e41.snapshot(5, 12);
+    assert!(!snap.candidates.is_empty());
+    assert_ne!(snap.candidates[0].text, "台灣");
+    assert!(
+        !snap.candidates.iter().any(|c| c.text == "台灣"),
+        "ㄊㄨ must not offer abbreviation 台灣: {:?}",
+        snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // Personal boost: count=1 gentle cap, count>=2 full rise, decay retained.
+    let mut personal = PersonalLexicon::new();
+    personal.record_commit("再加");
+    let boost1 = personal.effective_boost("再加");
+    assert!(
+        (1..=150).contains(&boost1),
+        "count=1 boost must be gentle (<=150), got {boost1}"
+    );
+    personal.record_commit("再加");
+    let boost2 = personal.effective_boost("再加");
+    assert!(boost2 >= 1000, "count>=2 boost must rise fully, got {boost2}");
+    personal.advance_clock(600);
+    assert!(personal.effective_boost("再加") < boost2 / 2);
+}
