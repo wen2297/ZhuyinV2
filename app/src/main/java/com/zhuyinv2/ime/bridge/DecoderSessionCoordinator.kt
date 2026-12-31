@@ -3,6 +3,7 @@ package com.zhuyinv2.ime.bridge
 import android.content.res.AssetManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -20,11 +22,12 @@ import java.util.concurrent.atomic.AtomicLong
  * Layer 2 concurrency coordinator:
  * - Strictly serializes ALL JNI calls onto a dedicated single-thread CoroutineDispatcher.
  * - Uses a monotonically increasing Session ID to drop any stale asynchronous decode snapshots.
- * - Performs non-blocking mmap lexicon initialization off the main thread.
+ * - Performs non-blocking mmap lexicon load and background personal lexicon persistence
+ *   (disk I/O runs strictly on Dispatchers.IO off the keystroke hot path).
  */
 class DecoderSessionCoordinator(
     private val backend: DecoderBackend = JniDecoderBackend(),
-    private val topK: Int = 24,
+    private val topK: Int = 36,
     customDispatcher: CoroutineDispatcher? = null,
 ) : Closeable {
 
@@ -44,6 +47,7 @@ class DecoderSessionCoordinator(
         customDispatcher ?: ownedDispatcher!!
 
     private val scope = CoroutineScope(SupervisorJob() + decoderDispatcher)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val latestSessionId = AtomicLong(0L)
 
     private val _isInitialized = MutableStateFlow(false)
@@ -59,12 +63,14 @@ class DecoderSessionCoordinator(
     val privateMode: StateFlow<Boolean> = _privateMode.asStateFlow()
 
     /**
-     * Non-blocking zero-copy mmap initialization directly from APK's uncompressed AssetFileDescriptor.
+     * Non-blocking zero-copy mmap initialization directly from APK's uncompressed AssetFileDescriptor,
+     * followed by asynchronous personal lexicon hydration from local app storage if present.
      */
     fun initializeFromAssets(
         assets: AssetManager,
         assetName: String = LEXICON_ASSET_NAME,
         initialLayout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
+        personalLexiconFile: File? = null,
     ) {
         scope.launch {
             val ok = runCatching {
@@ -77,6 +83,20 @@ class DecoderSessionCoordinator(
                     )
                 }
             }.getOrDefault(false)
+            if (ok && personalLexiconFile != null) {
+                val json = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (personalLexiconFile.exists()) {
+                            personalLexiconFile.readText(Charsets.UTF_8)
+                        } else {
+                            null
+                        }
+                    }.getOrNull()
+                }
+                if (!json.isNullOrBlank()) {
+                    backend.importPersonalJson(json, replace = true)
+                }
+            }
             _isInitialized.value = ok
         }
     }
@@ -94,6 +114,12 @@ class DecoderSessionCoordinator(
         _privateMode.value = enabled
         scope.launch {
             backend.setPrivateMode(enabled)
+        }
+    }
+
+    fun setLeftContext(text: String) {
+        scope.launch {
+            backend.setLeftContext(text)
         }
     }
 
@@ -163,6 +189,51 @@ class DecoderSessionCoordinator(
         }
     }
 
+    fun setFocusSpan(
+        startToken: Int,
+        endToken: Int,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        val sid = latestSessionId.incrementAndGet()
+        scope.launch {
+            val t0 = System.nanoTime()
+            val snap = backend.setFocusSpan(startToken, endToken, sid, topK)
+            publishIfCurrent(sid, snap, t0, onResult)
+        }
+    }
+
+    fun clearFocusSpan(onResult: ((DecodeSnapshot) -> Unit)? = null) {
+        setFocusSpan(-1, -1, onResult)
+    }
+
+    fun lockSpan(
+        startToken: Int,
+        endToken: Int,
+        text: String,
+        reading: String,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        val sid = latestSessionId.incrementAndGet()
+        scope.launch {
+            val t0 = System.nanoTime()
+            val snap = backend.lockSpan(startToken, endToken, text, reading, sid, topK)
+            publishIfCurrent(sid, snap, t0, onResult)
+        }
+    }
+
+    fun forgetCandidate(
+        text: String,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        if (_privateMode.value) return
+        val sid = latestSessionId.incrementAndGet()
+        scope.launch {
+            val t0 = System.nanoTime()
+            val snap = backend.forgetCandidate(text, sid, topK)
+            publishIfCurrent(sid, snap, t0, onResult)
+        }
+    }
+
     fun clear(onResult: ((DecodeSnapshot) -> Unit)? = null) {
         val sid = latestSessionId.incrementAndGet()
         scope.launch {
@@ -173,9 +244,52 @@ class DecoderSessionCoordinator(
     }
 
     /**
-     * Runs an on-device latency benchmark through the real Rust JNI engine off the main thread.
-     * Returns (avgMicros, p95Micros, top1Text) or null if backend not loaded.
+     * Asynchronously snapshots the in-memory personal lexicon and writes it to local storage
+     * strictly on Dispatchers.IO (called on `onFinishInputView`, never on keystroke hot path).
      */
+    fun flushPersonalLexiconAsync(targetFile: File) {
+        if (_privateMode.value) return
+        scope.launch {
+            if (!backend.isReady) return@launch
+            val json = backend.exportPersonalJson() ?: return@launch
+            ioScope.launch {
+                runCatching {
+                    targetFile.parentFile?.mkdirs()
+                    val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
+                    tmp.writeText(json, Charsets.UTF_8)
+                    tmp.renameTo(targetFile)
+                }
+            }
+        }
+    }
+
+    /**
+     * Reloads personal lexicon from disk (e.g., after SAF import in Settings).
+     */
+    fun reloadPersonalLexiconAsync(sourceFile: File) {
+        ioScope.launch {
+            val json = runCatching {
+                if (sourceFile.exists()) sourceFile.readText(Charsets.UTF_8) else null
+            }.getOrNull() ?: return@launch
+            scope.launch {
+                if (backend.isReady) {
+                    backend.importPersonalJson(json, replace = true)
+                }
+            }
+        }
+    }
+
+    suspend fun exportPersonalJson(): String? = withContext(decoderDispatcher) {
+        if (!backend.isReady) return@withContext null
+        backend.exportPersonalJson()
+    }
+
+    suspend fun importPersonalJson(json: String, replace: Boolean = false): Int =
+        withContext(decoderDispatcher) {
+            if (!backend.isReady) return@withContext -1
+            backend.importPersonalJson(json, replace)
+        }
+
     suspend fun runLatencySelfTest(layout: KeyboardLayout = KeyboardLayout.DAQIAN_11): LatencyBenchmarkResult? =
         withContext(decoderDispatcher) {
             if (!backend.isReady) return@withContext null
@@ -219,7 +333,6 @@ class DecoderSessionCoordinator(
         val elapsedMicros = (System.nanoTime() - startNano) / 1000L
         _lastLatencyMicros.value = elapsedMicros
         if (snap == null) return
-        // Discard stale results if a newer keystroke has already incremented latestSessionId
         if (snap.sessionId < latestSessionId.get() || requestedSid < latestSessionId.get()) {
             return
         }
@@ -235,12 +348,14 @@ class DecoderSessionCoordinator(
         }
         closer.invokeOnCompletion {
             scope.cancel()
+            ioScope.cancel()
             ownedDispatcher?.close()
         }
     }
 
     companion object {
         const val LEXICON_ASSET_NAME = "zhuyin_v2_lexicon.bin"
+        const val PERSONAL_LEXICON_FILE_NAME = "personal_lexicon.json"
     }
 }
 

@@ -1,20 +1,26 @@
 pub mod decoder;
 pub mod layout;
 pub mod lexicon;
+pub mod personal_lexicon;
 pub mod phonology;
 pub mod syllables_data;
 
 #[cfg(test)]
 mod tests;
 
-pub use decoder::{Candidate, DecodeSnapshot, DecoderEngine, InputToken, MAX_BEAM_NODES};
+pub use decoder::{
+    Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, InputToken, MAX_BEAM_NODES,
+};
 pub use layout::{compute_collision_metrics, CollisionMetrics, LayoutId, LayoutMap};
 pub use lexicon::{LexiconEntry, StaticLexicon};
+pub use personal_lexicon::{PersonalEntry, PersonalLexicon};
 pub use phonology::PhonologyTable;
 
 /// Zero-dependency UTF-8 JSON serializer for `DecodeSnapshot` (used across thin JNI ByteArray boundary).
 pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
-    let mut out = String::with_capacity(256 + snap.candidates.len() * 48);
+    let mut out = String::with_capacity(
+        320 + snap.candidates.len() * 56 + snap.segments.len() * 48,
+    );
     out.push_str("{\"sessionId\":");
     out.push_str(&snap.session_id.to_string());
     out.push_str(",\"layout\":");
@@ -29,7 +35,34 @@ pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
     out.push_str(&snap.active_tone.to_string());
     out.push_str(",\"tokenCount\":");
     out.push_str(&snap.token_count.to_string());
-    out.push_str(",\"candidates\":[");
+    out.push_str(",\"focusStart\":");
+    match snap.focus_start {
+        Some(v) => out.push_str(&v.to_string()),
+        None => out.push_str("-1"),
+    }
+    out.push_str(",\"focusEnd\":");
+    match snap.focus_end {
+        Some(v) => out.push_str(&v.to_string()),
+        None => out.push_str("-1"),
+    }
+    out.push_str(",\"segments\":[");
+    for (i, seg) in snap.segments.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"text\":");
+        push_json_str(&mut out, &seg.text);
+        out.push_str(",\"reading\":");
+        push_json_str(&mut out, &seg.reading);
+        out.push_str(",\"start\":");
+        out.push_str(&seg.start_token.to_string());
+        out.push_str(",\"end\":");
+        out.push_str(&seg.end_token.to_string());
+        out.push_str(",\"locked\":");
+        out.push_str(if seg.locked { "true" } else { "false" });
+        out.push('}');
+    }
+    out.push_str("],\"candidates\":[");
     for (i, c) in snap.candidates.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -42,6 +75,8 @@ pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
         out.push_str(&c.consumed_tokens.to_string());
         out.push_str(",\"full\":");
         out.push_str(if c.is_full_sentence { "true" } else { "false" });
+        out.push_str(",\"correction\":");
+        out.push_str(if c.is_correction { "true" } else { "false" });
         out.push('}');
     }
     out.push_str("]}");

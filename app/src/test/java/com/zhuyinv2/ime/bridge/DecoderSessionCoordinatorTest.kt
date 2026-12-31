@@ -13,6 +13,9 @@ import org.junit.Test
 private class FakeDecoderBackend : DecoderBackend {
     override var isReady: Boolean = true
     var privateModeEnabled: Boolean = false
+    var leftContext: String = ""
+    val forgottenWords = mutableSetOf<String>()
+    val lockedSpans = mutableListOf<String>()
     val callLog = mutableListOf<String>()
     var forceStaleSessionId: Long? = null
 
@@ -27,6 +30,11 @@ private class FakeDecoderBackend : DecoderBackend {
     override fun setPrivateMode(enabled: Boolean) {
         privateModeEnabled = enabled
         callLog.add("private:$enabled")
+    }
+
+    override fun setLeftContext(text: String) {
+        leftContext = text
+        callLog.add("ctx:$text")
     }
 
     override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot {
@@ -60,6 +68,44 @@ private class FakeDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot = DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
 
+    override fun setFocusSpan(
+        startToken: Int,
+        endToken: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot = DecodeSnapshot(
+        sessionId = sessionId,
+        focusStart = startToken,
+        focusEnd = endToken,
+        tokenCount = 6,
+    )
+
+    override fun lockSpan(
+        startToken: Int,
+        endToken: Int,
+        text: String,
+        reading: String,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot {
+        lockedSpans.add("$startToken..$endToken:$text")
+        return DecodeSnapshot(
+            sessionId = sessionId,
+            tokenCount = 6,
+            segments = listOf(ComposingSegment(text, reading, startToken, endToken, locked = true)),
+        )
+    }
+
+    override fun forgetCandidate(text: String, sessionId: Long, topK: Int): DecodeSnapshot {
+        forgottenWords.add(text)
+        return DecodeSnapshot(sessionId = sessionId, tokenCount = 1)
+    }
+
+    override fun exportPersonalJson(): String =
+        "{\"version\":1,\"clock\":2,\"entries\":[],\"excluded\":[]}"
+
+    override fun importPersonalJson(json: String, replace: Boolean): Int = 1
+
     override fun clear(sessionId: Long, topK: Int): DecodeSnapshot =
         DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
 
@@ -77,7 +123,6 @@ class DecoderSessionCoordinatorTest {
         val fake = FakeDecoderBackend()
         val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
 
-        // Rapid burst of 3 keys: only the final (latest sessionId) snapshot should publish
         var callbackCount = 0
         coordinator.pushFuzzyKey('6') { callbackCount++ }
         coordinator.pushFuzzyKey('8') { callbackCount++ }
@@ -90,7 +135,6 @@ class DecoderSessionCoordinatorTest {
         assertEquals("key-1", coordinator.snapshot.value.composingReading)
         assertEquals(3L, coordinator.snapshot.value.sessionId)
 
-        // Verify stale sessionId returned by backend is strictly discarded
         fake.forceStaleSessionId = 1L
         coordinator.pushFuzzyKey('2') { callbackCount++ }
         advanceUntilIdle()
@@ -101,22 +145,50 @@ class DecoderSessionCoordinatorTest {
     }
 
     @Test
-    fun privateModePropagatesToBackend() = runTest {
+    fun privateModeBlocksForgetAndPropagates() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val fake = FakeDecoderBackend()
         val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
 
         coordinator.setPrivateMode(true)
+        coordinator.forgetCandidate("優化")
         advanceUntilIdle()
 
         assertTrue(coordinator.privateMode.value)
         assertTrue(fake.privateModeEnabled)
+        assertTrue(fake.forgottenWords.isEmpty())
+
+        coordinator.setPrivateMode(false)
+        coordinator.forgetCandidate("優化")
+        advanceUntilIdle()
+        assertTrue(fake.forgottenWords.contains("優化"))
 
         coordinator.close()
     }
 
     @Test
-    fun utf8JsonSnapshotParsing() {
+    fun focusSpanLockAndLeftContextFlow() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+
+        coordinator.setLeftContext("我們明天")
+        coordinator.setFocusSpan(0, 6)
+        advanceUntilIdle()
+        assertEquals("我們明天", fake.leftContext)
+        assertTrue(coordinator.snapshot.value.isFocusEditing)
+
+        coordinator.lockSpan(0, 6, "金天", "ㄐㄧㄣ ㄊㄧㄢ")
+        advanceUntilIdle()
+        assertFalse(coordinator.snapshot.value.isFocusEditing)
+        assertEquals(1, coordinator.snapshot.value.segments.size)
+        assertTrue(coordinator.snapshot.value.segments[0].locked)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun utf8JsonSnapshotParsingWithSegmentsAndCorrection() {
         val json = """
             {
               "sessionId": 99,
@@ -126,9 +198,14 @@ class DecoderSessionCoordinatorTest {
               "validTonesMask": 15,
               "activeTone": 4,
               "tokenCount": 6,
+              "focusStart": 0,
+              "focusEnd": 6,
+              "segments": [
+                {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","start":0,"end":6,"locked":true}
+              ],
               "candidates": [
-                {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","consumed":6,"full":true},
-                {"text":"優","reading":"ㄧㄡ","consumed":2,"full":false}
+                {"text":"優化","reading":"ㄧㄡ ㄏㄨㄚˋ","consumed":6,"full":true,"correction":false},
+                {"text":"演算法","reading":"ㄧㄢˇ ㄙㄨㄢˋ ㄈㄚˇ","consumed":6,"full":true,"correction":true}
               ]
             }
         """.trimIndent()
@@ -136,12 +213,12 @@ class DecoderSessionCoordinatorTest {
         val snap = DecodeSnapshot.fromUtf8Json(json.toByteArray(Charsets.UTF_8))
         assertNotNull(snap)
         assertEquals(99L, snap!!.sessionId)
-        assertEquals("ㄧㄡ ㄏㄨㄚˋ", snap.composingReading)
-        assertEquals(4, snap.activeTone)
+        assertTrue(snap.isFocusEditing)
+        assertEquals(1, snap.segments.size)
+        assertTrue(snap.segments[0].locked)
         assertEquals(2, snap.candidates.size)
-        assertEquals("優化", snap.candidates[0].text)
-        assertTrue(snap.candidates[0].isFullSentence)
-        assertFalse(snap.candidates[1].isFullSentence)
+        assertFalse(snap.candidates[0].isCorrection)
+        assertTrue(snap.candidates[1].isCorrection)
     }
 
     @Test

@@ -18,12 +18,30 @@ enum class ThemeMode(val id: Int, val label: String) {
     }
 }
 
+enum class KeyboardHeightPreset(val id: Int, val label: String, val gridHeightDp: Int) {
+    COMPACT(0, "精巧", 224),
+    STANDARD(1, "標準", 256),
+    TALL(2, "加高", 292);
+
+    companion object {
+        fun fromId(id: Int): KeyboardHeightPreset =
+            entries.firstOrNull { it.id == id } ?: STANDARD
+    }
+}
+
 @Immutable
 data class ImeSettings(
     val layout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
     /** Invisible hitbox inset percentage on each edge (0..20, default 5). */
     val hitboxInsetPercent: Int = 5,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val keyboardHeight: KeyboardHeightPreset = KeyboardHeightPreset.STANDARD,
+    /** Extra full-screen bottom margin micro-adjust in dp (0..24, default 0). */
+    val extraBottomMarginDp: Int = 0,
+    /** Native linear motor haptic feedback on key tap. */
+    val hapticEnabled: Boolean = true,
+    /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
+    val maintenanceRevision: Long = 0L,
 )
 
 class ImePreferences(context: Context) {
@@ -45,6 +63,12 @@ class ImePreferences(context: Context) {
         layout = KeyboardLayout.fromId(prefs.getInt(KEY_LAYOUT, KeyboardLayout.DAQIAN_11.id)),
         hitboxInsetPercent = prefs.getInt(KEY_HITBOX_INSET, 5).coerceIn(0, 20),
         themeMode = ThemeMode.fromId(prefs.getInt(KEY_THEME, ThemeMode.SYSTEM.id)),
+        keyboardHeight = KeyboardHeightPreset.fromId(
+            prefs.getInt(KEY_HEIGHT_PRESET, KeyboardHeightPreset.STANDARD.id)
+        ),
+        extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
+        hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
+        maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
     )
 
     fun refresh() {
@@ -67,6 +91,28 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(themeMode = mode)
     }
 
+    fun setKeyboardHeight(preset: KeyboardHeightPreset) {
+        prefs.edit().putInt(KEY_HEIGHT_PRESET, preset.id).apply()
+        _settings.value = _settings.value.copy(keyboardHeight = preset)
+    }
+
+    fun setExtraBottomMarginDp(dp: Int) {
+        val clamped = dp.coerceIn(0, 24)
+        prefs.edit().putInt(KEY_EXTRA_BOTTOM_DP, clamped).apply()
+        _settings.value = _settings.value.copy(extraBottomMarginDp = clamped)
+    }
+
+    fun setHapticEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, enabled).apply()
+        _settings.value = _settings.value.copy(hapticEnabled = enabled)
+    }
+
+    fun bumpMaintenanceRevision() {
+        val next = prefs.getLong(KEY_MAINT_REV, 0L) + 1L
+        prefs.edit().putLong(KEY_MAINT_REV, next).apply()
+        _settings.value = _settings.value.copy(maintenanceRevision = next)
+    }
+
     fun release() {
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
     }
@@ -76,5 +122,9 @@ class ImePreferences(context: Context) {
         private const val KEY_LAYOUT = "layout_id"
         private const val KEY_HITBOX_INSET = "hitbox_inset_pct"
         private const val KEY_THEME = "theme_mode"
+        private const val KEY_HEIGHT_PRESET = "keyboard_height_preset"
+        private const val KEY_EXTRA_BOTTOM_DP = "extra_bottom_dp"
+        private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
+        private const val KEY_MAINT_REV = "maintenance_revision"
     }
 }

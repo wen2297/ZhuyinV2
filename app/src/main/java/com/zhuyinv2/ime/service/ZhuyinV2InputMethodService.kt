@@ -18,19 +18,35 @@ import com.zhuyinv2.ime.bridge.CandidateItem
 import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.prefs.ImePreferences
+import com.zhuyinv2.ime.prefs.TouchCalibrator
 import com.zhuyinv2.ime.ui.ZhuyinKeyboardRoot
 import com.zhuyinv2.ime.ui.ZhuyinV2Theme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Layer 1 Android InputMethodService hosting Jetpack Compose UI over
  * Layer 2 DecoderSessionCoordinator and Layer 3/4 Rust mmap engine.
+ *
+ * Maintenance I/O (personal lexicon + touch calibration) is strictly isolated
+ * to background Dispatchers.IO on startup and `onFinishInputView`, never on keystroke hot paths.
  */
 class ZhuyinV2InputMethodService : InputMethodService() {
 
     private val lifecycleOwner = KeyboardViewLifecycleOwner()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val navBarBottomPx = mutableIntStateOf(0)
+    private val touchCalibrator = TouchCalibrator()
+
     private var rootComposeView: ComposeView? = null
+    private var lastMaintenanceRevision: Long = -1L
+    private lateinit var personalLexiconFile: File
+    private lateinit var touchCalibrationFile: File
     private lateinit var preferences: ImePreferences
     private lateinit var coordinator: DecoderSessionCoordinator
 
@@ -38,12 +54,20 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         super.onCreate()
         lifecycleOwner.onCreate()
         preferences = ImePreferences(this)
+        personalLexiconFile = File(filesDir, DecoderSessionCoordinator.PERSONAL_LEXICON_FILE_NAME)
+        touchCalibrationFile = File(filesDir, TouchCalibrator.CALIBRATION_FILE_NAME)
+        lastMaintenanceRevision = preferences.settings.value.maintenanceRevision
+
         coordinator = DecoderSessionCoordinator()
-        // Non-blocking mmap lexicon load on the dedicated decoder thread.
+        // Non-blocking mmap lexicon load + async personal lexicon hydration off main thread.
         coordinator.initializeFromAssets(
             assets = assets,
             initialLayout = preferences.settings.value.layout,
+            personalLexiconFile = personalLexiconFile,
         )
+        maintenanceScope.launch {
+            touchCalibrator.loadFromFile(touchCalibrationFile)
+        }
     }
 
     override fun onConfigureWindow(win: Window, isFullscreen: Boolean, isCandidatesOnly: Boolean) {
@@ -87,6 +111,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                     ZhuyinKeyboardRoot(
                         layout = settings.layout,
                         hitboxInsetPercent = settings.hitboxInsetPercent,
+                        keyboardHeightDp = settings.keyboardHeight.gridHeightDp,
+                        extraBottomMarginDp = settings.extraBottomMarginDp,
+                        hapticEnabled = settings.hapticEnabled,
+                        touchCalibrator = touchCalibrator,
                         snapshot = snapshot,
                         isPrivateMode = isPrivate,
                         navBarBottomPx = bottomInsetPx,
@@ -110,7 +138,35 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onCandidateClick = { candidate ->
-                            commitCandidate(candidate)
+                            val cur = coordinator.snapshot.value
+                            if (cur.isFocusEditing) {
+                                coordinator.lockSpan(
+                                    startToken = cur.focusStart,
+                                    endToken = cur.focusEnd,
+                                    text = candidate.text,
+                                    reading = candidate.reading,
+                                ) { updated ->
+                                    syncComposingOnMain(updated)
+                                }
+                            } else {
+                                commitCandidate(candidate)
+                            }
+                        },
+                        onForgetCandidate = { text ->
+                            coordinator.forgetCandidate(text) { updated ->
+                                syncComposingOnMain(updated)
+                            }
+                        },
+                        onSegmentTap = { seg ->
+                            val cur = coordinator.snapshot.value
+                            if (cur.focusStart == seg.startToken && cur.focusEnd == seg.endToken) {
+                                coordinator.clearFocusSpan()
+                            } else {
+                                coordinator.setFocusSpan(seg.startToken, seg.endToken)
+                            }
+                        },
+                        onClearFocusSpan = {
+                            coordinator.clearFocusSpan()
                         },
                         onBackspace = {
                             if (coordinator.snapshot.value.tokenCount > 0) {
@@ -121,6 +177,21 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 SafeInputConnection.deleteBackwardWhenNotComposing(
                                     currentInputConnection
                                 )
+                                refreshLeftContextIfAllowed()
+                            }
+                        },
+                        onBackspaceSwipeClear = {
+                            if (coordinator.snapshot.value.tokenCount > 0) {
+                                coordinator.clear {
+                                    mainHandler.post {
+                                        SafeInputConnection.setComposing(currentInputConnection, "")
+                                    }
+                                }
+                            } else {
+                                SafeInputConnection.deleteWordBackwardWhenNotComposing(
+                                    currentInputConnection
+                                )
+                                refreshLeftContextIfAllowed()
                             }
                         },
                         onClearComposing = {
@@ -134,9 +205,26 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
                             if (current.tokenCount > 0 && top != null) {
-                                commitCandidate(top)
+                                if (current.isFocusEditing) {
+                                    coordinator.lockSpan(
+                                        startToken = current.focusStart,
+                                        endToken = current.focusEnd,
+                                        text = top.text,
+                                        reading = top.reading,
+                                    ) { updated ->
+                                        syncComposingOnMain(updated)
+                                    }
+                                } else {
+                                    commitCandidate(top)
+                                }
                             } else {
                                 SafeInputConnection.commitText(currentInputConnection, " ")
+                            }
+                        },
+                        onCursorMove = { delta ->
+                            if (coordinator.snapshot.value.tokenCount == 0) {
+                                SafeInputConnection.moveCursor(currentInputConnection, delta)
+                                refreshLeftContextIfAllowed()
                             }
                         },
                         onEnter = {
@@ -149,9 +237,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                     currentInputConnection,
                                     currentInputEditorInfo,
                                 )
+                                refreshLeftContextIfAllowed()
                             }
                         },
-                        onPunctuation = { punct ->
+                        onCommitRawSymbol = { rawText ->
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
                             if (current.tokenCount > 0 && top != null) {
@@ -159,13 +248,15 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                     mainHandler.post {
                                         SafeInputConnection.commitAndUpdateComposing(
                                             currentInputConnection,
-                                            committed = top.text + punct,
+                                            committed = top.text + rawText,
                                             remainingComposing = "",
                                         )
+                                        refreshLeftContextIfAllowed()
                                     }
                                 }
                             } else {
-                                SafeInputConnection.commitText(currentInputConnection, punct)
+                                SafeInputConnection.commitText(currentInputConnection, rawText)
+                                refreshLeftContextIfAllowed()
                             }
                         },
                     )
@@ -191,17 +282,45 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             ViewCompat.requestApplyInsets(view)
         }
         preferences.refresh()
+        val settings = preferences.settings.value
+
+        // If user imported personal lexicon or reset touch calibration in Settings, reload off main thread.
+        if (settings.maintenanceRevision != lastMaintenanceRevision) {
+            lastMaintenanceRevision = settings.maintenanceRevision
+            coordinator.reloadPersonalLexiconAsync(personalLexiconFile)
+            maintenanceScope.launch {
+                if (touchCalibrationFile.exists()) {
+                    touchCalibrator.loadFromFile(touchCalibrationFile)
+                } else {
+                    touchCalibrator.reset()
+                }
+            }
+        }
 
         val isPrivate = SafeInputConnection.isPrivateEditor(info)
         coordinator.setPrivateMode(isPrivate)
-        coordinator.setLayout(preferences.settings.value.layout)
+        coordinator.setLayout(settings.layout)
         coordinator.clear()
+
+        if (!isPrivate) {
+            val left = SafeInputConnection.readLeftContext(currentInputConnection, 62)
+            coordinator.setLeftContext(left)
+        } else {
+            coordinator.setLeftContext("")
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         SafeInputConnection.finishComposing(currentInputConnection)
         coordinator.clear()
+        // Flush personal lexicon and spatial calibration strictly off the hot path on Dispatchers.IO.
+        if (!coordinator.privateMode.value) {
+            coordinator.flushPersonalLexiconAsync(personalLexiconFile)
+            maintenanceScope.launch {
+                touchCalibrator.flushToFileIfDirty(touchCalibrationFile)
+            }
+        }
         lifecycleOwner.onFinishInputView()
     }
 
@@ -209,6 +328,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         rootComposeView?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
         rootComposeView = null
         lifecycleOwner.onDestroy()
+        maintenanceScope.cancel()
         if (::preferences.isInitialized) {
             preferences.release()
         }
@@ -224,10 +344,20 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
     }
 
+    private fun refreshLeftContextIfAllowed() {
+        if (!coordinator.privateMode.value) {
+            val left = SafeInputConnection.readLeftContext(currentInputConnection, 62)
+            coordinator.setLeftContext(left)
+        }
+    }
+
     private fun syncComposingOnMain(snapshot: DecodeSnapshot) {
         mainHandler.post {
-            val preview = snapshot.candidates.firstOrNull()?.text
-                ?: snapshot.composingReading
+            val preview = if (snapshot.segments.isNotEmpty()) {
+                snapshot.segments.joinToString(separator = "") { it.text }
+            } else {
+                snapshot.candidates.firstOrNull()?.text ?: snapshot.composingReading
+            }
             SafeInputConnection.setComposing(currentInputConnection, preview)
         }
     }
@@ -236,7 +366,11 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         coordinator.commitCandidate(candidate) { remaining ->
             mainHandler.post {
                 val nextPreview = if (remaining.tokenCount > 0) {
-                    remaining.candidates.firstOrNull()?.text ?: remaining.composingReading
+                    if (remaining.segments.isNotEmpty()) {
+                        remaining.segments.joinToString(separator = "") { it.text }
+                    } else {
+                        remaining.candidates.firstOrNull()?.text ?: remaining.composingReading
+                    }
                 } else {
                     ""
                 }
@@ -245,6 +379,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                     committed = candidate.text,
                     remainingComposing = nextPreview,
                 )
+                refreshLeftContextIfAllowed()
             }
         }
     }

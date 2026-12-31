@@ -2,6 +2,7 @@ package com.zhuyinv2.ime.service
 
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -51,5 +52,12 @@ class SafeInputConnectionTest {
             )
         )
         assertFalse(SafeInputConnection.isPrivateEditor(null))
+    }
+
+    @Test
+    fun computesBackwardWordChunkCodePoints() {
+        assertEquals(5, SafeInputConnection.computeBackwardChunkCodePoints("hello world"))
+        assertEquals(4, SafeInputConnection.computeBackwardChunkCodePoints("今天晚上一起去台北"))
+        assertEquals(0, SafeInputConnection.computeBackwardChunkCodePoints(""))
     }
 }

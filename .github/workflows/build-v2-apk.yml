@@ -61,12 +61,12 @@ jobs:
           echo "Using Android NDK: $NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
-      - name: Build static McBopomofo mmap lexicon
+      - name: Build static McBopomofo v2 mmap lexicon (with collision bigrams)
         run: |
           python3 scripts/build_lexicon.py
           ls -lh app/src/main/assets/zhuyin_v2_lexicon.bin
 
-      - name: Run Rust unit tests and latency benchmark
+      - name: Run Rust unit tests, 46 golden tests, and latency benchmark
         run: |
           cargo test --manifest-path rust_core/Cargo.toml -- --nocapture
           cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark -- --nocapture
@@ -81,33 +81,25 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare ephemeral CI release signing key (never committed)
+      - name: Configure fixed production signing (or graceful debug signing fallback)
         env:
-          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          KEY_ALIAS_SECRET: ${{ secrets.RELEASE_KEY_ALIAS }}
-          KEY_PASS_SECRET: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          KS_PATH="/tmp/zhuyinv2-ci-release.jks"
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
-            echo "RELEASE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
-            echo "RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
-            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
-            echo "RELEASE_KEY_PASSWORD=$KEY_PASS_SECRET" >> "$GITHUB_ENV"
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            KS_PATH="/tmp/zhuyinv2-production.jks"
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            echo "SIGNING_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "SIGNING_STORE_PASSWORD=$SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=production-fixed-keystore" >> "$GITHUB_ENV"
+            echo "Configured fixed production release signing."
           else
-            RAND_PASS="$(openssl rand -hex 16)"
-            keytool -genkeypair -v \
-              -keystore "$KS_PATH" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias zhuyinv2 \
-              -storepass "$RAND_PASS" \
-              -keypass "$RAND_PASS" \
-              -dname "CN=ZhuyinV2 CI, OU=IME, O=ZhuyinV2, L=Taipei, C=TW"
-            echo "RELEASE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
-            echo "RELEASE_KEYSTORE_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
-            echo "RELEASE_KEY_ALIAS=zhuyinv2" >> "$GITHUB_ENV"
-            echo "RELEASE_KEY_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=debug-fallback" >> "$GITHUB_ENV"
+            echo "Fixed signing secrets not configured; falling back gracefully to debug signing."
           fi
 
       - name: Run Android unit tests (testDebugUnitTest)
@@ -176,14 +168,15 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 1 MVP
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 2
 
-          - **Package**: \`com.zhuyinv2.ime\`（可與舊版 \`com.zhuyin9grid.ime\` 並存安裝）
-          - **ABI**: \`arm64-v8a\`（含 16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
+          - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
+          - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
+          - **Signing Mode**: \`${SIGNING_MODE}\`
           - **Zero-Internet Verified**: \`aapt2 dump permissions\` 通過，無 \`INTERNET\` 權限
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
-          - **Static mmap Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}
+          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 623 組台灣同音碰撞 Bigram 與「不」雙調變體）
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -191,10 +184,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (MVP)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 2)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (MVP)" \
+              --title "ZhuyinV2 Latest (Phase 2)" \
               --notes "$NOTES" \
               --latest
           fi

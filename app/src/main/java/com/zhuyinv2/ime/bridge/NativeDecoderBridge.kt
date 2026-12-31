@@ -10,12 +10,25 @@ interface DecoderBackend {
     fun initFromPath(path: String, layoutId: Int): Boolean
     fun setLayout(layoutId: Int, sessionId: Long, topK: Int): DecodeSnapshot?
     fun setPrivateMode(enabled: Boolean)
+    fun setLeftContext(text: String)
     fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot?
     fun pushExactSymbol(symId: Int, sessionId: Long, topK: Int): DecodeSnapshot?
     fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot?
     fun pushTone(tone: Int, sessionId: Long, topK: Int): DecodeSnapshot?
     fun backspace(sessionId: Long, topK: Int): DecodeSnapshot?
     fun commitCandidate(text: String, consumedTokens: Int, sessionId: Long, topK: Int): DecodeSnapshot?
+    fun setFocusSpan(startToken: Int, endToken: Int, sessionId: Long, topK: Int): DecodeSnapshot?
+    fun lockSpan(
+        startToken: Int,
+        endToken: Int,
+        text: String,
+        reading: String,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot?
+    fun forgetCandidate(text: String, sessionId: Long, topK: Int): DecodeSnapshot?
+    fun exportPersonalJson(): String?
+    fun importPersonalJson(json: String, replace: Boolean): Int
     fun clear(sessionId: Long, topK: Int): DecodeSnapshot?
     fun close()
 }
@@ -52,6 +65,9 @@ object NativeDecoderBridge {
     external fun nativeSetPrivateMode(handle: Long, enabled: Boolean)
 
     @JvmStatic
+    external fun nativeSetLeftContext(handle: Long, textUtf8: ByteArray)
+
+    @JvmStatic
     external fun nativePushFuzzyKey(handle: Long, keyByte: Int, sessionId: Long, topK: Int): ByteArray?
 
     @JvmStatic
@@ -74,6 +90,40 @@ object NativeDecoderBridge {
         sessionId: Long,
         topK: Int,
     ): ByteArray?
+
+    @JvmStatic
+    external fun nativeSetFocusSpan(
+        handle: Long,
+        startToken: Int,
+        endToken: Int,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeLockSpan(
+        handle: Long,
+        startToken: Int,
+        endToken: Int,
+        textUtf8: ByteArray,
+        readingUtf8: ByteArray,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeForgetCandidate(
+        handle: Long,
+        textUtf8: ByteArray,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeExportPersonalJson(handle: Long): ByteArray?
+
+    @JvmStatic
+    external fun nativeImportPersonalJson(handle: Long, jsonUtf8: ByteArray, replace: Boolean): Int
 
     @JvmStatic
     external fun nativeClear(handle: Long, sessionId: Long, topK: Int): ByteArray?
@@ -112,6 +162,12 @@ class JniDecoderBackend : DecoderBackend {
     override fun setPrivateMode(enabled: Boolean) {
         if (handle != 0L) {
             NativeDecoderBridge.nativeSetPrivateMode(handle, enabled)
+        }
+    }
+
+    override fun setLeftContext(text: String) {
+        if (handle != 0L) {
+            NativeDecoderBridge.nativeSetLeftContext(handle, text.toByteArray(Charsets.UTF_8))
         }
     }
 
@@ -165,6 +221,67 @@ class JniDecoderBackend : DecoderBackend {
                 sessionId,
                 topK,
             )
+        )
+    }
+
+    override fun setFocusSpan(
+        startToken: Int,
+        endToken: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L) return null
+        return DecodeSnapshot.fromUtf8Json(
+            NativeDecoderBridge.nativeSetFocusSpan(handle, startToken, endToken, sessionId, topK)
+        )
+    }
+
+    override fun lockSpan(
+        startToken: Int,
+        endToken: Int,
+        text: String,
+        reading: String,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L) return null
+        return DecodeSnapshot.fromUtf8Json(
+            NativeDecoderBridge.nativeLockSpan(
+                handle,
+                startToken,
+                endToken,
+                text.toByteArray(Charsets.UTF_8),
+                reading.toByteArray(Charsets.UTF_8),
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun forgetCandidate(text: String, sessionId: Long, topK: Int): DecodeSnapshot? {
+        if (handle == 0L) return null
+        return DecodeSnapshot.fromUtf8Json(
+            NativeDecoderBridge.nativeForgetCandidate(
+                handle,
+                text.toByteArray(Charsets.UTF_8),
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun exportPersonalJson(): String? {
+        if (handle == 0L) return null
+        val bytes = NativeDecoderBridge.nativeExportPersonalJson(handle) ?: return null
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    override fun importPersonalJson(json: String, replace: Boolean): Int {
+        if (handle == 0L) return -1
+        return NativeDecoderBridge.nativeImportPersonalJson(
+            handle,
+            json.toByteArray(Charsets.UTF_8),
+            replace,
         )
     }
 

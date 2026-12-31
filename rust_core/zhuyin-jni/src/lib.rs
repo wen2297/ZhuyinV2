@@ -21,7 +21,6 @@ fn read_utf8_bytes<'local>(env: &JNIEnv<'local>, arr: &JByteArray<'local>) -> Op
     String::from_utf8(bytes).ok()
 }
 
-/// Initialize engine via zero-copy `mmap` directly on an Android AssetFileDescriptor fd.
 #[no_mangle]
 pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCreateFromFd<
     'local,
@@ -57,7 +56,6 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCr
     .unwrap_or(0)
 }
 
-/// Initialize engine via zero-copy `mmap` from a UTF-8 file path byte array (no ModifiedUTF8).
 #[no_mangle]
 pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCreateFromPath<
     'local,
@@ -134,6 +132,25 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSe
             let h = unsafe { &mut *(handle as *mut NativeHandle) };
             h.engine.set_private_mode(enabled != JNI_FALSE);
         }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSetLeftContext<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    text_utf8: JByteArray<'local>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let text = read_utf8_bytes(&env, &text_utf8).unwrap_or_default();
+        h.engine.set_left_context(&text);
     }));
 }
 
@@ -268,6 +285,137 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCo
         to_utf8_byte_array(&env, &json)
     }))
     .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSetFocusSpan<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    start_token: jint,
+    end_token: jint,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        if start_token < 0 || end_token <= start_token {
+            h.engine.clear_focus_span();
+        } else {
+            let _ = h
+                .engine
+                .set_focus_span(start_token as usize, end_token as usize);
+        }
+        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
+        to_utf8_byte_array(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLockSpan<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    start_token: jint,
+    end_token: jint,
+    text_utf8: JByteArray<'local>,
+    reading_utf8: JByteArray<'local>,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let text = read_utf8_bytes(&env, &text_utf8).unwrap_or_default();
+        let reading = read_utf8_bytes(&env, &reading_utf8).unwrap_or_default();
+        if start_token >= 0 && end_token > start_token {
+            let _ = h
+                .engine
+                .lock_span(start_token as usize, end_token as usize, &text, &reading);
+        }
+        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
+        to_utf8_byte_array(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeForgetCandidate<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    text_utf8: JByteArray<'local>,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let text = read_utf8_bytes(&env, &text_utf8).unwrap_or_default();
+        let _ = h.engine.forget_candidate(&text);
+        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
+        to_utf8_byte_array(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeExportPersonalJson<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        h.engine.personal_lexicon_mut().prune_decayed();
+        let json = h.engine.export_personal_json();
+        h.engine.personal_lexicon_mut().clear_dirty();
+        to_utf8_byte_array(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeImportPersonalJson<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    json_utf8: JByteArray<'local>,
+    replace: jboolean,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return -1;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let Some(json) = read_utf8_bytes(&env, &json_utf8) else {
+            return -1;
+        };
+        match h.engine.import_personal_json(&json, replace != JNI_FALSE) {
+            Ok(count) => count as jint,
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-1)
 }
 
 #[no_mangle]

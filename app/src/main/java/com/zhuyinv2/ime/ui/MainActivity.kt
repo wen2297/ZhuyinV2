@@ -1,12 +1,15 @@
 package com.zhuyinv2.ime.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,10 +30,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,31 +48,70 @@ import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.LatencyBenchmarkResult
 import com.zhuyinv2.ime.prefs.ImePreferences
+import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.ThemeMode
+import com.zhuyinv2.ime.prefs.TouchCalibrator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 
 /**
- * Minimal, clean settings and on-device latency test activity for 九宮格注音 v2.
+ * Clean settings, SAF backup/restore, touch calibration reset, and latency benchmark playground.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var preferences: ImePreferences
     private lateinit var benchmarkCoordinator: DecoderSessionCoordinator
+    private lateinit var personalLexiconFile: File
+    private lateinit var touchCalibrationFile: File
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         preferences = ImePreferences(this)
+        personalLexiconFile = File(filesDir, DecoderSessionCoordinator.PERSONAL_LEXICON_FILE_NAME)
+        touchCalibrationFile = File(filesDir, TouchCalibrator.CALIBRATION_FILE_NAME)
+
         benchmarkCoordinator = DecoderSessionCoordinator()
         benchmarkCoordinator.initializeFromAssets(
             assets = assets,
             initialLayout = preferences.settings.value.layout,
+            personalLexiconFile = personalLexiconFile,
         )
 
         setContent {
             val settings by preferences.settings.collectAsState()
             val engineReady by benchmarkCoordinator.isInitialized.collectAsState()
+            val scope = rememberCoroutineScope()
+
+            var statusMessage by remember { mutableStateOf<String?>(null) }
+            var calibrationSamples by remember {
+                mutableIntStateOf(readCalibrationSampleCount(touchCalibrationFile))
+            }
+
+            val exportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/json"),
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    scope.launch {
+                        val msg = exportPersonalLexiconToUri(uri)
+                        statusMessage = msg
+                    }
+                }
+            }
+
+            val importLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    scope.launch {
+                        val msg = importPersonalLexiconFromUri(uri)
+                        statusMessage = msg
+                    }
+                }
+            }
 
             ZhuyinV2Theme(themeMode = settings.themeMode) {
                 Surface(
@@ -78,6 +122,11 @@ class MainActivity : ComponentActivity() {
                         currentLayout = settings.layout,
                         hitboxInsetPercent = settings.hitboxInsetPercent,
                         themeMode = settings.themeMode,
+                        keyboardHeight = settings.keyboardHeight,
+                        extraBottomMarginDp = settings.extraBottomMarginDp,
+                        hapticEnabled = settings.hapticEnabled,
+                        calibrationSamples = calibrationSamples,
+                        statusMessage = statusMessage,
                         engineReady = engineReady,
                         onOpenImeSettings = {
                             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -89,11 +138,81 @@ class MainActivity : ComponentActivity() {
                         onSelectLayout = { preferences.setLayout(it) },
                         onChangeHitboxInset = { preferences.setHitboxInsetPercent(it) },
                         onSelectTheme = { preferences.setThemeMode(it) },
+                        onSelectHeight = { preferences.setKeyboardHeight(it) },
+                        onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
+                        onToggleHaptic = { preferences.setHapticEnabled(it) },
+                        onResetTouchCalibration = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    if (touchCalibrationFile.exists()) {
+                                        touchCalibrationFile.delete()
+                                    }
+                                }
+                                preferences.bumpMaintenanceRevision()
+                                calibrationSamples = 0
+                                statusMessage = "已重置觸控落點校正資料"
+                            }
+                        },
+                        onExportPersonalLexicon = {
+                            exportLauncher.launch("zhuyinv2_personal_lexicon.json")
+                        },
+                        onImportPersonalLexicon = {
+                            importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
                         onRunBenchmark = { benchmarkCoordinator.runLatencySelfTest(settings.layout) },
                     )
                 }
             }
         }
+    }
+
+    private fun readCalibrationSampleCount(file: File): Int {
+        val cal = TouchCalibrator()
+        cal.loadFromFile(file)
+        return cal.totalSamples()
+    }
+
+    private suspend fun exportPersonalLexiconToUri(uri: Uri): String = withContext(Dispatchers.IO) {
+        val json = runCatching {
+            if (personalLexiconFile.exists()) {
+                personalLexiconFile.readText(Charsets.UTF_8)
+            } else {
+                benchmarkCoordinator.exportPersonalJson()
+                    ?: "{\"version\":1,\"clock\":0,\"entries\":[],\"excluded\":[]}"
+            }
+        }.getOrNull() ?: return@withContext "匯出失敗：無法讀取個人詞庫"
+
+        runCatching {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: error("無法開啟輸出串流")
+            "個人詞庫已匯出（${json.toByteArray(Charsets.UTF_8).size} bytes）"
+        }.getOrElse { e ->
+            "匯出失敗：${e.localizedMessage ?: "未知錯誤"}"
+        }
+    }
+
+    private suspend fun importPersonalLexiconFromUri(uri: Uri): String = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                input.readBytes().toString(Charsets.UTF_8)
+            }
+        }.getOrNull() ?: return@withContext "匯入失敗：無法讀取所選檔案"
+
+        val imported = benchmarkCoordinator.importPersonalJson(raw, replace = false)
+        if (imported < 0) {
+            return@withContext "匯入失敗：JSON 格式無效"
+        }
+        val mergedJson = benchmarkCoordinator.exportPersonalJson() ?: raw
+        runCatching {
+            personalLexiconFile.parentFile?.mkdirs()
+            val tmp = File(personalLexiconFile.parentFile, "${personalLexiconFile.name}.tmp")
+            tmp.writeText(mergedJson, Charsets.UTF_8)
+            tmp.renameTo(personalLexiconFile)
+        }
+        preferences.bumpMaintenanceRevision()
+        "個人詞庫已匯入並合併（共處理 $imported 筆）"
     }
 
     override fun onDestroy() {
@@ -108,12 +227,23 @@ private fun SettingsScreen(
     currentLayout: KeyboardLayout,
     hitboxInsetPercent: Int,
     themeMode: ThemeMode,
+    keyboardHeight: KeyboardHeightPreset,
+    extraBottomMarginDp: Int,
+    hapticEnabled: Boolean,
+    calibrationSamples: Int,
+    statusMessage: String?,
     engineReady: Boolean,
     onOpenImeSettings: () -> Unit,
     onOpenImePicker: () -> Unit,
     onSelectLayout: (KeyboardLayout) -> Unit,
     onChangeHitboxInset: (Int) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
+    onSelectHeight: (KeyboardHeightPreset) -> Unit,
+    onChangeExtraBottom: (Int) -> Unit,
+    onToggleHaptic: (Boolean) -> Unit,
+    onResetTouchCalibration: () -> Unit,
+    onExportPersonalLexicon: () -> Unit,
+    onImportPersonalLexicon: () -> Unit,
     onRunBenchmark: suspend () -> LatencyBenchmarkResult?,
 ) {
     val scope = rememberCoroutineScope()
@@ -135,10 +265,21 @@ private fun SettingsScreen(
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "零聯網・Rust mmap 靜態詞庫 ＋ DAG-DP 聯合解碼",
+            text = "零聯網・Rust mmap Bigram ＋ DAG-DP ＋ 個人學習詞庫",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        if (!statusMessage.isNullOrBlank()) {
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
 
         // 1. Activation Guide
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -206,11 +347,81 @@ private fun SettingsScreen(
             }
         }
 
-        // 3. Hitbox Inset Slider (0–20%, default 5%)
+        // 3. Keyboard Height, Extra Bottom Margin & Haptics
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "鍵盤高度與手感微調",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KeyboardHeightPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = keyboardHeight == preset,
+                            onClick = { onSelectHeight(preset) },
+                            label = { Text(preset.label) },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "全面屏額外底距微調",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "+${extraBottomMarginDp} dp",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Slider(
+                    value = extraBottomMarginDp.toFloat(),
+                    onValueChange = { onChangeExtraBottom(it.roundToInt()) },
+                    valueRange = 0f..24f,
+                    steps = 23,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "線性馬達按鍵震動",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "使用系統原生 KEYBOARD_TAP 觸覺回饋",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = hapticEnabled,
+                        onCheckedChange = onToggleHaptic,
+                    )
+                }
+            }
+        }
+
+        // 4. Hitbox Inset & 4-Bucket Spatial Touch Calibration
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -229,7 +440,7 @@ private fun SettingsScreen(
                     )
                 }
                 Text(
-                    text = "保持 100% 視覺大鍵帽，僅內縮觸控有效邊界以降低誤觸（預設 5%）。",
+                    text = "保持 100% 視覺大鍵帽，內縮邊界搭配 4 分桶本機高斯落點校正（上限 800 次，不存文字順序）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -239,10 +450,57 @@ private fun SettingsScreen(
                     valueRange = 0f..20f,
                     steps = 19,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "落點校正樣本：$calibrationSamples / ${TouchCalibrator.MAX_TOTAL_SAMPLES}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(onClick = onResetTouchCalibration) {
+                        Text("重置落點校正")
+                    }
+                }
             }
         }
 
-        // 4. Theme Switcher
+        // 5. Personal Lexicon SAF Backup / Restore
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "個人詞庫備份與還原（SAF JSON）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "長按候選詞可主動遺忘排除。本機檔案完全離線儲存，可手動匯出／匯入 JSON 方便刷機保留習慣詞。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = onExportPersonalLexicon,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("匯出 JSON")
+                    }
+                    OutlinedButton(
+                        onClick = onImportPersonalLexicon,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("匯入 JSON")
+                    }
+                }
+            }
+        }
+
+        // 6. Theme Switcher
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -268,7 +526,7 @@ private fun SettingsScreen(
             }
         }
 
-        // 5. Latency Test Zone
+        // 7. Latency Test Zone
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -293,7 +551,7 @@ private fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (engineReady) "Rust mmap 引擎已就緒" else "引擎載入中…",
+                        text = if (engineReady) "Rust mmap v2 引擎已就緒" else "引擎載入中…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

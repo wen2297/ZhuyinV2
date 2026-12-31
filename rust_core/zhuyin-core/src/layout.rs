@@ -149,6 +149,52 @@ impl LayoutMap {
         }
         seen_mask == ALL_SYMBOLS_MASK && total_count == SYMBOL_COUNT
     }
+
+    /// Physical orthogonal adjacent keys on the 4-row nine-grid for conservative typo correction.
+    pub fn adjacent_keys(&self, key_byte: u8) -> &'static [u8] {
+        let k = key_byte.to_ascii_lowercase();
+        match self.id {
+            LayoutId::Daqian11 => match k {
+                b'1' => b"24",
+                b'2' => b"135",
+                b'3' => b"26",
+                b'4' => b"157",
+                b'5' => b"2468",
+                b'6' => b"359",
+                b'7' => b"480",
+                b'8' => b"579v",
+                b'9' => b"68",
+                b'0' => b"7v",
+                b'v' => b"80",
+                _ => b"",
+            },
+            LayoutId::Nokia10 => match k {
+                b'1' => b"24",
+                b'2' => b"135",
+                b'3' => b"26",
+                b'4' => b"157",
+                b'5' => b"2468",
+                b'6' => b"359",
+                b'7' => b"480",
+                b'8' => b"579",
+                b'9' => b"68",
+                b'0' => b"7",
+                _ => b"",
+            },
+            LayoutId::Orthogonal9 => match k {
+                b'1' => b"24",
+                b'2' => b"135",
+                b'3' => b"26",
+                b'4' => b"157",
+                b'5' => b"2468",
+                b'6' => b"359",
+                b'7' => b"48",
+                b'8' => b"579",
+                b'9' => b"68",
+                _ => b"",
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

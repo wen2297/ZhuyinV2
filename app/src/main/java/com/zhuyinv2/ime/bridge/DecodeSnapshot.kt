@@ -93,11 +93,21 @@ enum class KeyboardLayout(
 }
 
 @Immutable
+data class ComposingSegment(
+    val text: String,
+    val reading: String,
+    val startToken: Int,
+    val endToken: Int,
+    val locked: Boolean = false,
+)
+
+@Immutable
 data class CandidateItem(
     val text: String,
     val reading: String,
     val consumedTokens: Int,
     val isFullSentence: Boolean,
+    val isCorrection: Boolean = false,
 )
 
 @Immutable
@@ -109,8 +119,14 @@ data class DecodeSnapshot(
     val validTonesMask: Int = 0x1F,
     val activeTone: Int = 0,
     val tokenCount: Int = 0,
+    val segments: List<ComposingSegment> = emptyList(),
+    val focusStart: Int = -1,
+    val focusEnd: Int = -1,
     val candidates: List<CandidateItem> = emptyList(),
 ) {
+    val isFocusEditing: Boolean
+        get() = focusStart >= 0 && focusEnd > focusStart
+
     companion object {
         val EMPTY = DecodeSnapshot()
 
@@ -118,6 +134,22 @@ data class DecodeSnapshot(
             if (bytes == null || bytes.isEmpty()) return null
             return runCatching {
                 val json = JSONObject(String(bytes, Charsets.UTF_8))
+                val segArr = json.optJSONArray("segments")
+                val segments = ArrayList<ComposingSegment>(segArr?.length() ?: 0)
+                if (segArr != null) {
+                    for (i in 0 until segArr.length()) {
+                        val sObj = segArr.getJSONObject(i)
+                        segments.add(
+                            ComposingSegment(
+                                text = sObj.optString("text", ""),
+                                reading = sObj.optString("reading", ""),
+                                startToken = sObj.optInt("start", 0),
+                                endToken = sObj.optInt("end", 0),
+                                locked = sObj.optBoolean("locked", false),
+                            )
+                        )
+                    }
+                }
                 val arr = json.optJSONArray("candidates")
                 val list = ArrayList<CandidateItem>(arr?.length() ?: 0)
                 if (arr != null) {
@@ -129,6 +161,7 @@ data class DecodeSnapshot(
                                 reading = obj.optString("reading", ""),
                                 consumedTokens = obj.optInt("consumed", 0),
                                 isFullSentence = obj.optBoolean("full", false),
+                                isCorrection = obj.optBoolean("correction", false),
                             )
                         )
                     }
@@ -141,6 +174,9 @@ data class DecodeSnapshot(
                     validTonesMask = json.optInt("validTonesMask", 0x1F),
                     activeTone = json.optInt("activeTone", 0),
                     tokenCount = json.optInt("tokenCount", 0),
+                    segments = segments,
+                    focusStart = json.optInt("focusStart", -1),
+                    focusEnd = json.optInt("focusEnd", -1),
                     candidates = list,
                 )
             }.getOrNull()

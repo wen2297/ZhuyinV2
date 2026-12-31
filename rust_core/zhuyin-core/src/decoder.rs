@@ -1,8 +1,9 @@
 use crate::layout::{LayoutId, LayoutMap};
 use crate::lexicon::{LexiconEntry, StaticLexicon};
+use crate::personal_lexicon::PersonalLexicon;
 use crate::phonology::{
-    char_to_sym, is_final, is_initial, is_medial, sym_to_char, PhonologyTable, ALL_SYMBOLS_MASK,
-    INITIALS_MASK, NONE_SYM,
+    char_to_sym, is_final, is_initial, is_medial, sym_to_char, tone_to_char, PhonologyTable,
+    ALL_SYMBOLS_MASK, INITIALS_MASK, NONE_SYM,
 };
 use crate::syllables_data::SYLLABLES;
 use std::collections::{HashMap, HashSet};
@@ -14,16 +15,28 @@ pub const MAX_BEAM_NODES: usize = 160;
 pub const MAX_PHRASE_SYLLABLES: usize = 8;
 /// Maximum composing tokens in a single session buffer.
 pub const MAX_COMPOSING_TOKENS: usize = 64;
+/// Maximum left context characters kept for cross-sentence Bigram & 64-char recurrence boost.
+pub const MAX_LEFT_CONTEXT_CHARS: usize = 64;
 /// Maximum active Trie walk prefixes kept per token position.
 const MAX_TRIE_STATES_PER_POS: usize = 160;
 /// Maximum lexicon entries expanded per Trie node in the DAG.
-const MAX_ENTRIES_PER_NODE_DP: usize = 4;
+const MAX_ENTRIES_PER_NODE_DP: usize = 6;
+/// Maximum DAG edges kept per ending position for Yen's K-Shortest Path.
+const MAX_DAG_EDGES_PER_POS: usize = 48;
 /// Word boundary penalty (in milli-log10 units) to favor genuine multi-char phrases.
 const WORD_BOUNDARY_PENALTY: i32 = 450;
 /// Multi-character phrase cohesion bonus per extra syllable (in milli-log10 units).
 const PHRASE_COHESION_BONUS_PER_SYL: i32 = 420;
 /// Bonus when an explicit tone anchor matches a lexicon entry.
-const EXPLICIT_TONE_BONUS: i32 = 120;
+const EXPLICIT_TONE_BONUS: i32 = 140;
+/// Heavy penalty for isolated / tone-mismatched fallback paths so anchored paths always dominate.
+const TONE_MISMATCH_PENALTY: i32 = 4500;
+/// Recurrence boost when a multi-char word reappears within the last 64 chars of left context.
+const RECURRENCE_BOOST: i32 = 360;
+/// High-frequency score floor required for conservative single-key adjacent typo correction.
+const CORRECTION_HIGH_FREQ_FLOOR: i32 = -3650;
+/// Maximum number of Yen's K-Shortest Path full-sentence candidates extracted.
+const YEN_K_PATHS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputToken {
@@ -37,12 +50,22 @@ pub enum InputToken {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposingSegment {
+    pub text: String,
+    pub reading: String,
+    pub start_token: usize,
+    pub end_token: usize,
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub text: String,
     pub reading: String,
     pub consumed_tokens: usize,
     pub score: i32,
     pub is_full_sentence: bool,
+    pub is_correction: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +82,21 @@ pub struct DecodeSnapshot {
     pub active_tone: u8,
     /// Number of input tokens currently in the composing buffer.
     pub token_count: usize,
-    /// Immutable Top-K candidates (slot 0 = best joint DAG-DP decode).
+    /// Segmented top path for on-spot composing edit and session lock display.
+    pub segments: Vec<ComposingSegment>,
+    /// Active on-spot edit focus span `[start, end)` if user tapped a composing segment.
+    pub focus_start: Option<usize>,
+    pub focus_end: Option<usize>,
+    /// Immutable Top-K candidates following strict ranking & slot #4 correction rules.
     pub candidates: Vec<Candidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionLock {
+    start_token: usize,
+    end_token: usize,
+    text: String,
+    reading: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +105,8 @@ struct SylSpan {
     syllable_id: u16,
     /// 0 = toneless (unspecified), 1..=5 = explicit tone anchor consumed.
     tone_filter: u8,
+    /// True if tone anchor had zero strict matches and fell back with heavy demotion.
+    tone_mismatch: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +117,20 @@ struct TriePrefixState {
     syl_ids: [u16; MAX_PHRASE_SYLLABLES],
     req_tones: [u8; MAX_PHRASE_SYLLABLES],
     best_prefix_score: i32,
+    tone_mismatch: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DagPhraseEdge {
+    start: u16,
+    end: u16,
+    text: String,
+    reading: String,
+    /// Base score excluding Bigram transition (lexicon + cohesion + tone + personal + recurrence).
+    base_step_score: i32,
+    last_syllable_id: u16,
+    locked: bool,
+    tone_mismatch: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -87,12 +139,9 @@ struct BeamNode {
     prev_pos: u16,
     prev_beam_idx: u16,
     phrase_text: String,
-    syl_len: u8,
-    syl_ids: [u16; MAX_PHRASE_SYLLABLES],
-    tones_packed: u32,
-    /// Trailing syllable ID for valid-tone and dimming queries.
+    reading: String,
     last_syllable_id: u16,
-    /// Cached prefix surface string for O(1) deduplication inside beam.
+    locked: bool,
     surface_hash: u64,
 }
 
@@ -105,8 +154,10 @@ fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Layer 3 stateful incremental decoding session using memoized DAG-DP (Viterbi)
-/// and bounded incremental Beam Search (<= 170 nodes per step).
+/// Layer 3 stateful incremental decoding session using Bigram-aware memoized DAG-DP,
+/// Yen's K-Shortest Path, bounded incremental Beam Search (<= 170 nodes per step),
+/// personal lexicon with logical-clock decay & active forget, session locks, and
+/// conservative adjacent-key typo correction.
 pub struct DecoderEngine {
     lexicon: Arc<StaticLexicon>,
     phonology: &'static PhonologyTable,
@@ -114,14 +165,22 @@ pub struct DecoderEngine {
     tokens: Vec<InputToken>,
     /// Memoized Trie prefix states ending at token position `pos` (`0..=tokens.len()`).
     trie_states: Vec<Vec<TriePrefixState>>,
-    /// Memoized Viterbi beam states ending at token position `pos` (`0..=tokens.len()`).
+    /// Memoized Bigram Viterbi beam states ending at token position `pos`.
     beam: Vec<Vec<BeamNode>>,
-    /// Memoized incoming syllable spans ending at `pos` (`0..=tokens.len()`).
+    /// Memoized incoming syllable spans ending at `pos`.
     syl_spans_ending: Vec<Vec<SylSpan>>,
-    /// Privacy flag: when true (password / IME_FLAG_NO_PERSONALIZED_LEARNING), disables learning/caching.
+    /// Memoized incoming word DAG edges ending at `pos` (for Yen's K-Shortest Path).
+    dag_edges_to: Vec<Vec<DagPhraseEdge>>,
+    /// Up to 64 chars of preceding committed text (for cross-sentence Bigram & recurrence boost).
+    left_context: String,
+    /// Locked token spans created via on-spot composing edit (preserved while continuing to type).
+    locks: Vec<SessionLock>,
+    /// Active on-spot edit focus span `[start, end)`.
+    focus_span: Option<(usize, usize)>,
+    /// Privacy flag: when true (password / IME_FLAG_NO_PERSONALIZED_LEARNING), disables learning/context.
     private_mode: bool,
-    /// Optional small in-memory user boost table (strictly disabled & cleared in private mode).
-    session_boost: HashMap<String, i32>,
+    /// Pure in-memory personal lexicon with logical-clock LRU decay & active exclusion list.
+    personal: PersonalLexicon,
 }
 
 impl DecoderEngine {
@@ -134,8 +193,12 @@ impl DecoderEngine {
             trie_states: Vec::with_capacity(MAX_COMPOSING_TOKENS + 1),
             beam: Vec::with_capacity(MAX_COMPOSING_TOKENS + 1),
             syl_spans_ending: Vec::with_capacity(MAX_COMPOSING_TOKENS + 1),
+            dag_edges_to: Vec::with_capacity(MAX_COMPOSING_TOKENS + 1),
+            left_context: String::new(),
+            locks: Vec::new(),
+            focus_span: None,
             private_mode: false,
-            session_boost: HashMap::new(),
+            personal: PersonalLexicon::new(),
         };
         engine.reset_memo_tables();
         engine
@@ -145,30 +208,37 @@ impl DecoderEngine {
         self.trie_states.clear();
         self.beam.clear();
         self.syl_spans_ending.clear();
-        // Position 0: empty root beam state
+        self.dag_edges_to.clear();
+
         self.trie_states.push(Vec::new());
         self.syl_spans_ending.push(Vec::new());
+        self.dag_edges_to.push(Vec::new());
         self.beam.push(vec![BeamNode {
             score: 0,
             prev_pos: 0,
             prev_beam_idx: 0,
             phrase_text: String::new(),
-            syl_len: 0,
-            syl_ids: [0; MAX_PHRASE_SYLLABLES],
-            tones_packed: 0,
+            reading: String::new(),
             last_syllable_id: u16::MAX,
+            locked: false,
             surface_hash: 0xcbf29ce484222325,
         }]);
+    }
+
+    fn rebuild_all_dp(&mut self) {
+        let saved = std::mem::take(&mut self.tokens);
+        self.reset_memo_tables();
+        for tok in saved {
+            self.push_token_internal(tok);
+        }
     }
 
     pub fn set_layout(&mut self, layout_id: LayoutId) {
         if self.layout.id != layout_id {
             self.layout = LayoutMap::new(layout_id);
-            let saved = std::mem::take(&mut self.tokens);
-            self.reset_memo_tables();
-            for tok in saved {
-                self.push_token_internal(tok);
-            }
+            self.locks.clear();
+            self.focus_span = None;
+            self.rebuild_all_dp();
         }
     }
 
@@ -179,7 +249,7 @@ impl DecoderEngine {
     pub fn set_private_mode(&mut self, enabled: bool) {
         self.private_mode = enabled;
         if enabled {
-            self.session_boost.clear();
+            self.left_context.clear();
         }
     }
 
@@ -187,8 +257,111 @@ impl DecoderEngine {
         self.private_mode
     }
 
+    /// Update cross-sentence left context (strictly capped at last 64 chars; ignored in private mode).
+    pub fn set_left_context(&mut self, text: &str) {
+        if self.private_mode {
+            self.left_context.clear();
+            return;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let trimmed: String = if chars.len() > MAX_LEFT_CONTEXT_CHARS {
+            chars[chars.len() - MAX_LEFT_CONTEXT_CHARS..]
+                .iter()
+                .collect()
+        } else {
+            text.to_string()
+        };
+        if self.left_context != trimmed {
+            self.left_context = trimmed;
+            if !self.tokens.is_empty() {
+                self.rebuild_all_dp();
+            }
+        }
+    }
+
+    pub fn left_context(&self) -> &str {
+        &self.left_context
+    }
+
+    pub fn personal_lexicon(&self) -> &PersonalLexicon {
+        &self.personal
+    }
+
+    pub fn personal_lexicon_mut(&mut self) -> &mut PersonalLexicon {
+        &mut self.personal
+    }
+
+    /// Export personal lexicon JSON (for background flush & SAF manual export).
+    pub fn export_personal_json(&self) -> String {
+        self.personal.export_json()
+    }
+
+    /// Import personal lexicon JSON (for startup load & SAF manual import).
+    pub fn import_personal_json(&mut self, json: &str, replace: bool) -> Result<usize, String> {
+        let count = self.personal.import_json(json, replace)?;
+        if !self.tokens.is_empty() {
+            self.rebuild_all_dp();
+        }
+        Ok(count)
+    }
+
+    /// Long-press candidate -> forget/exclude word so it never surfaces again.
+    pub fn forget_candidate(&mut self, text: &str) -> bool {
+        if self.private_mode {
+            return false;
+        }
+        let ok = self.personal.forget_word(text);
+        if ok && !self.tokens.is_empty() {
+            self.rebuild_all_dp();
+        }
+        ok
+    }
+
+    /// Set on-spot editing focus on a specific token span `[start, end)`.
+    pub fn set_focus_span(&mut self, start_token: usize, end_token: usize) -> bool {
+        if start_token < end_token && end_token <= self.tokens.len() {
+            self.focus_span = Some((start_token, end_token));
+            true
+        } else {
+            self.focus_span = None;
+            false
+        }
+    }
+
+    pub fn clear_focus_span(&mut self) {
+        self.focus_span = None;
+    }
+
+    /// Lock a replaced character/phrase at `[start_token..end_token)` so continuing to type
+    /// never overwrites or re-segments the user's on-spot correction.
+    pub fn lock_span(
+        &mut self,
+        start_token: usize,
+        end_token: usize,
+        text: &str,
+        reading: &str,
+    ) -> bool {
+        if start_token >= end_token || end_token > self.tokens.len() || text.is_empty() {
+            return false;
+        }
+        self.locks
+            .retain(|l| l.end_token <= start_token || l.start_token >= end_token);
+        self.locks.push(SessionLock {
+            start_token,
+            end_token,
+            text: text.to_string(),
+            reading: reading.to_string(),
+        });
+        self.locks.sort_unstable_by_key(|l| l.start_token);
+        self.focus_span = None;
+        self.rebuild_all_dp();
+        true
+    }
+
     pub fn clear(&mut self) {
         self.tokens.clear();
+        self.locks.clear();
+        self.focus_span = None;
         self.reset_memo_tables();
     }
 
@@ -204,6 +377,7 @@ impl DecoderEngine {
         if self.layout.symbols_for_key(k) == 0 {
             return false;
         }
+        self.focus_span = None;
         self.push_token_internal(InputToken::FuzzyKey(k));
         true
     }
@@ -212,6 +386,7 @@ impl DecoderEngine {
         if self.tokens.len() >= MAX_COMPOSING_TOKENS || sym_id >= 37 {
             return false;
         }
+        self.focus_span = None;
         self.push_token_internal(InputToken::ExactSymbol(sym_id));
         true
     }
@@ -232,8 +407,6 @@ impl DecoderEngine {
         }
     }
 
-    /// Push an explicit tone anchor (1..=5). If the trailing token is already a Tone,
-    /// replaces it with `tone`.
     pub fn push_tone(&mut self, tone: u8) -> bool {
         if !(1..=5).contains(&tone) || self.tokens.is_empty() {
             return false;
@@ -244,12 +417,11 @@ impl DecoderEngine {
         if self.tokens.is_empty() || self.tokens.len() >= MAX_COMPOSING_TOKENS {
             return false;
         }
+        self.focus_span = None;
         self.push_token_internal(InputToken::Tone(tone));
         true
     }
 
-    /// Side tone button handler: cycles through legal tones (1->2->3->4->5->1)
-    /// for the current trailing syllable, automatically skipping illegal tones.
     pub fn cycle_tone(&mut self) -> u8 {
         if self.tokens.is_empty() {
             return 0;
@@ -264,12 +436,16 @@ impl DecoderEngine {
         next_tone
     }
 
-    /// O(1) incremental backspace: simply pops the top memoized DP slice.
+    /// O(1) incremental backspace: pops the top memoized DP slice and invalidates affected locks.
     pub fn pop_token(&mut self) -> bool {
         if self.tokens.pop().is_some() {
+            let new_len = self.tokens.len();
             self.trie_states.pop();
             self.beam.pop();
             self.syl_spans_ending.pop();
+            self.dag_edges_to.pop();
+            self.focus_span = None;
+            self.locks.retain(|l| l.end_token <= new_len);
             true
         } else {
             false
@@ -277,18 +453,43 @@ impl DecoderEngine {
     }
 
     /// Commit a chosen candidate consuming `consumed_tokens` from the front of the buffer,
-    /// preserving any remaining composing tokens cleanly.
+    /// recording into the in-memory personal lexicon (when not in private mode) and updating left context.
     pub fn commit_candidate(&mut self, text: &str, consumed_tokens: usize) {
-        if !self.private_mode && !text.is_empty() && text.chars().count() >= 2 {
-            let entry = self.session_boost.entry(text.to_string()).or_insert(0);
-            *entry = (*entry + 150).min(600);
+        if !self.private_mode && !text.is_empty() {
+            self.personal.record_commit(text);
+            // Append committed text to rolling 64-char left context
+            let mut combined = self.left_context.clone();
+            combined.push_str(text);
+            let chars: Vec<char> = combined.chars().collect();
+            self.left_context = if chars.len() > MAX_LEFT_CONTEXT_CHARS {
+                chars[chars.len() - MAX_LEFT_CONTEXT_CHARS..]
+                    .iter()
+                    .collect()
+            } else {
+                combined
+            };
         }
+        self.focus_span = None;
         let consume = consumed_tokens.min(self.tokens.len());
         if consume == self.tokens.len() {
-            self.clear();
+            self.tokens.clear();
+            self.locks.clear();
+            self.reset_memo_tables();
         } else if consume > 0 {
             let remaining: Vec<InputToken> = self.tokens[consume..].to_vec();
+            let shifted_locks: Vec<SessionLock> = self
+                .locks
+                .iter()
+                .filter(|l| l.start_token >= consume)
+                .map(|l| SessionLock {
+                    start_token: l.start_token - consume,
+                    end_token: l.end_token - consume,
+                    text: l.text.clone(),
+                    reading: l.reading.clone(),
+                })
+                .collect();
             self.tokens.clear();
+            self.locks = shifted_locks;
             self.reset_memo_tables();
             for tok in remaining {
                 self.push_token_internal(tok);
@@ -305,7 +506,22 @@ impl DecoderEngine {
         }
     }
 
-    /// Compute all valid Mandarin syllables ending at `end_pos` (`1..=tokens.len()`).
+    #[inline]
+    fn span_violates_lock(&self, start: usize, end: usize) -> bool {
+        for lock in &self.locks {
+            // Overlap check: allow exact match or disjoint, forbid partial/enclosing overlap
+            if start < lock.end_token && end > lock.start_token {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn lock_ending_at(&self, end_pos: usize) -> Option<&SessionLock> {
+        self.locks.iter().find(|l| l.end_token == end_pos)
+    }
+
     fn compute_syl_spans_ending_at(&self, end_pos: usize) -> Vec<SylSpan> {
         let mut spans = Vec::new();
         if end_pos == 0 {
@@ -319,14 +535,12 @@ impl DecoderEngine {
             return spans;
         }
 
-        // Syllable spans 1, 2, or 3 symbol tokens immediately before `sym_end`.
-        // Reject any span containing an embedded Tone token (hard boundary anchor!).
         for len in 1..=3usize {
             if len > sym_end {
                 break;
             }
             let start = sym_end - len;
-            // Cannot cross a Tone token inside the symbol span
+            // Hard boundary anchor: never cross an embedded Tone token!
             if matches!(self.tokens[start], InputToken::Tone(_)) {
                 break;
             }
@@ -343,7 +557,36 @@ impl DecoderEngine {
                     0
                 },
             ];
-            self.match_syllables_for_masks(start as u16, len, &masks, tone_filter, &mut spans);
+            self.match_syllables_for_masks(start as u16, len, &masks, tone_filter, false, &mut spans);
+        }
+
+        // If an explicit tone anchor matched zero syllables (e.g. accidental wrong tone),
+        // emit heavily demoted toneless fallback spans so the user is never dead-ended,
+        // while keeping valid tone-anchored paths strictly on top.
+        if spans.is_empty() && tone_filter != 0 {
+            for len in 1..=3usize {
+                if len > sym_end {
+                    break;
+                }
+                let start = sym_end - len;
+                if matches!(self.tokens[start], InputToken::Tone(_)) {
+                    break;
+                }
+                let masks: [u64; 3] = [
+                    self.token_sym_mask(self.tokens[start]),
+                    if len >= 2 {
+                        self.token_sym_mask(self.tokens[start + 1])
+                    } else {
+                        0
+                    },
+                    if len >= 3 {
+                        self.token_sym_mask(self.tokens[start + 2])
+                    } else {
+                        0
+                    },
+                ];
+                self.match_syllables_for_masks(start as u16, len, &masks, 0, true, &mut spans);
+            }
         }
         spans
     }
@@ -354,6 +597,7 @@ impl DecoderEngine {
         len: usize,
         masks: &[u64; 3],
         tone_filter: u8,
+        tone_mismatch: bool,
         out: &mut Vec<SylSpan>,
     ) {
         let mut push_if_valid = |init: u8, med: u8, fin: u8| {
@@ -368,6 +612,7 @@ impl DecoderEngine {
                     start,
                     syllable_id: sid,
                     tone_filter,
+                    tone_mismatch,
                 });
             }
         };
@@ -388,7 +633,6 @@ impl DecoderEngine {
                 }
             }
             2 => {
-                // Valid 2-symbol combinations: (I, M), (I, F), (M, F)
                 let m0 = masks[0];
                 let m1 = masks[1];
                 let mut a = m0;
@@ -410,7 +654,6 @@ impl DecoderEngine {
                 }
             }
             3 => {
-                // Valid 3-symbol combination: strictly (I, M, F)
                 let mut a = masks[0] & INITIALS_MASK;
                 let b_all = masks[1] & crate::phonology::MEDIALS_MASK;
                 let c_all = masks[2] & crate::phonology::FINALS_MASK;
@@ -437,7 +680,100 @@ impl DecoderEngine {
         }
     }
 
-    /// Incremental single-step joint DAG-DP + Trie walk update for appending `tok`.
+    /// Look up Bigram transition bonus between `prev_word` and `next_word` (with boundary fallback).
+    #[inline]
+    fn compute_bigram_bonus(&self, prev_word: &str, next_word: &str) -> i32 {
+        if prev_word.is_empty() || next_word.is_empty() {
+            return 0;
+        }
+        let exact = self.lexicon.bigram_bonus(prev_word, next_word);
+        if exact != 0 {
+            return exact;
+        }
+        if let Some(last_ch) = prev_word.chars().last() {
+            let mut lbuf = [0u8; 4];
+            let last_s = last_ch.encode_utf8(&mut lbuf);
+            if last_s != prev_word {
+                let b = self.lexicon.bigram_bonus(last_s, next_word);
+                if b != 0 {
+                    return b;
+                }
+            }
+            if let Some(first_ch) = next_word.chars().next() {
+                let mut fbuf = [0u8; 4];
+                let first_s = first_ch.encode_utf8(&mut fbuf);
+                if first_s != next_word {
+                    let b2 = self.lexicon.bigram_bonus(prev_word, first_s);
+                    if b2 != 0 {
+                        return b2;
+                    }
+                    if last_s != prev_word {
+                        let b3 = self.lexicon.bigram_bonus(last_s, first_s);
+                        if b3 != 0 {
+                            return b3 / 2;
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// Cross-sentence Bigram bonus from the trailing 1..4 chars of `left_context`.
+    fn compute_left_context_bigram(&self, next_word: &str) -> i32 {
+        if self.private_mode || self.left_context.is_empty() || next_word.is_empty() {
+            return 0;
+        }
+        let chars: Vec<char> = self.left_context.chars().collect();
+        let n = chars.len();
+        for len in (1..=4.min(n)).rev() {
+            let tail: String = chars[n - len..].iter().collect();
+            let b = self.lexicon.bigram_bonus(&tail, next_word);
+            if b != 0 {
+                return b;
+            }
+        }
+        if let Some(first_ch) = next_word.chars().next() {
+            let mut fbuf = [0u8; 4];
+            let first_s = first_ch.encode_utf8(&mut fbuf);
+            if first_s != next_word {
+                for len in (1..=3.min(n)).rev() {
+                    let tail: String = chars[n - len..].iter().collect();
+                    let b = self.lexicon.bigram_bonus(&tail, first_s);
+                    if b != 0 {
+                        return b;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// 64-character left-context recurrence boost for multi-character words.
+    #[inline]
+    fn compute_recurrence_boost(&self, word: &str) -> i32 {
+        if self.private_mode || self.left_context.is_empty() {
+            return 0;
+        }
+        if word.chars().count() >= 2 && self.left_context.contains(word) {
+            RECURRENCE_BOOST
+        } else {
+            0
+        }
+    }
+
+    fn format_phrase_reading(syl_ids: &[u16], tones_packed: u32) -> String {
+        let mut out = String::with_capacity(syl_ids.len() * 10);
+        for (i, &sid) in syl_ids.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let tone = ((tones_packed >> (3 * i)) & 0x7) as u8;
+            out.push_str(&PhonologyTable::format_syllable_with_tone(sid, tone));
+        }
+        out
+    }
+
     fn push_token_internal(&mut self, tok: InputToken) {
         self.tokens.push(tok);
         let end_pos = self.tokens.len();
@@ -445,90 +781,128 @@ impl DecoderEngine {
         let spans = self.compute_syl_spans_ending_at(end_pos);
         let mut new_trie_states: Vec<TriePrefixState> = Vec::new();
         let mut candidates_beam: Vec<BeamNode> = Vec::new();
-        let mut matched_entries: Vec<LexiconEntry<'_>> = Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
+        let mut new_dag_edges: Vec<DagPhraseEdge> = Vec::new();
 
-        for &span in &spans {
-            let start = span.start as usize;
-
-            // 1. Depth-1 Trie transition (single-syllable words) if `beam[start]` is reachable.
-            if let Some(best_prev) = self.beam[start].first() {
-                if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
-                    let mut syl_ids = [0u16; MAX_PHRASE_SYLLABLES];
-                    syl_ids[0] = span.syllable_id;
-                    let mut req_tones = [0u8; MAX_PHRASE_SYLLABLES];
-                    req_tones[0] = span.tone_filter;
-
-                    new_trie_states.push(TriePrefixState {
-                        phrase_start: span.start,
-                        node_id: root_node,
-                        syl_len: 1,
-                        syl_ids,
-                        req_tones,
-                        best_prefix_score: best_prev.score,
-                    });
-
-                    matched_entries.clear();
-                    self.lexicon.collect_matching_entries(
-                        root_node,
-                        &req_tones[..1],
-                        MAX_ENTRIES_PER_NODE_DP,
-                        &mut matched_entries,
-                    );
-                    self.expand_beam_edges(
-                        start,
-                        1,
-                        &syl_ids,
-                        &req_tones[..1],
-                        &matched_entries,
-                        &mut candidates_beam,
-                    );
-                }
+        // Check if a session lock terminates cleanly at `end_pos`
+        if let Some(lock) = self.lock_ending_at(end_pos).cloned() {
+            let start = lock.start_token;
+            if !self.beam[start].is_empty() {
+                let locked_edge = DagPhraseEdge {
+                    start: start as u16,
+                    end: end_pos as u16,
+                    text: lock.text.clone(),
+                    reading: lock.reading.clone(),
+                    base_step_score: 0,
+                    last_syllable_id: u16::MAX,
+                    locked: true,
+                    tone_mismatch: false,
+                };
+                self.expand_single_edge(&locked_edge, &mut candidates_beam);
+                new_dag_edges.push(locked_edge);
             }
+        } else {
+            let mut matched_entries: Vec<LexiconEntry<'_>> =
+                Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
 
-            // 2. Depth 2..=MAX_PHRASE_SYLLABLES Trie transitions extending memoized `trie_states[start]`.
-            if !self.trie_states[start].is_empty() {
-                for prev_st in &self.trie_states[start] {
-                    if (prev_st.syl_len as usize) >= MAX_PHRASE_SYLLABLES {
-                        continue;
+            for &span in &spans {
+                let start = span.start as usize;
+
+                // 1. Depth-1 Trie transition (single-syllable words)
+                if !self.span_violates_lock(start, end_pos) {
+                    if let Some(best_prev) = self.beam[start].first() {
+                        if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
+                            let mut syl_ids = [0u16; MAX_PHRASE_SYLLABLES];
+                            syl_ids[0] = span.syllable_id;
+                            let mut req_tones = [0u8; MAX_PHRASE_SYLLABLES];
+                            req_tones[0] = span.tone_filter;
+
+                            new_trie_states.push(TriePrefixState {
+                                phrase_start: span.start,
+                                node_id: root_node,
+                                syl_len: 1,
+                                syl_ids,
+                                req_tones,
+                                best_prefix_score: best_prev.score,
+                                tone_mismatch: span.tone_mismatch,
+                            });
+
+                            matched_entries.clear();
+                            self.lexicon.collect_matching_entries(
+                                root_node,
+                                &req_tones[..1],
+                                MAX_ENTRIES_PER_NODE_DP,
+                                &mut matched_entries,
+                            );
+                            self.emit_edges_and_expand(
+                                start,
+                                end_pos,
+                                1,
+                                &syl_ids,
+                                &req_tones[..1],
+                                span.tone_mismatch,
+                                &matched_entries,
+                                &mut new_dag_edges,
+                                &mut candidates_beam,
+                            );
+                        }
                     }
-                    if let Some(next_node) = self.lexicon.step_child(prev_st.node_id, span.syllable_id)
-                    {
-                        let new_len = prev_st.syl_len as usize + 1;
-                        let mut syl_ids = prev_st.syl_ids;
-                        syl_ids[new_len - 1] = span.syllable_id;
-                        let mut req_tones = prev_st.req_tones;
-                        req_tones[new_len - 1] = span.tone_filter;
+                }
 
-                        new_trie_states.push(TriePrefixState {
-                            phrase_start: prev_st.phrase_start,
-                            node_id: next_node,
-                            syl_len: new_len as u8,
-                            syl_ids,
-                            req_tones,
-                            best_prefix_score: prev_st.best_prefix_score,
-                        });
+                // 2. Depth 2..=MAX_PHRASE_SYLLABLES extending memoized `trie_states[start]`
+                if !self.trie_states[start].is_empty() {
+                    let prev_states = self.trie_states[start].clone();
+                    for prev_st in &prev_states {
+                        if (prev_st.syl_len as usize) >= MAX_PHRASE_SYLLABLES {
+                            continue;
+                        }
+                        if self.span_violates_lock(prev_st.phrase_start as usize, end_pos) {
+                            continue;
+                        }
+                        if let Some(next_node) =
+                            self.lexicon.step_child(prev_st.node_id, span.syllable_id)
+                        {
+                            let new_len = prev_st.syl_len as usize + 1;
+                            let mut syl_ids = prev_st.syl_ids;
+                            syl_ids[new_len - 1] = span.syllable_id;
+                            let mut req_tones = prev_st.req_tones;
+                            req_tones[new_len - 1] = span.tone_filter;
+                            let any_mismatch = prev_st.tone_mismatch || span.tone_mismatch;
 
-                        matched_entries.clear();
-                        self.lexicon.collect_matching_entries(
-                            next_node,
-                            &req_tones[..new_len],
-                            MAX_ENTRIES_PER_NODE_DP,
-                            &mut matched_entries,
-                        );
-                        self.expand_beam_edges(
-                            prev_st.phrase_start as usize,
-                            new_len as u8,
-                            &syl_ids,
-                            &req_tones[..new_len],
-                            &matched_entries,
-                            &mut candidates_beam,
-                        );
+                            new_trie_states.push(TriePrefixState {
+                                phrase_start: prev_st.phrase_start,
+                                node_id: next_node,
+                                syl_len: new_len as u8,
+                                syl_ids,
+                                req_tones,
+                                best_prefix_score: prev_st.best_prefix_score,
+                                tone_mismatch: any_mismatch,
+                            });
+
+                            matched_entries.clear();
+                            self.lexicon.collect_matching_entries(
+                                next_node,
+                                &req_tones[..new_len],
+                                MAX_ENTRIES_PER_NODE_DP,
+                                &mut matched_entries,
+                            );
+                            self.emit_edges_and_expand(
+                                prev_st.phrase_start as usize,
+                                end_pos,
+                                new_len as u8,
+                                &syl_ids,
+                                &req_tones[..new_len],
+                                any_mismatch,
+                                &matched_entries,
+                                &mut new_dag_edges,
+                                &mut candidates_beam,
+                            );
+                        }
                     }
                 }
             }
         }
 
-        // Prune active Trie prefix states to bounded beam width (prefer higher prefix score + longer match).
+        // Prune active Trie prefix states
         if new_trie_states.len() > MAX_TRIE_STATES_PER_POS {
             new_trie_states.sort_unstable_by(|a, b| {
                 let ka = a.best_prefix_score + (a.syl_len as i32) * 350;
@@ -538,7 +912,21 @@ impl DecoderEngine {
             new_trie_states.truncate(MAX_TRIE_STATES_PER_POS);
         }
 
-        // Sort and deduplicate beam hypotheses, strictly enforcing `<= MAX_BEAM_NODES` (<= 170).
+        // Deduplicate and bound DAG edges ending at `end_pos` for fast Yen's KSP
+        new_dag_edges.sort_unstable_by(|a, b| b.base_step_score.cmp(&a.base_step_score));
+        let mut dedup_edges: Vec<DagPhraseEdge> =
+            Vec::with_capacity(new_dag_edges.len().min(MAX_DAG_EDGES_PER_POS));
+        let mut seen_edge_keys: HashSet<(u16, String)> = HashSet::new();
+        for e in new_dag_edges {
+            if seen_edge_keys.insert((e.start, e.text.clone())) {
+                dedup_edges.push(e);
+                if dedup_edges.len() >= MAX_DAG_EDGES_PER_POS {
+                    break;
+                }
+            }
+        }
+
+        // Sort & deduplicate beam hypotheses, strictly enforcing <= MAX_BEAM_NODES (<= 170)
         candidates_beam.sort_unstable_by(|a, b| b.score.cmp(&a.score));
         let mut pruned_beam: Vec<BeamNode> =
             Vec::with_capacity(candidates_beam.len().min(MAX_BEAM_NODES));
@@ -554,106 +942,598 @@ impl DecoderEngine {
 
         self.syl_spans_ending.push(spans);
         self.trie_states.push(new_trie_states);
+        self.dag_edges_to.push(dedup_edges);
         self.beam.push(pruned_beam);
     }
 
-    fn expand_beam_edges(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_edges_and_expand(
         &self,
         phrase_start: usize,
+        end_pos: usize,
         syl_len: u8,
         syl_ids: &[u16; MAX_PHRASE_SYLLABLES],
         req_tones: &[u8],
+        tone_mismatch: bool,
         entries: &[LexiconEntry<'_>],
+        out_edges: &mut Vec<DagPhraseEdge>,
         out_beam: &mut Vec<BeamNode>,
     ) {
         if entries.is_empty() || self.beam[phrase_start].is_empty() {
             return;
         }
-        let prev_limit = self.beam[phrase_start].len().min(8);
         let explicit_tones_count = req_tones.iter().filter(|&&t| t != 0).count() as i32;
         let cohesion_bonus = ((syl_len as i32) - 1) * PHRASE_COHESION_BONUS_PER_SYL;
+        let mismatch_pen = if tone_mismatch { TONE_MISMATCH_PENALTY } else { 0 };
         let last_sid = syl_ids[(syl_len as usize) - 1];
 
-        for (prev_idx, prev_node) in self.beam[phrase_start][..prev_limit].iter().enumerate() {
-            // Only expand top entry for non-top beam predecessors to keep step latency minimal.
-            let entry_limit = if prev_idx == 0 { entries.len() } else { 1 };
-            for entry in &entries[..entry_limit] {
-                let user_boost = if !self.private_mode {
-                    self.session_boost.get(entry.text).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                let step_score = (entry.score as i32) - WORD_BOUNDARY_PENALTY
-                    + cohesion_bonus
-                    + explicit_tones_count * EXPLICIT_TONE_BONUS
-                    + user_boost;
-                let total_score = prev_node.score + step_score;
-                let surface_hash = fnv1a_extend(prev_node.surface_hash, entry.text.as_bytes());
-                out_beam.push(BeamNode {
-                    score: total_score,
-                    prev_pos: phrase_start as u16,
-                    prev_beam_idx: prev_idx as u16,
-                    phrase_text: entry.text.to_string(),
-                    syl_len,
-                    syl_ids: *syl_ids,
-                    tones_packed: entry.tones_packed,
-                    last_syllable_id: last_sid,
-                    surface_hash,
-                });
+        for entry in entries {
+            if !self.private_mode && self.personal.is_excluded(entry.text) {
+                continue;
             }
+            let personal_boost = if !self.private_mode {
+                self.personal.effective_boost(entry.text)
+            } else {
+                0
+            };
+            let recurrence_boost = self.compute_recurrence_boost(entry.text);
+            let base_step_score = (entry.score as i32) - WORD_BOUNDARY_PENALTY
+                + cohesion_bonus
+                + explicit_tones_count * EXPLICIT_TONE_BONUS
+                + personal_boost
+                + recurrence_boost
+                - mismatch_pen;
+
+            let edge = DagPhraseEdge {
+                start: phrase_start as u16,
+                end: end_pos as u16,
+                text: entry.text.to_string(),
+                reading: Self::format_phrase_reading(
+                    &syl_ids[..syl_len as usize],
+                    entry.tones_packed,
+                ),
+                base_step_score,
+                last_syllable_id: last_sid,
+                locked: false,
+                tone_mismatch,
+            };
+            self.expand_single_edge(&edge, out_beam);
+            out_edges.push(edge);
         }
     }
 
-    /// Reconstruct full surface string and canonical single-line Bopomofo reading from a beam node.
-    fn reconstruct_path(&self, end_pos: usize, beam_idx: usize) -> (String, String) {
-        let mut texts: Vec<&str> = Vec::new();
-        let mut readings: Vec<String> = Vec::new();
+    fn expand_single_edge(&self, edge: &DagPhraseEdge, out_beam: &mut Vec<BeamNode>) {
+        let start = edge.start as usize;
+        if self.beam[start].is_empty() {
+            return;
+        }
+        let prev_limit = self.beam[start].len().min(16);
+        for (prev_idx, prev_node) in self.beam[start][..prev_limit].iter().enumerate() {
+            let bigram_bonus = if start == 0 {
+                self.compute_left_context_bigram(&edge.text)
+            } else {
+                self.compute_bigram_bonus(&prev_node.phrase_text, &edge.text)
+            };
+            let total_score = prev_node.score + edge.base_step_score + bigram_bonus;
+            let surface_hash = fnv1a_extend(prev_node.surface_hash, edge.text.as_bytes());
+            out_beam.push(BeamNode {
+                score: total_score,
+                prev_pos: edge.start,
+                prev_beam_idx: prev_idx as u16,
+                phrase_text: edge.text.clone(),
+                reading: edge.reading.clone(),
+                last_syllable_id: edge.last_syllable_id,
+                locked: edge.locked,
+                surface_hash,
+            });
+        }
+    }
 
+    /// Reconstruct segments, full surface text, and canonical reading from `beam[end_pos][beam_idx]`.
+    fn reconstruct_segments(&self, end_pos: usize, beam_idx: usize) -> Vec<ComposingSegment> {
+        let mut segs: Vec<ComposingSegment> = Vec::new();
         let mut pos = end_pos;
         let mut idx = beam_idx;
         while pos > 0 {
             let Some(node) = self.beam.get(pos).and_then(|b| b.get(idx)) else {
                 break;
             };
-            texts.push(node.phrase_text.as_str());
-            for s_idx in (0..node.syl_len as usize).rev() {
-                let sid = node.syl_ids[s_idx];
-                let tone = ((node.tones_packed >> (3 * s_idx)) & 0x7) as u8;
-                readings.push(PhonologyTable::format_syllable_with_tone(sid, tone));
-            }
+            segs.push(ComposingSegment {
+                text: node.phrase_text.clone(),
+                reading: node.reading.clone(),
+                start_token: node.prev_pos as usize,
+                end_token: pos,
+                locked: node.locked,
+            });
             pos = node.prev_pos as usize;
             idx = node.prev_beam_idx as usize;
         }
-
-        texts.reverse();
-        readings.reverse();
-        (texts.concat(), readings.join(" "))
+        segs.reverse();
+        segs
     }
 
-    /// Compute the 37-bit Phonological Dimming mask for keycap labels.
-    /// Legal medials/finals that can continue the active trailing prefix stay bright (bit=1);
-    /// phonologically impossible medials/finals are dimmed (bit=0). Initials remain bright
-    /// so key positions stay visually stable and keys are never locked.
-    pub fn compute_dimming_mask(&self) -> u64 {
+    /// Yen's K-Shortest Path over `dag_edges_to[0..=n]` to yield diverse, globally optimal
+    /// full-coverage sentences scored with Bigram transitions.
+    fn extract_yen_k_shortest_paths(&self, k_target: usize) -> Vec<Candidate> {
         let n = self.tokens.len();
-        if n == 0 {
-            return ALL_SYMBOLS_MASK;
-        }
-        // After an explicit tone anchor, a brand new syllable starts => all symbols bright.
-        if matches!(self.tokens[n - 1], InputToken::Tone(_)) {
-            return ALL_SYMBOLS_MASK;
+        if n == 0 || self.beam[n].is_empty() {
+            return Vec::new();
         }
 
+        // Convert top beam path into edge sequence A[0]
+        let mut accepted: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::with_capacity(k_target);
+        let mut accepted_texts: HashSet<String> = HashSet::with_capacity(k_target * 2);
+
+        let top_segs = self.reconstruct_segments(n, 0);
+        let mut top_edges: Vec<DagPhraseEdge> = Vec::with_capacity(top_segs.len());
+        for seg in &top_segs {
+            if let Some(e) = self.dag_edges_to[seg.end_token]
+                .iter()
+                .find(|e| e.start as usize == seg.start_token && e.text == seg.text)
+            {
+                top_edges.push(e.clone());
+            } else {
+                top_edges.push(DagPhraseEdge {
+                    start: seg.start_token as u16,
+                    end: seg.end_token as u16,
+                    text: seg.text.clone(),
+                    reading: seg.reading.clone(),
+                    base_step_score: 0,
+                    last_syllable_id: u16::MAX,
+                    locked: seg.locked,
+                    tone_mismatch: false,
+                });
+            }
+        }
+        let top_text: String = top_edges.iter().map(|e| e.text.as_str()).collect();
+        accepted_texts.insert(top_text);
+        accepted.push((self.beam[n][0].score, top_edges));
+
+        // Candidate pool B for Yen's spur deviations
+        let mut pool_b: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::new();
+        let mut pool_b_texts: HashSet<String> = HashSet::new();
+
+        for k in 1..k_target {
+            let prev_edges = &accepted[k - 1].1;
+            let mut root_score = 0i32;
+
+            for spur_idx in 0..prev_edges.len() {
+                let spur_pos = prev_edges[spur_idx].start as usize;
+                let root_slice = &prev_edges[..spur_idx];
+                let root_last_word = root_slice.last().map(|e| e.text.as_str()).unwrap_or("");
+
+                // Forbid spur edges already taken by any accepted path sharing `root_slice`
+                let mut forbidden: HashSet<(u16, u16, &str)> = HashSet::new();
+                for (_, path) in &accepted {
+                    if path.len() > spur_idx
+                        && path[..spur_idx]
+                            .iter()
+                            .zip(root_slice.iter())
+                            .all(|(a, b)| a.start == b.start && a.end == b.end && a.text == b.text)
+                    {
+                        let fe = &path[spur_idx];
+                        forbidden.insert((fe.start, fe.end, fe.text.as_str()));
+                    }
+                }
+
+                if let Some((spur_score, spur_edges)) =
+                    self.best_path_from_spur(spur_pos, root_last_word, &forbidden)
+                {
+                    let total_score = root_score + spur_score;
+                    let mut combined = Vec::with_capacity(root_slice.len() + spur_edges.len());
+                    combined.extend_from_slice(root_slice);
+                    combined.extend(spur_edges);
+                    let surf: String = combined.iter().map(|e| e.text.as_str()).collect();
+                    if !accepted_texts.contains(&surf) && pool_b_texts.insert(surf) {
+                        pool_b.push((total_score, combined));
+                    }
+                }
+
+                // Advance root_score along prev_edges[spur_idx]
+                let cur_e = &prev_edges[spur_idx];
+                let bg = if spur_pos == 0 {
+                    self.compute_left_context_bigram(&cur_e.text)
+                } else {
+                    self.compute_bigram_bonus(root_last_word, &cur_e.text)
+                };
+                root_score += cur_e.base_step_score + bg;
+            }
+
+            if pool_b.is_empty() {
+                break;
+            }
+            // Pick highest-scoring spur candidate from B
+            let mut best_i = 0usize;
+            for i in 1..pool_b.len() {
+                if pool_b[i].0 > pool_b[best_i].0 {
+                    best_i = i;
+                }
+            }
+            let best = pool_b.swap_remove(best_i);
+            let surf: String = best.1.iter().map(|e| e.text.as_str()).collect();
+            accepted_texts.insert(surf);
+            accepted.push(best);
+        }
+
+        // Convert accepted Yen's paths into immutable Candidates
+        accepted
+            .into_iter()
+            .map(|(score, edges)| {
+                let text: String = edges.iter().map(|e| e.text.as_str()).collect();
+                let reading = edges
+                    .iter()
+                    .map(|e| e.reading.as_str())
+                    .filter(|r| !r.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Candidate {
+                    text,
+                    reading,
+                    consumed_tokens: n,
+                    score,
+                    is_full_sentence: true,
+                    is_correction: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Fast zero-string-clone forward Bigram DP from `spur_pos` to `n` avoiding `forbidden` spur edges.
+    fn best_path_from_spur<'a>(
+        &'a self,
+        spur_pos: usize,
+        root_last_word: &'a str,
+        forbidden: &HashSet<(u16, u16, &str)>,
+    ) -> Option<(i32, Vec<DagPhraseEdge>)> {
+        let n = self.tokens.len();
+        #[derive(Clone, Copy)]
+        struct SpurNode<'b> {
+            score: i32,
+            prev_pos: u16,
+            prev_idx: u8,
+            edge_idx: u16,
+            last_word: &'b str,
+        }
+
+        let mut dp: Vec<Vec<SpurNode<'a>>> = vec![Vec::new(); n + 1];
+        dp[spur_pos].push(SpurNode {
+            score: 0,
+            prev_pos: spur_pos as u16,
+            prev_idx: 0,
+            edge_idx: u16::MAX,
+            last_word: root_last_word,
+        });
+
+        let mut cands: Vec<SpurNode<'a>> = Vec::with_capacity(32);
+        for pos in (spur_pos + 1)..=n {
+            cands.clear();
+            let edges = &self.dag_edges_to[pos];
+            // Only examine top 24 incoming edges per position for bounded sub-millisecond KSP
+            let edge_limit = edges.len().min(24);
+            for (e_idx, edge) in edges[..edge_limit].iter().enumerate() {
+                let st = edge.start as usize;
+                if st < spur_pos || dp[st].is_empty() {
+                    continue;
+                }
+                if st == spur_pos && forbidden.contains(&(edge.start, edge.end, edge.text.as_str()))
+                {
+                    continue;
+                }
+                for (p_idx, pnode) in dp[st].iter().enumerate() {
+                    let bg = if st == 0 {
+                        self.compute_left_context_bigram(&edge.text)
+                    } else {
+                        self.compute_bigram_bonus(pnode.last_word, &edge.text)
+                    };
+                    cands.push(SpurNode {
+                        score: pnode.score + edge.base_step_score + bg,
+                        prev_pos: st as u16,
+                        prev_idx: p_idx as u8,
+                        edge_idx: e_idx as u16,
+                        last_word: edge.text.as_str(),
+                    });
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            cands.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+            let mut kept: Vec<SpurNode<'a>> = Vec::with_capacity(3);
+            for &c in &cands {
+                if !kept.iter().any(|k| k.last_word == c.last_word) {
+                    kept.push(c);
+                    if kept.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            dp[pos] = kept;
+        }
+
+        let best_end = dp[n].first()?;
+        let best_score = best_end.score;
+        let mut path: Vec<DagPhraseEdge> = Vec::new();
+        let mut cur_pos = n;
+        let mut cur_idx = 0usize;
+        while cur_pos > spur_pos {
+            let node = dp[cur_pos][cur_idx];
+            path.push(self.dag_edges_to[cur_pos][node.edge_idx as usize].clone());
+            cur_idx = node.prev_idx as usize;
+            cur_pos = node.prev_pos as usize;
+        }
+        path.reverse();
+        Some((best_score, path))
+    }
+
+    /// Conservative adjacent-key typo correction:
+    /// Triggered ONLY when original keys lack a reasonable phrase/sentence match (`n <= 9`),
+    /// and replacing a single fuzzy key with an orthogonally adjacent key yields a high-frequency
+    /// full-coverage lexicon phrase (`score >= CORRECTION_HIGH_FREQ_FLOOR`).
+    fn find_conservative_neighbor_correction(
+        &self,
+        already_seen: &HashSet<String>,
+    ) -> Option<Candidate> {
+        let n = self.tokens.len();
+        if !(2..=9).contains(&n) || !self.locks.is_empty() || self.focus_span.is_some() {
+            return None;
+        }
+        let fuzzy_positions: Vec<usize> = self
+            .tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t {
+                InputToken::FuzzyKey(_) => Some(i),
+                _ => None,
+            })
+            .collect();
+        if fuzzy_positions.is_empty() {
+            return None;
+        }
+
+        // Fast-path exit: skip whenever original keys already match a strong lexicon phrase
+        // or decode cleanly as a high-confidence multi-word sequence.
+        let has_strong_direct_phrase = self.dag_edges_to[n]
+            .iter()
+            .any(|e| e.start == 0 && !e.tone_mismatch && e.base_step_score >= -4300);
+        if has_strong_direct_phrase {
+            return None;
+        }
+        if let Some(top) = self.beam[n].first() {
+            if top.score > -3200 - (n as i32) * 580 {
+                return None;
+            }
+        }
+
+        let mut best_corr: Option<(i32, String, String)> = None;
+        let mut modified = self.tokens.clone();
+
+        for &pos in &fuzzy_positions {
+            let InputToken::FuzzyKey(orig_k) = self.tokens[pos] else {
+                continue;
+            };
+            for &adj_k in self.layout.adjacent_keys(orig_k) {
+                modified[pos] = InputToken::FuzzyKey(adj_k);
+                if let Some((sc, text, reading)) =
+                    self.lookup_direct_full_phrase_for_tokens(&modified, already_seen)
+                {
+                    if sc >= CORRECTION_HIGH_FREQ_FLOOR {
+                        if best_corr.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+                            best_corr = Some((sc, text, reading));
+                        }
+                    }
+                }
+            }
+            modified[pos] = InputToken::FuzzyKey(orig_k);
+        }
+
+        best_corr.map(|(score, text, reading)| Candidate {
+            text,
+            reading,
+            consumed_tokens: n,
+            score,
+            is_full_sentence: true,
+            is_correction: true,
+        })
+    }
+
+    /// Lightweight Trie walk checking if `toks[0..len]` directly matches a single lexicon phrase.
+    fn lookup_direct_full_phrase_for_tokens(
+        &self,
+        toks: &[InputToken],
+        already_seen: &HashSet<String>,
+    ) -> Option<(i32, String, String)> {
+        let n = toks.len();
+        let mut states: Vec<Vec<(u32, u8, [u16; MAX_PHRASE_SYLLABLES], [u8; MAX_PHRASE_SYLLABLES])>> =
+            vec![Vec::new(); n + 1];
+
+        for end_pos in 1..=n {
+            let (sym_end, tone_filter) = match toks[end_pos - 1] {
+                InputToken::Tone(t) => (end_pos - 1, t),
+                _ => (end_pos, 0u8),
+            };
+            if sym_end == 0 {
+                continue;
+            }
+            let mut spans = Vec::new();
+            for len in 1..=3usize {
+                if len > sym_end {
+                    break;
+                }
+                let start = sym_end - len;
+                if matches!(toks[start], InputToken::Tone(_)) {
+                    break;
+                }
+                let masks = [
+                    self.token_sym_mask(toks[start]),
+                    if len >= 2 {
+                        self.token_sym_mask(toks[start + 1])
+                    } else {
+                        0
+                    },
+                    if len >= 3 {
+                        self.token_sym_mask(toks[start + 2])
+                    } else {
+                        0
+                    },
+                ];
+                self.match_syllables_for_masks(
+                    start as u16,
+                    len,
+                    &masks,
+                    tone_filter,
+                    false,
+                    &mut spans,
+                );
+            }
+
+            for span in spans {
+                let start = span.start as usize;
+                if start == 0 {
+                    if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
+                        let mut sids = [0u16; MAX_PHRASE_SYLLABLES];
+                        sids[0] = span.syllable_id;
+                        let mut tones = [0u8; MAX_PHRASE_SYLLABLES];
+                        tones[0] = span.tone_filter;
+                        states[end_pos].push((root_node, 1, sids, tones));
+                    }
+                } else if !states[start].is_empty() {
+                    let prev_list = states[start].clone();
+                    for (node_id, slen, mut sids, mut tones) in prev_list {
+                        if (slen as usize) >= MAX_PHRASE_SYLLABLES {
+                            continue;
+                        }
+                        if let Some(nxt) = self.lexicon.step_child(node_id, span.syllable_id) {
+                            let nl = slen as usize + 1;
+                            sids[nl - 1] = span.syllable_id;
+                            tones[nl - 1] = span.tone_filter;
+                            states[end_pos].push((nxt, nl as u8, sids, tones));
+                        }
+                    }
+                }
+            }
+            if states[end_pos].len() > 64 {
+                states[end_pos].truncate(64);
+            }
+        }
+
+        let mut best: Option<(i32, String, String)> = None;
+        let mut entries = Vec::with_capacity(4);
+        for (node_id, slen, sids, tones) in &states[n] {
+            if *slen < 2 {
+                continue;
+            }
+            entries.clear();
+            self.lexicon
+                .collect_matching_entries(*node_id, &tones[..*slen as usize], 3, &mut entries);
+            for e in &entries {
+                if (!self.private_mode && self.personal.is_excluded(e.text))
+                    || already_seen.contains(e.text)
+                {
+                    continue;
+                }
+                let sc = e.score as i32;
+                if best.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+                    let reading = Self::format_phrase_reading(&sids[..*slen as usize], e.tones_packed);
+                    best = Some((sc, e.text.to_string(), reading));
+                }
+            }
+        }
+        best
+    }
+
+    /// Collect candidates strictly matching token span `[fs..fe]` for on-spot composing edit.
+    fn collect_focus_span_candidates(&self, fs: usize, fe: usize, limit: usize) -> Vec<Candidate> {
+        let mut raw: Vec<Candidate> = Vec::new();
+        let mut entries = Vec::new();
+
+        // 1. Lexicon phrases matching exactly `[fs..fe]`
+        for st in &self.trie_states[fe] {
+            if st.phrase_start as usize != fs {
+                continue;
+            }
+            entries.clear();
+            self.lexicon.collect_matching_entries(
+                st.node_id,
+                &st.req_tones[..st.syl_len as usize],
+                32,
+                &mut entries,
+            );
+            for e in &entries {
+                if !self.private_mode && self.personal.is_excluded(e.text) {
+                    continue;
+                }
+                let reading =
+                    Self::format_phrase_reading(&st.syl_ids[..st.syl_len as usize], e.tones_packed);
+                let boost = if !self.private_mode {
+                    self.personal.effective_boost(e.text)
+                } else {
+                    0
+                };
+                raw.push(Candidate {
+                    text: e.text.to_string(),
+                    reading,
+                    consumed_tokens: fe - fs,
+                    score: (e.score as i32) + boost,
+                    is_full_sentence: false,
+                    is_correction: false,
+                });
+            }
+        }
+
+        // 2. Also include single-syllable readings spanning `[fs..fe]` directly from `syl_spans_ending`
+        for span in &self.syl_spans_ending[fe] {
+            if span.start as usize != fs {
+                continue;
+            }
+            if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
+                entries.clear();
+                self.lexicon
+                    .collect_matching_entries(root_node, &[span.tone_filter], 48, &mut entries);
+                for e in &entries {
+                    if !self.private_mode && self.personal.is_excluded(e.text) {
+                        continue;
+                    }
+                    let reading =
+                        PhonologyTable::format_syllable_with_tone(span.syllable_id, e.tone_at(0));
+                    raw.push(Candidate {
+                        text: e.text.to_string(),
+                        reading,
+                        consumed_tokens: fe - fs,
+                        score: e.score as i32,
+                        is_full_sentence: false,
+                        is_correction: false,
+                    });
+                }
+            }
+        }
+
+        raw.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+        let mut out = Vec::with_capacity(limit);
+        let mut seen = HashSet::new();
+        for c in raw {
+            if seen.insert(c.text.clone()) {
+                out.push(c);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn compute_dimming_mask(&self) -> u64 {
+        let n = self.tokens.len();
+        if n == 0 || matches!(self.tokens[n - 1], InputToken::Tone(_)) {
+            return ALL_SYMBOLS_MASK;
+        }
         let last_mask = self.token_sym_mask(self.tokens[n - 1]);
         let prev_mask = if n >= 2 && !matches!(self.tokens[n - 2], InputToken::Tone(_)) {
             self.token_sym_mask(self.tokens[n - 2])
         } else {
             0
         };
-
         let mut cont_mask = 0u64;
 
-        // 1. Continuations after any initial in the last token
         let mut inits = last_mask & INITIALS_MASK;
         while inits != 0 {
             let init = inits.trailing_zeros() as u8;
@@ -661,7 +1541,6 @@ impl DecoderEngine {
             cont_mask |= self.phonology.valid_continuations_after_initial(init);
         }
 
-        // 2. Continuations after any bare medial in the last token
         let mut meds = last_mask & crate::phonology::MEDIALS_MASK;
         while meds != 0 {
             let med = meds.trailing_zeros() as u8;
@@ -669,7 +1548,6 @@ impl DecoderEngine {
             cont_mask |= self.phonology.valid_continuations_after_medial(med);
         }
 
-        // 3. Continuations after (initial, medial) across the last two tokens
         let prev_inits_all = prev_mask & INITIALS_MASK;
         let last_meds_all = last_mask & crate::phonology::MEDIALS_MASK;
         if prev_inits_all != 0 && last_meds_all != 0 {
@@ -695,13 +1573,11 @@ impl DecoderEngine {
         }
     }
 
-    /// Compute the 5-bit mask of valid tones (bits 0..4 => tones 1..5) for the trailing syllable.
     pub fn compute_valid_tones_mask(&self) -> u8 {
         let n = self.tokens.len();
         if n == 0 {
             return 0x1F;
         }
-        // If the trailing token is already a Tone, look at the syllable ending right before it.
         let check_pos = if matches!(self.tokens[n - 1], InputToken::Tone(_)) {
             n - 1
         } else {
@@ -710,7 +1586,6 @@ impl DecoderEngine {
         if check_pos == 0 {
             return 0x1F;
         }
-        // Prefer the top beam hypothesis's trailing syllable so illegal tones are skipped accurately.
         if let Some(top) = self.beam[check_pos].first() {
             if top.last_syllable_id != u16::MAX {
                 let m = self.phonology.valid_tones_mask(top.last_syllable_id);
@@ -719,7 +1594,6 @@ impl DecoderEngine {
                 }
             }
         }
-        // Fallback: union of valid tones across all valid syllable spans ending at `check_pos`.
         let mut union_mask = 0u8;
         for span in &self.syl_spans_ending[check_pos] {
             union_mask |= self.phonology.valid_tones_mask(span.syllable_id);
@@ -750,7 +1624,7 @@ impl DecoderEngine {
                     }
                 }
                 InputToken::Tone(t) => {
-                    if let Some(tc) = crate::phonology::tone_to_char(t) {
+                    if let Some(tc) = tone_to_char(t) {
                         out.push(tc);
                     }
                 }
@@ -759,7 +1633,11 @@ impl DecoderEngine {
         out
     }
 
-    /// Produce an immutable Top-K candidate snapshot for Layer 2 / Layer 1.
+    /// Produce an immutable Top-K candidate snapshot following Phase 2 strict ranking:
+    /// 1. Full-coverage Yen's KSP sentences first
+    /// 2. Multi-length head phrases in 4 / 3 / 2 round-robin order
+    /// 3. Single characters (and isolated-tone / mismatch paths demoted to tail)
+    /// 4. Conservative adjacent-key typo correction inserted strictly at slot #4 (index 3) if triggered.
     pub fn snapshot(&self, session_id: u64, top_k: usize) -> DecodeSnapshot {
         let n = self.tokens.len();
         let active_tone = match self.tokens.last() {
@@ -778,40 +1656,28 @@ impl DecoderEngine {
                 valid_tones_mask,
                 active_tone: 0,
                 token_count: 0,
+                segments: Vec::new(),
+                focus_start: None,
+                focus_end: None,
                 candidates: Vec::new(),
             };
         }
 
-        let limit = top_k.max(1);
+        let limit = top_k.max(4);
         let mut candidates: Vec<Candidate> = Vec::with_capacity(limit);
         let mut seen_texts: HashSet<String> = HashSet::with_capacity(limit * 2);
 
-        // 1. Full-sentence joint DAG-DP candidates from `beam[n]`.
-        let full_sentence_cap = if n <= 4 { limit } else { 5.min(limit) };
-        let mut composing_reading = String::new();
-
-        if !self.beam[n].is_empty() {
-            for (idx, node) in self.beam[n].iter().enumerate() {
-                let (text, reading) = self.reconstruct_path(n, idx);
-                if idx == 0 {
-                    composing_reading = reading.clone();
-                }
-                if seen_texts.insert(text.clone()) {
-                    candidates.push(Candidate {
-                        text,
-                        reading,
-                        consumed_tokens: n,
-                        score: node.score,
-                        is_full_sentence: true,
-                    });
-                    if candidates.len() >= full_sentence_cap {
-                        break;
-                    }
-                }
-            }
+        // Reconstruct top segments & primary reading
+        let (segments, composing_reading) = if !self.beam[n].is_empty() {
+            let segs = self.reconstruct_segments(n, 0);
+            let reading = segs
+                .iter()
+                .map(|s| s.reading.as_str())
+                .filter(|r| !r.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (segs, reading)
         } else {
-            // Trailing token(s) form an incomplete syllable prefix (e.g. bare initial `ㄅ`).
-            // Find the longest valid decoded prefix `p < n` and append raw tail preview.
             let mut best_p = 0usize;
             for p in (1..n).rev() {
                 if !self.beam[p].is_empty() {
@@ -821,30 +1687,97 @@ impl DecoderEngine {
             }
             let tail_str = self.format_raw_tail(best_p);
             if best_p > 0 {
-                let (prefix_text, prefix_reading) = self.reconstruct_path(best_p, 0);
-                composing_reading = if tail_str.is_empty() {
-                    prefix_reading.clone()
+                let mut segs = self.reconstruct_segments(best_p, 0);
+                let prefix_reading = segs
+                    .iter()
+                    .map(|s| s.reading.as_str())
+                    .filter(|r| !r.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !tail_str.is_empty() {
+                    segs.push(ComposingSegment {
+                        text: tail_str.clone(),
+                        reading: tail_str.clone(),
+                        start_token: best_p,
+                        end_token: n,
+                        locked: false,
+                    });
+                }
+                let reading = if tail_str.is_empty() {
+                    prefix_reading
                 } else {
                     format!("{prefix_reading} {tail_str}")
                 };
-                if seen_texts.insert(prefix_text.clone()) {
+                (segs, reading)
+            } else {
+                (Vec::new(), tail_str)
+            }
+        };
+
+        // If on-spot edit focus is active, prioritize replacement candidates for `[fs..fe]`
+        if let Some((fs, fe)) = self.focus_span {
+            let focus_cands = self.collect_focus_span_candidates(fs, fe, limit);
+            return DecodeSnapshot {
+                session_id,
+                layout: self.layout.id,
+                composing_reading,
+                dimming_mask,
+                valid_tones_mask,
+                active_tone,
+                token_count: n,
+                segments,
+                focus_start: Some(fs),
+                focus_end: Some(fe),
+                candidates: focus_cands,
+            };
+        }
+
+        // Tier 1: Full-coverage Yen's K-Shortest Path sentences
+        if !self.beam[n].is_empty() {
+            let yen_cap = if n <= 4 { YEN_K_PATHS.min(limit) } else { 3.min(limit) };
+            for c in self.extract_yen_k_shortest_paths(yen_cap) {
+                if seen_texts.insert(c.text.clone()) {
+                    candidates.push(c);
+                    if candidates.len() >= yen_cap {
+                        break;
+                    }
+                }
+            }
+        } else if !segments.is_empty() {
+            // Incomplete tail: show best valid prefix
+            let valid_end = segments
+                .iter()
+                .filter(|s| s.end_token < n)
+                .map(|s| s.end_token)
+                .max()
+                .unwrap_or(0);
+            if valid_end > 0 && !self.beam[valid_end].is_empty() {
+                let p_segs = self.reconstruct_segments(valid_end, 0);
+                let text: String = p_segs.iter().map(|s| s.text.as_str()).collect();
+                let reading = p_segs
+                    .iter()
+                    .map(|s| s.reading.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if seen_texts.insert(text.clone()) {
                     candidates.push(Candidate {
-                        text: prefix_text,
-                        reading: prefix_reading,
-                        consumed_tokens: best_p,
-                        score: self.beam[best_p][0].score,
+                        text,
+                        reading,
+                        consumed_tokens: valid_end,
+                        score: self.beam[valid_end][0].score,
                         is_full_sentence: false,
+                        is_correction: false,
                     });
                 }
-            } else {
-                composing_reading = tail_str;
             }
         }
 
-        // 2. Prefix / head-phrase alternatives starting at position 0 (for partial commit / homophone picking).
+        // Tier 2 & Tier 3: Head candidates grouped by char length (4 / 3 / 2 round-robin -> 1-char -> demoted)
         if candidates.len() < limit {
-            let mut prefix_alts: Vec<Candidate> = Vec::new();
+            let mut buckets: HashMap<usize, Vec<Candidate>> = HashMap::new();
+            let mut demoted: Vec<Candidate> = Vec::new();
             let mut tmp_entries: Vec<LexiconEntry<'_>> = Vec::new();
+
             for end_p in (1..=n).rev() {
                 for st in &self.trie_states[end_p] {
                     if st.phrase_start != 0 {
@@ -853,40 +1786,144 @@ impl DecoderEngine {
                     let req = &st.req_tones[..st.syl_len as usize];
                     tmp_entries.clear();
                     self.lexicon
-                        .collect_matching_entries(st.node_id, req, 16, &mut tmp_entries);
+                        .collect_matching_entries(st.node_id, req, 24, &mut tmp_entries);
                     for entry in &tmp_entries {
-                        let mut r_parts = Vec::with_capacity(st.syl_len as usize);
-                        for s_idx in 0..st.syl_len as usize {
-                            r_parts.push(PhonologyTable::format_syllable_with_tone(
-                                st.syl_ids[s_idx],
-                                entry.tone_at(s_idx),
-                            ));
+                        if !self.private_mode && self.personal.is_excluded(entry.text) {
+                            continue;
                         }
+                        let reading = Self::format_phrase_reading(
+                            &st.syl_ids[..st.syl_len as usize],
+                            entry.tones_packed,
+                        );
+                        let personal_boost = if !self.private_mode {
+                            self.personal.effective_boost(entry.text)
+                        } else {
+                            0
+                        };
+                        let bg = self.compute_left_context_bigram(entry.text);
                         let sort_score = (entry.score as i32)
                             + ((st.syl_len as i32) - 1) * PHRASE_COHESION_BONUS_PER_SYL
-                            + (end_p as i32) * 120;
-                        prefix_alts.push(Candidate {
+                            + personal_boost
+                            + bg;
+
+                        let cand = Candidate {
                             text: entry.text.to_string(),
-                            reading: r_parts.join(" "),
+                            reading,
                             consumed_tokens: end_p,
                             score: sort_score,
                             is_full_sentence: end_p == n,
-                        });
+                            is_correction: false,
+                        };
+                        if st.tone_mismatch {
+                            demoted.push(cand);
+                        } else {
+                            let clen = entry.text.chars().count();
+                            buckets.entry(clen).or_default().push(cand);
+                        }
                     }
                 }
             }
-            prefix_alts.sort_unstable_by(|a, b| {
-                b.consumed_tokens
-                    .cmp(&a.consumed_tokens)
-                    .then_with(|| b.score.cmp(&a.score))
-            });
-            for alt in prefix_alts {
-                if seen_texts.insert(alt.text.clone()) {
-                    candidates.push(alt);
+
+            // Sort each length bucket by score descending
+            for list in buckets.values_mut() {
+                list.sort_unstable_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| b.consumed_tokens.cmp(&a.consumed_tokens))
+                });
+            }
+
+            // First emit any full-coverage single-phrase matches (e.g. 5+ char idioms)
+            for (&len, list) in &buckets {
+                if len >= 5 {
+                    for c in list {
+                        if candidates.len() >= limit {
+                            break;
+                        }
+                        if seen_texts.insert(c.text.clone()) {
+                            candidates.push(c.clone());
+                        }
+                    }
+                }
+            }
+
+            // Strict 4 -> 3 -> 2 multi-length round-robin polling
+            let mut idx_4 = 0usize;
+            let mut idx_3 = 0usize;
+            let mut idx_2 = 0usize;
+            let b4 = buckets.get(&4).map(|v| v.as_slice()).unwrap_or(&[]);
+            let b3 = buckets.get(&3).map(|v| v.as_slice()).unwrap_or(&[]);
+            let b2 = buckets.get(&2).map(|v| v.as_slice()).unwrap_or(&[]);
+
+            while candidates.len() < limit && (idx_4 < b4.len() || idx_3 < b3.len() || idx_2 < b2.len())
+            {
+                if idx_4 < b4.len() {
+                    let c = &b4[idx_4];
+                    idx_4 += 1;
+                    if seen_texts.insert(c.text.clone()) {
+                        candidates.push(c.clone());
+                        if candidates.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                if idx_3 < b3.len() {
+                    let c = &b3[idx_3];
+                    idx_3 += 1;
+                    if seen_texts.insert(c.text.clone()) {
+                        candidates.push(c.clone());
+                        if candidates.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                if idx_2 < b2.len() {
+                    let c = &b2[idx_2];
+                    idx_2 += 1;
+                    if seen_texts.insert(c.text.clone()) {
+                        candidates.push(c.clone());
+                        if candidates.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Tier 3: Single characters (demoting standalone isolated tone chars to the tail)
+            if let Some(b1) = buckets.get(&1) {
+                for c in b1 {
                     if candidates.len() >= limit {
                         break;
                     }
+                    let is_isolated_tone = matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙");
+                    if is_isolated_tone {
+                        demoted.push(c.clone());
+                        continue;
+                    }
+                    if seen_texts.insert(c.text.clone()) {
+                        candidates.push(c.clone());
+                    }
                 }
+            }
+
+            // Tail: strictly demoted tone-mismatch / isolated-tone entries
+            demoted.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+            for c in demoted {
+                if candidates.len() >= limit {
+                    break;
+                }
+                if seen_texts.insert(c.text.clone()) {
+                    candidates.push(c);
+                }
+            }
+        }
+
+        // Conservative single-key adjacent substitution correction strictly at 4th slot (index 3)
+        if let Some(corr) = self.find_conservative_neighbor_correction(&seen_texts) {
+            let insert_idx = 3.min(candidates.len());
+            candidates.insert(insert_idx, corr);
+            if candidates.len() > limit {
+                candidates.truncate(limit);
             }
         }
 
@@ -906,6 +1943,7 @@ impl DecoderEngine {
                             consumed_tokens: 1,
                             score: -9999,
                             is_full_sentence: true,
+                            is_correction: false,
                         });
                     }
                 }
@@ -920,16 +1958,17 @@ impl DecoderEngine {
             valid_tones_mask,
             active_tone,
             token_count: n,
+            segments,
+            focus_start: None,
+            focus_end: None,
             candidates,
         }
     }
 
-    /// Diagnostic helper: returns maximum beam width observed across all token positions.
     pub fn max_observed_beam_width(&self) -> usize {
         self.beam.iter().map(|b| b.len()).max().unwrap_or(0)
     }
 
-    /// Helper: returns canonical syllable strings for tests.
     pub fn syllable_text(id: u16) -> &'static str {
         SYLLABLES.get(id as usize).map(|s| s.text).unwrap_or("")
     }

@@ -4,11 +4,13 @@ use std::io;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"ZYV2LEX\0";
-const VERSION: u32 = 1;
+const MIN_VERSION: u32 = 1;
+const MAX_VERSION: u32 = 2;
 const HEADER_SIZE: usize = 64;
 const NODE_RECORD_SIZE: usize = 12;
 const EDGE_RECORD_SIZE: usize = 8;
 const ENTRY_RECORD_SIZE: usize = 12;
+const BIGRAM_RECORD_SIZE: usize = 12;
 const ABSENT_NODE: u32 = 0xFFFF_FFFF;
 
 #[cfg(unix)]
@@ -39,7 +41,6 @@ mod unix_mmap {
         data_len: usize,
     }
 
-    // Read-only private mapping is immutable across threads.
     unsafe impl Send for MmapRegion {}
     unsafe impl Sync for MmapRegion {}
 
@@ -127,7 +128,6 @@ pub struct LexiconEntry<'a> {
 }
 
 impl<'a> LexiconEntry<'a> {
-    /// Checks whether every non-zero tone in `req_tones` matches this entry's packed tones.
     #[inline]
     pub fn matches_tones(&self, req_tones: &[u8]) -> bool {
         for (i, &req) in req_tones.iter().enumerate() {
@@ -147,9 +147,10 @@ impl<'a> LexiconEntry<'a> {
     }
 }
 
-/// Zero-copy read-only static binary trie lexicon backed by `mmap`.
+/// Zero-copy read-only static binary trie + collision bigram table backed by `mmap`.
 pub struct StaticLexicon {
     storage: LexiconStorage,
+    version: u32,
     root_table_off: usize,
     nodes_off: usize,
     nodes_count: usize,
@@ -159,6 +160,8 @@ pub struct StaticLexicon {
     entries_count: usize,
     strings_off: usize,
     strings_len: usize,
+    bigrams_off: usize,
+    bigrams_count: usize,
 }
 
 #[inline]
@@ -176,15 +179,48 @@ fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+#[inline]
+fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn hash_bigram_pair(prev: &str, next: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in prev.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0x1fu64;
+    h = h.wrapping_mul(0x100000001b3);
+    for &b in next.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 impl StaticLexicon {
-    /// Zero-copy `mmap` directly from an open file descriptor (e.g. Android AssetFileDescriptor).
     #[cfg(unix)]
     pub fn from_fd(fd: i32, offset: u64, length: usize) -> io::Result<Self> {
         let region = unix_mmap::MmapRegion::map_fd(fd, offset, length)?;
         Self::from_storage(LexiconStorage::Mmap(region))
     }
 
-    /// Zero-copy `mmap` from a file path on disk.
     pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
@@ -223,7 +259,7 @@ impl StaticLexicon {
             ));
         }
         let version = read_u32_le(buf, 8);
-        if version != VERSION {
+        if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported lexicon version: {version}"),
@@ -246,6 +282,11 @@ impl StaticLexicon {
         let entries_count = read_u32_le(buf, 40) as usize;
         let strings_off = read_u32_le(buf, 44) as usize;
         let strings_len = read_u32_le(buf, 48) as usize;
+        let (bigrams_off, bigrams_count) = if version >= 2 {
+            (read_u32_le(buf, 52) as usize, read_u32_le(buf, 56) as usize)
+        } else {
+            (0usize, 0usize)
+        };
 
         let check_range = |off: usize, count: usize, elem_size: usize| -> io::Result<()> {
             let bytes = count
@@ -266,9 +307,13 @@ impl StaticLexicon {
         check_range(edges_off, edges_count, EDGE_RECORD_SIZE)?;
         check_range(entries_off, entries_count, ENTRY_RECORD_SIZE)?;
         check_range(strings_off, strings_len, 1)?;
+        if bigrams_count > 0 {
+            check_range(bigrams_off, bigrams_count, BIGRAM_RECORD_SIZE)?;
+        }
 
         Ok(Self {
             storage,
+            version,
             root_table_off,
             nodes_off,
             nodes_count,
@@ -278,7 +323,13 @@ impl StaticLexicon {
             entries_count,
             strings_off,
             strings_len,
+            bigrams_off,
+            bigrams_count,
         })
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn byte_len(&self) -> usize {
@@ -293,7 +344,36 @@ impl StaticLexicon {
         self.nodes_count
     }
 
-    /// O(1) root transition for the first syllable ID (`0..412`).
+    pub fn bigram_count(&self) -> usize {
+        self.bigrams_count
+    }
+
+    /// Zero-copy O(log M) binary search in the v2 collision bigram table.
+    /// Returns signed milli-log10 bonus/penalty (0 if pair is absent).
+    #[inline]
+    pub fn bigram_bonus(&self, prev: &str, next: &str) -> i32 {
+        if self.bigrams_count == 0 || prev.is_empty() || next.is_empty() {
+            return 0;
+        }
+        let target = hash_bigram_pair(prev, next);
+        let buf = self.storage.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = self.bigrams_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let pos = self.bigrams_off + mid * BIGRAM_RECORD_SIZE;
+            let key = read_u64_le(buf, pos);
+            if key < target {
+                lo = mid + 1;
+            } else if key > target {
+                hi = mid;
+            } else {
+                return read_i32_le(buf, pos + 8);
+            }
+        }
+        0
+    }
+
     #[inline]
     pub fn root_child(&self, syllable_id: u16) -> Option<u32> {
         if (syllable_id as usize) >= SYLLABLE_COUNT {
@@ -323,7 +403,6 @@ impl StaticLexicon {
         Some((children_off, children_cnt, entries_off, entries_cnt))
     }
 
-    /// O(log deg) binary search transition from `node_id` via `syllable_id`.
     #[inline]
     pub fn step_child(&self, node_id: u32, syllable_id: u16) -> Option<u32> {
         let (c_off, c_cnt, _, _) = self.node_meta(node_id)?;
@@ -353,7 +432,6 @@ impl StaticLexicon {
         None
     }
 
-    /// Zero-allocation access to entries stored at `node_id` (pre-sorted by score descending).
     #[inline]
     pub fn node_entries_count(&self, node_id: u32) -> usize {
         self.node_meta(node_id).map(|(_, _, _, cnt)| cnt).unwrap_or(0)
@@ -383,7 +461,6 @@ impl StaticLexicon {
         })
     }
 
-    /// Iterate up to `limit` entries at `node_id` matching `req_tones` (0 = wildcard).
     pub fn collect_matching_entries<'a>(
         &'a self,
         node_id: u32,

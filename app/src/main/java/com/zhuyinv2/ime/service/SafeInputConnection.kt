@@ -1,6 +1,7 @@
 package com.zhuyinv2.ime.service
 
 import android.text.InputType
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 
@@ -15,10 +16,6 @@ import android.view.inputmethod.InputConnection
  */
 object SafeInputConnection {
 
-    /**
-     * Detects password fields and IME_FLAG_NO_PERSONALIZED_LEARNING to enforce strict privacy mode
-     * (disabling all learning and transient caches).
-     */
     fun isPrivateEditor(editorInfo: EditorInfo?): Boolean {
         if (editorInfo == null) return false
         return isPrivateField(editorInfo.inputType, editorInfo.imeOptions)
@@ -41,6 +38,17 @@ object SafeInputConnection {
             }
             else -> false
         }
+    }
+
+    /**
+     * Reads up to `maxChars` (default 62) preceding the cursor for cross-sentence Bigram
+     * and 64-char recurrence boost. Never called in private mode.
+     */
+    fun readLeftContext(ic: InputConnection?, maxChars: Int = 62): String {
+        if (ic == null || maxChars <= 0) return ""
+        return runCatching {
+            ic.getTextBeforeCursor(maxChars, 0)?.toString().orEmpty()
+        }.getOrDefault("")
     }
 
     fun setComposing(ic: InputConnection?, text: CharSequence): Boolean {
@@ -98,9 +106,6 @@ object SafeInputConnection {
         }
     }
 
-    /**
-     * Deletes selected text or one surrounding Unicode code point cleanly inside a batch edit.
-     */
     fun deleteBackwardWhenNotComposing(ic: InputConnection?): Boolean {
         if (ic == null) return false
         ic.beginBatchEdit()
@@ -117,9 +122,77 @@ object SafeInputConnection {
     }
 
     /**
-     * Performs the editor's IME action (Search / Send / Go / Done / Next) or inserts a newline
-     * in multi-line text fields.
+     * Deletes a logical chunk/word backward on Backspace left-swipe when idle.
      */
+    fun deleteWordBackwardWhenNotComposing(ic: InputConnection?): Boolean {
+        if (ic == null) return false
+        ic.beginBatchEdit()
+        return try {
+            val selected = ic.getSelectedText(0)
+            if (!selected.isNullOrEmpty()) {
+                ic.commitText("", 1)
+            } else {
+                val before = ic.getTextBeforeCursor(12, 0)?.toString().orEmpty()
+                val deleteCount = computeBackwardChunkCodePoints(before)
+                if (deleteCount > 0) {
+                    ic.deleteSurroundingTextInCodePoints(deleteCount, 0)
+                } else {
+                    false
+                }
+            }
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    internal fun computeBackwardChunkCodePoints(before: String): Int {
+        if (before.isEmpty()) return 0
+        val cps = before.codePoints().toArray()
+        var i = cps.size - 1
+        // Skip trailing whitespace
+        while (i >= 0 && Character.isWhitespace(cps[i])) {
+            i--
+        }
+        if (i < 0) return cps.size
+        val last = cps[i]
+        val isAsciiWord = last < 128 && (Character.isLetterOrDigit(last) || last == '_'.code)
+        return if (isAsciiWord) {
+            while (i >= 0 && cps[i] < 128 && (Character.isLetterOrDigit(cps[i]) || cps[i] == '_'.code)) {
+                i--
+            }
+            (cps.size - 1 - i).coerceAtLeast(1)
+        } else {
+            // For CJK / punctuation, delete up to 2–4 contiguous non-whitespace CJK chars cleanly
+            val maxCjkChunk = 4
+            var count = 0
+            while (i >= 0 && count < maxCjkChunk && !Character.isWhitespace(cps[i]) && cps[i] >= 128) {
+                i--
+                count++
+            }
+            (cps.size - 1 - i).coerceAtLeast(1)
+        }
+    }
+
+    /**
+     * Moves editor cursor horizontally by `delta` characters (negative = left, positive = right).
+     * Uses DPAD navigation KeyEvents strictly for cursor control (never for Chinese text input).
+     */
+    fun moveCursor(ic: InputConnection?, delta: Int): Boolean {
+        if (ic == null || delta == 0) return false
+        val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+        val steps = kotlin.math.abs(delta).coerceAtMost(8)
+        ic.beginBatchEdit()
+        return try {
+            repeat(steps) {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            }
+            true
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
     fun performEnterOrAction(ic: InputConnection?, editorInfo: EditorInfo?): Boolean {
         if (ic == null) return false
         val imeOptions = editorInfo?.imeOptions ?: 0
