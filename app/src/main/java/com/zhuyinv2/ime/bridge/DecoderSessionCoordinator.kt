@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class DecoderSessionCoordinator(
     private val backend: DecoderBackend = JniDecoderBackend(),
-    private val topK: Int = 36,
+    private val topK: Int = 72,
     customDispatcher: CoroutineDispatcher? = null,
 ) : Closeable {
 

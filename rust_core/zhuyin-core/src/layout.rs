@@ -213,6 +213,50 @@ impl LayoutMap {
     }
 }
 
+/// Physical 41-key Daqian grid rows (symbols only; tone keys ˇˋˊ˙ sit in
+/// row 1 between ㄉ/ㄓ/ㄚ and are handled by the downward guard in the UI).
+/// Used for conservative adjacent-symbol typo correction in 41-key mode.
+pub const DAQIAN41_SYMBOL_ROWS: [&str; 4] = [
+    "ㄅㄉㄓㄚㄞㄢㄦ",
+    "ㄆㄊㄍㄐㄔㄗㄧㄛㄟㄣ",
+    "ㄇㄋㄎㄑㄕㄘㄨㄜㄠㄤ",
+    "ㄈㄌㄏㄒㄖㄙㄩㄝㄡㄥ",
+];
+
+/// Orthogonal physical neighbours of a symbol on the 41-key grid
+/// (same row left/right, row above/below at the same column index).
+/// Row 1 is shorter and tone keys occupy the gaps, so column alignment is
+/// approximate there — correction stays conservative via its score gates.
+pub fn adjacent_symbols_41(sym_id: u8) -> Vec<u8> {
+    let mut pos: Option<(usize, usize)> = None;
+    for (r, row) in DAQIAN41_SYMBOL_ROWS.iter().enumerate() {
+        for (c, ch) in row.chars().enumerate() {
+            if char_to_sym(ch) == Some(sym_id) {
+                pos = Some((r, c));
+            }
+        }
+    }
+    let Some((r, c)) = pos else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (dr, dc) in [(0isize, -1isize), (0, 1), (-1, 0), (1, 0)] {
+        let nr = r as isize + dr;
+        let nc = c as isize + dc;
+        if nr < 0 || nc < 0 {
+            continue;
+        }
+        if let Some(row) = DAQIAN41_SYMBOL_ROWS.get(nr as usize) {
+            if let Some(ch) = row.chars().nth(nc as usize) {
+                if let Some(id) = char_to_sym(ch) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollisionMetrics {
     pub layout: LayoutId,

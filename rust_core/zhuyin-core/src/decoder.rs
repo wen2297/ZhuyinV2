@@ -1,4 +1,4 @@
-use crate::layout::{LayoutId, LayoutMap};
+use crate::layout::{adjacent_symbols_41, LayoutId, LayoutMap};
 use crate::lexicon::{LexiconEntry, StaticLexicon};
 use crate::personal_lexicon::PersonalLexicon;
 use crate::phonology::{
@@ -1895,20 +1895,22 @@ impl DecoderEngine {
         already_seen: &HashSet<String>,
     ) -> Option<Candidate> {
         let n = self.tokens.len();
-        if self.layout.id.is_41_key()
-            || !(2..=9).contains(&n)
+        if !(2..=9).contains(&n)
             || !self.locks.is_empty()
             || self.head_syllable_lock.is_some()
             || self.focus_span.is_some()
         {
             return None;
         }
+        // Nine-grid: substitute a fuzzy key with a physically adjacent key.
+        // 41-key: substitute an exact symbol with a physically adjacent
+        // symbol on the Daqian grid (same conservative gates + slot 4).
         let fuzzy_positions: Vec<usize> = self
             .tokens
             .iter()
             .enumerate()
             .filter_map(|(i, t)| match t {
-                InputToken::FuzzyKey(_) => Some(i),
+                InputToken::FuzzyKey(_) | InputToken::ExactSymbol(_) => Some(i),
                 _ => None,
             })
             .collect();
@@ -1932,11 +1934,24 @@ impl DecoderEngine {
         let mut modified = self.tokens.clone();
 
         for &pos in &fuzzy_positions {
-            let InputToken::FuzzyKey(orig_k) = self.tokens[pos] else {
-                continue;
+            let orig = self.tokens[pos];
+            let substitutes: Vec<InputToken> = match orig {
+                InputToken::FuzzyKey(orig_k) => self
+                    .layout
+                    .adjacent_keys(orig_k)
+                    .iter()
+                    .map(|&adj_k| InputToken::FuzzyKey(adj_k))
+                    .collect(),
+                InputToken::ExactSymbol(sym) if self.layout.id.is_41_key() => {
+                    adjacent_symbols_41(sym)
+                        .into_iter()
+                        .map(InputToken::ExactSymbol)
+                        .collect()
+                }
+                _ => Vec::new(),
             };
-            for &adj_k in self.layout.adjacent_keys(orig_k) {
-                modified[pos] = InputToken::FuzzyKey(adj_k);
+            for sub in substitutes {
+                modified[pos] = sub;
                 if let Some((sc, text, reading)) =
                     self.lookup_direct_full_phrase_for_tokens(&modified, already_seen)
                 {
@@ -1947,7 +1962,7 @@ impl DecoderEngine {
                     }
                 }
             }
-            modified[pos] = InputToken::FuzzyKey(orig_k);
+            modified[pos] = orig;
         }
 
         best_corr.map(|(score, text, reading)| Candidate {
@@ -2427,7 +2442,7 @@ impl DecoderEngine {
                     let req = &st.req_tones[..st.syl_len as usize];
                     tmp_entries.clear();
                     self.lexicon
-                        .collect_matching_entries(st.node_id, req, 24, &mut tmp_entries);
+                        .collect_matching_entries(st.node_id, req, 64, &mut tmp_entries);
                     for entry in &tmp_entries {
                         if !self.private_mode && self.personal.is_excluded(entry.text) {
                             continue;
@@ -2465,22 +2480,45 @@ impl DecoderEngine {
                 }
             }
 
+            // Full-coverage candidates first, then score: a candidate that
+            // consumes the whole composing buffer (e.g. every ㄐㄧㄢˋ homophone)
+            // must outrank partial-consumption alternatives (e.g. ㄐㄧ singles
+            // or 愛吃 consuming only 2 of 4 tokens), otherwise the phrase
+            // buckets fill the whole list and common homophones like 鍵 vanish.
             for list in buckets.values_mut() {
                 list.sort_unstable_by(|a, b| {
-                    b.score
-                        .cmp(&a.score)
-                        .then_with(|| b.consumed_tokens.cmp(&a.consumed_tokens))
+                    b.consumed_tokens
+                        .cmp(&a.consumed_tokens)
+                        .then_with(|| b.score.cmp(&a.score))
                 });
             }
 
+            // Reserve slots for single-char candidates so the expanded
+            // 「單字」section is never starved by phrase buckets.
+            let singles_available = buckets
+                .get(&1)
+                .map(|b1| {
+                    b1.iter()
+                        .filter(|c| {
+                            !seen_texts.contains(&c.text)
+                                && !matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙")
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            let singles_reserve = singles_available.min((limit / 2).max(12));
+            let phrase_cap = limit.saturating_sub(singles_reserve);
+
+            let mut deferred_long: Vec<Candidate> = Vec::new();
             for (&len, list) in &buckets {
                 if len >= 5 {
                     for c in list {
-                        if candidates.len() >= limit {
-                            break;
-                        }
-                        if seen_texts.insert(c.text.clone()) {
+                        if candidates.len() < phrase_cap
+                            && seen_texts.insert(c.text.clone())
+                        {
                             candidates.push(c.clone());
+                        } else if !seen_texts.contains(&c.text) {
+                            deferred_long.push(c.clone());
                         }
                     }
                 }
@@ -2493,43 +2531,40 @@ impl DecoderEngine {
             let b3 = buckets.get(&3).map(|v| v.as_slice()).unwrap_or(&[]);
             let b2 = buckets.get(&2).map(|v| v.as_slice()).unwrap_or(&[]);
 
-            while candidates.len() < limit && (idx_4 < b4.len() || idx_3 < b3.len() || idx_2 < b2.len())
-            {
-                if idx_4 < b4.len() {
-                    let c = &b4[idx_4];
-                    idx_4 += 1;
-                    if seen_texts.insert(c.text.clone()) {
-                        candidates.push(c.clone());
-                        if candidates.len() >= limit {
-                            break;
+            // First pass: full-coverage phrases only. Partial-consumption
+            // phrases (bucket tails) wait until after the singles reserve,
+            // so they cannot crowd out homophones in the expanded grid.
+            loop {
+                if candidates.len() >= phrase_cap {
+                    break;
+                }
+                let mut progressed = false;
+                for (bucket, idx) in [(b4, &mut idx_4), (b3, &mut idx_3), (b2, &mut idx_2)] {
+                    if candidates.len() >= phrase_cap {
+                        break;
+                    }
+                    while *idx < bucket.len() && seen_texts.contains(&bucket[*idx].text) {
+                        *idx += 1;
+                    }
+                    if *idx < bucket.len() && bucket[*idx].consumed_tokens == n {
+                        let c = &bucket[*idx];
+                        *idx += 1;
+                        progressed = true;
+                        if seen_texts.insert(c.text.clone()) {
+                            candidates.push(c.clone());
                         }
                     }
                 }
-                if idx_3 < b3.len() {
-                    let c = &b3[idx_3];
-                    idx_3 += 1;
-                    if seen_texts.insert(c.text.clone()) {
-                        candidates.push(c.clone());
-                        if candidates.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-                if idx_2 < b2.len() {
-                    let c = &b2[idx_2];
-                    idx_2 += 1;
-                    if seen_texts.insert(c.text.clone()) {
-                        candidates.push(c.clone());
-                        if candidates.len() >= limit {
-                            break;
-                        }
-                    }
+                if !progressed {
+                    break;
                 }
             }
 
+            // Reserved single-char slots (full-coverage homophones first).
+            let mut singles_emitted = 0usize;
             if let Some(b1) = buckets.get(&1) {
                 for c in b1 {
-                    if candidates.len() >= limit {
+                    if singles_emitted >= singles_reserve || candidates.len() >= limit {
                         break;
                     }
                     let is_isolated_tone = matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙");
@@ -2539,10 +2574,58 @@ impl DecoderEngine {
                     }
                     if seen_texts.insert(c.text.clone()) {
                         candidates.push(c.clone());
+                        singles_emitted += 1;
                     }
                 }
             }
 
+            if let Some(b1) = buckets.get(&1) {
+                for c in b1 {
+                    if candidates.len() >= limit {
+                        break;
+                    }
+                    if matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙") {
+                        continue;
+                    }
+                    if seen_texts.insert(c.text.clone()) {
+                        candidates.push(c.clone());
+                    }
+                }
+            }
+
+
+            // Remaining phrases (partial-consumption ones sit at bucket tails,
+            // so they only fill leftover slots), then deferred long phrases,
+            // then any remaining singles.
+            while candidates.len() < limit
+                && (idx_4 < b4.len() || idx_3 < b3.len() || idx_2 < b2.len())
+            {
+                let mut progressed = false;
+                for (bucket, idx) in [(b4, &mut idx_4), (b3, &mut idx_3), (b2, &mut idx_2)] {
+                    if candidates.len() >= limit {
+                        break;
+                    }
+                    if *idx < bucket.len() {
+                        let c = &bucket[*idx];
+                        *idx += 1;
+                        progressed = true;
+                        if seen_texts.insert(c.text.clone()) {
+                            candidates.push(c.clone());
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            for c in deferred_long {
+                if candidates.len() >= limit {
+                    break;
+                }
+                if seen_texts.insert(c.text.clone()) {
+                    candidates.push(c);
+                }
+            }
             demoted.sort_unstable_by(|a, b| b.score.cmp(&a.score));
             for c in demoted {
                 if candidates.len() >= limit {

@@ -754,3 +754,89 @@ fn test_batch1_abbreviation_guard_and_personal_boost_cap() {
     personal.advance_clock(600);
     assert!(personal.effective_boost("再加") < boost2 / 2);
 }
+
+/// Homophone completeness regression (2026-12-31 real-device report):
+/// typing ㄐㄧㄢˋ showed only 5 single chars （建見件間健） and 鍵 was missing,
+/// while partial-consumption phrases （愛吃/礙眼/愛演） filled the expanded
+/// grid. Root cause was candidate composition, not the lexicon （鍵 exists,
+/// 44 ㄐㄧㄢˋ homophones in the shipped lexicon): phrase buckets filled the
+/// whole top-K before the single-char bucket was emitted. Singles now get
+/// reserved slots, full-coverage candidates sort before partial ones, and
+/// partial phrases only fill leftover slots. Also covers 41-key adjacent
+/// symbol correction （ㄇ mistyped for ㄆ -> 鍵盤 at slot 4).
+#[test]
+fn test_homophone_completeness_and_41key_neighbor_correction() {
+    let lex = load_real_lexicon();
+    let common_jian4 = [
+        "建", "見", "件", "間", "健", "漸", "鍵", "鑑", "薦", "劍", "艦", "踐", "箭", "賤",
+        "鑒", "監", "閒", "濺", "諫", "腱", "荐", "澗", "餞", "毽",
+    ];
+
+    // Nine-grid fuzzy keys 2,6,3 + tone 4 (the reported screenshot path).
+    let mut ng = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    for k in [b'2', b'6', b'3'] {
+        assert!(ng.push_fuzzy_key(k));
+    }
+    assert!(ng.push_tone(4));
+    let snap = ng.snapshot(1, 72);
+    let singles: Vec<&str> = snap
+        .candidates
+        .iter()
+        .filter(|c| c.text.chars().count() == 1 && c.reading == "ㄐㄧㄢˋ")
+        .map(|c| c.text.as_str())
+        .collect();
+    assert!(
+        singles.len() >= 24,
+        "ㄐㄧㄢˋ singles starved: {} {:?}",
+        singles.len(),
+        singles
+    );
+    for ch in common_jian4 {
+        assert!(singles.contains(&ch), "missing homophone {ch}: {singles:?}");
+    }
+    for bad in ["愛吃", "礙眼", "愛演", "愛意", "技安"] {
+        assert!(
+            !snap.candidates.iter().any(|c| c.text == bad),
+            "partial-consumption phrase {bad} must not fill the list: {:?}",
+            snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(snap.candidates[0].text, "建");
+
+    // 41-key exact ㄐㄧㄢˋ: same homophones, 鍵 near the front.
+    let mut e41 = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    feed_exact_41key(&mut e41, "ㄐㄧㄢˋ");
+    let snap = e41.snapshot(2, 72);
+    let singles41: Vec<&str> = snap
+        .candidates
+        .iter()
+        .filter(|c| c.text.chars().count() == 1)
+        .map(|c| c.text.as_str())
+        .collect();
+    assert!(singles41.len() >= 24, "41-key singles: {singles41:?}");
+    for ch in common_jian4 {
+        assert!(singles41.contains(&ch), "41-key missing {ch}");
+    }
+
+    // 41-key adjacent-symbol correction: ㄇ (below ㄆ) mistyped in 鍵盤.
+    e41.clear();
+    feed_exact_41key(&mut e41, "ㄐㄧㄢˋㄇㄢˊ");
+    let snap = e41.snapshot(3, 36);
+    let corr_pos = snap
+        .candidates
+        .iter()
+        .position(|c| c.is_correction && c.text == "鍵盤");
+    assert_eq!(
+        corr_pos,
+        Some(3),
+        "41-key correction must sit at slot 4: {:?}",
+        snap.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // Correct input must not get a correction candidate hijacking slot 4.
+    e41.clear();
+    feed_exact_41key(&mut e41, "ㄐㄧㄢˋㄆㄢˊ");
+    let snap = e41.snapshot(4, 36);
+    assert_eq!(snap.candidates[0].text, "鍵盤");
+    assert!(!snap.candidates.iter().any(|c| c.is_correction));
+}

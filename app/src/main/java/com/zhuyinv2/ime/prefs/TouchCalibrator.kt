@@ -41,6 +41,13 @@ class TouchCalibrator {
         return (bottomHalf + rightHalf).coerceIn(0, BUCKET_COUNT - 1)
     }
 
+    /** Bucket by relative position for wide grids (41-key: 4 rows x ~10 cols). */
+    fun bucketForCellFraction(row: Int, rows: Int, col: Int, cols: Int): Int {
+        val bottomHalf = if (rows > 0 && row * 2 >= rows) 2 else 0
+        val rightHalf = if (cols > 0 && col * 2 >= cols) 1 else 0
+        return (bottomHalf + rightHalf).coerceIn(0, BUCKET_COUNT - 1)
+    }
+
     /**
      * Zero-allocation O(1) X coordinate adjustment for hot-path touch-down handling.
      */

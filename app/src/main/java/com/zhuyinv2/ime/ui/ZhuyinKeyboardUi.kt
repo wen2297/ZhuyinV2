@@ -359,6 +359,8 @@ fun ZhuyinKeyboardRoot(
                     Daqian41KeyboardHost(
                         gridHeight = gridHeight,
                         insetFraction = insetFraction,
+                        touchCalibrator = touchCalibrator,
+                        isPrivateMode = isPrivateMode,
                         keycapVisualStateFlow = keycapVisualStateFlow,
                         cursorDragging = cursorDragging,
                         triggerHaptic = triggerHaptic,
@@ -1140,6 +1142,8 @@ private fun LingxiHeadSyllableSidebar(
 private fun Daqian41KeyboardHost(
     gridHeight: Dp,
     insetFraction: Float,
+    touchCalibrator: TouchCalibrator,
+    isPrivateMode: Boolean,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     cursorDragging: Boolean,
     triggerHaptic: () -> Unit,
@@ -1176,7 +1180,7 @@ private fun Daqian41KeyboardHost(
                 .weight(1f),
             horizontalArrangement = Arrangement.spacedBy(hGap),
         ) {
-            Daqian41Layout.ROW_1.forEach { key ->
+            Daqian41Layout.ROW_1.forEachIndexed { colIdx, key ->
                 when (key) {
                     is Daqian41Key.Bopomofo -> {
                         val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, key.symbol)
@@ -1189,6 +1193,9 @@ private fun Daqian41KeyboardHost(
                             isLegal = isLegal,
                             guardDownward = false,
                             insetFraction = insetFraction,
+                            bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11),
+                            touchCalibrator = touchCalibrator,
+                            isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
                             onTap = { onExactSymbol(key.symId) },
@@ -1206,6 +1213,9 @@ private fun Daqian41KeyboardHost(
                             isLegal = isLegal,
                             guardDownward = key.guardDownward,
                             insetFraction = insetFraction,
+                            bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11),
+                            touchCalibrator = touchCalibrator,
+                            isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
                             onTap = { onPushTone(key.toneId) },
@@ -1222,7 +1232,7 @@ private fun Daqian41KeyboardHost(
                 .weight(1f),
             horizontalArrangement = Arrangement.spacedBy(hGap),
         ) {
-            Daqian41Layout.ROW_2.forEach { key ->
+            Daqian41Layout.ROW_2.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
                 val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
                 Daqian41KeyCap(
@@ -1234,6 +1244,9 @@ private fun Daqian41KeyboardHost(
                     isLegal = isLegal,
                     guardDownward = false,
                     insetFraction = insetFraction,
+                    bucket = touchCalibrator.bucketForCellFraction(1, 4, colIdx, 10),
+                    touchCalibrator = touchCalibrator,
+                    isPrivateMode = isPrivateMode,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
                     onTap = { onExactSymbol(b.symId) },
@@ -1248,7 +1261,7 @@ private fun Daqian41KeyboardHost(
                 .weight(1f),
             horizontalArrangement = Arrangement.spacedBy(hGap),
         ) {
-            Daqian41Layout.ROW_3.forEach { key ->
+            Daqian41Layout.ROW_3.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
                 val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
                 Daqian41KeyCap(
@@ -1260,6 +1273,9 @@ private fun Daqian41KeyboardHost(
                     isLegal = isLegal,
                     guardDownward = false,
                     insetFraction = insetFraction,
+                    bucket = touchCalibrator.bucketForCellFraction(2, 4, colIdx, 10),
+                    touchCalibrator = touchCalibrator,
+                    isPrivateMode = isPrivateMode,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
                     onTap = { onExactSymbol(b.symId) },
@@ -1274,7 +1290,7 @@ private fun Daqian41KeyboardHost(
                 .weight(1f),
             horizontalArrangement = Arrangement.spacedBy(hGap),
         ) {
-            Daqian41Layout.ROW_4.forEach { key ->
+            Daqian41Layout.ROW_4.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
                 val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
                 Daqian41KeyCap(
@@ -1286,6 +1302,9 @@ private fun Daqian41KeyboardHost(
                     isLegal = isLegal,
                     guardDownward = false,
                     insetFraction = insetFraction,
+                    bucket = touchCalibrator.bucketForCellFraction(3, 4, colIdx, 10),
+                    touchCalibrator = touchCalibrator,
+                    isPrivateMode = isPrivateMode,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
                     onTap = { onExactSymbol(b.symId) },
@@ -1403,6 +1422,9 @@ private fun Daqian41KeyCap(
     isLegal: Boolean,
     guardDownward: Boolean,
     insetFraction: Float,
+    bucket: Int,
+    touchCalibrator: TouchCalibrator,
+    isPrivateMode: Boolean,
     disabled: Boolean,
     onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
@@ -1422,9 +1444,9 @@ private fun Daqian41KeyCap(
             )
             .antiSlipInsetGesture(
                 insetFraction = insetFraction,
-                bucket = -1,
-                touchCalibrator = null,
-                isPrivateMode = true,
+                bucket = bucket,
+                touchCalibrator = touchCalibrator,
+                isPrivateMode = isPrivateMode,
                 disabled = disabled,
                 guardDownward = guardDownward,
                 onPressedChange = { pressed = it },
@@ -2431,9 +2453,9 @@ private fun NineGridKeyCap(
             .background(if (pressed) palette.keySurfacePressed else palette.keySurface)
             .antiSlipInsetGesture(
                 insetFraction = insetFraction,
-                bucket = bucket,
-                touchCalibrator = touchCalibrator,
-                isPrivateMode = isPrivateMode,
+                bucket = -1,
+                touchCalibrator = null,
+                isPrivateMode = true,
                 disabled = disabled,
                 guardDownward = false,
                 onPressedChange = { pressed = it },
