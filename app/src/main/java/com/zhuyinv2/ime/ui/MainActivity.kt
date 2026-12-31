@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.LatencyBenchmarkResult
+import com.zhuyinv2.ime.bridge.LatencyRecorder
 import com.zhuyinv2.ime.prefs.ImePreferences
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.ThemeMode
@@ -134,6 +135,7 @@ class MainActivity : ComponentActivity() {
                         keyboardHeight = settings.keyboardHeight,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
+                        latencyDiagnosticsEnabled = settings.latencyDiagnosticsEnabled,
                         calibrationSamples = calibrationSamples,
                         crashLogText = crashLogText,
                         statusMessage = statusMessage,
@@ -151,6 +153,14 @@ class MainActivity : ComponentActivity() {
                         onSelectHeight = { preferences.setKeyboardHeight(it) },
                         onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
                         onToggleHaptic = { preferences.setHapticEnabled(it) },
+                        onToggleLatencyDiagnostics = { preferences.setLatencyDiagnosticsEnabled(it) },
+                        onCopyLatencyReport = {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(
+                                ClipData.newPlainText("ZhuyinV2 Latency Report", LatencyRecorder.buildReport())
+                            )
+                            statusMessage = "已複製延遲診斷報告（只有數字，不含輸入內容）"
+                        },
                         onResetTouchCalibration = {
                             scope.launch {
                                 withContext(Dispatchers.IO) {
@@ -253,6 +263,7 @@ private fun SettingsScreen(
     keyboardHeight: KeyboardHeightPreset,
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
+    latencyDiagnosticsEnabled: Boolean,
     calibrationSamples: Int,
     crashLogText: String?,
     statusMessage: String?,
@@ -265,6 +276,8 @@ private fun SettingsScreen(
     onSelectHeight: (KeyboardHeightPreset) -> Unit,
     onChangeExtraBottom: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
+    onToggleLatencyDiagnostics: (Boolean) -> Unit,
+    onCopyLatencyReport: () -> Unit,
     onResetTouchCalibration: () -> Unit,
     onExportPersonalLexicon: () -> Unit,
     onImportPersonalLexicon: () -> Unit,
@@ -276,6 +289,7 @@ private fun SettingsScreen(
     var testInput by remember { mutableStateOf("") }
     var benchmarkResult by remember { mutableStateOf<LatencyBenchmarkResult?>(null) }
     var benchmarkRunning by remember { mutableStateOf(false) }
+    var latencyRefreshTick by remember { mutableIntStateOf(0) }
 
     Column(
         modifier = Modifier
@@ -620,6 +634,72 @@ private fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                }
+            }
+        }
+
+
+        // 7b. Latency diagnostics (durations only, in-memory, ported from v1)
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "延遲診斷",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "只記各段耗時數字，不記輸入內容、不存檔不上傳，程序重啟清空。關閉會一併清除已收集樣本。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = latencyDiagnosticsEnabled,
+                        onCheckedChange = {
+                            onToggleLatencyDiagnostics(it)
+                            latencyRefreshTick++
+                        },
+                    )
+                }
+                if (latencyDiagnosticsEnabled) {
+                    val report = remember(latencyRefreshTick) { LatencyRecorder.buildReport() }
+                    Text(
+                        text = report,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = { latencyRefreshTick++ },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("重新整理")
+                        }
+                        OutlinedButton(
+                            onClick = onCopyLatencyReport,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("複製報告")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                LatencyRecorder.clear()
+                                latencyRefreshTick++
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("清除")
+                        }
+                    }
                 }
             }
         }

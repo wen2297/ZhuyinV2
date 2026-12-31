@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
 import com.zhuyinv2.ime.bridge.KeyboardLayout
+import com.zhuyinv2.ime.bridge.LatencyRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +43,8 @@ data class ImeSettings(
     val extraBottomMarginDp: Int = 0,
     /** Native linear motor haptic feedback on key tap. */
     val hapticEnabled: Boolean = true,
+    /** In-memory latency diagnostics (durations only, never input content). Default on. */
+    val latencyDiagnosticsEnabled: Boolean = true,
     /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
     val maintenanceRevision: Long = 0L,
 )
@@ -58,6 +61,7 @@ class ImePreferences(context: Context) {
     }
 
     init {
+        LatencyRecorder.enabled = _settings.value.latencyDiagnosticsEnabled
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
 
@@ -77,6 +81,7 @@ class ImePreferences(context: Context) {
             ),
             extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
+            latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
             maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
         )
     }
@@ -141,6 +146,13 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(hapticEnabled = enabled)
     }
 
+    fun setLatencyDiagnosticsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LATENCY_DIAGNOSTICS, enabled).apply()
+        _settings.value = _settings.value.copy(latencyDiagnosticsEnabled = enabled)
+        // Turning diagnostics off also wipes samples collected so far.
+        LatencyRecorder.enabled = enabled
+    }
+
     fun bumpMaintenanceRevision() {
         val next = prefs.getLong(KEY_MAINT_REV, 0L) + 1L
         prefs.edit().putLong(KEY_MAINT_REV, next).apply()
@@ -160,6 +172,7 @@ class ImePreferences(context: Context) {
         private const val KEY_HEIGHT_PRESET = "keyboard_height_preset"
         private const val KEY_EXTRA_BOTTOM_DP = "extra_bottom_dp"
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
+        private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         private const val KEY_MAINT_REV = "maintenance_revision"
     }
 }

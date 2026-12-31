@@ -82,6 +82,7 @@ class DecoderSessionCoordinator(
         personalLexiconFile: File? = null,
     ) {
         scope.launch {
+            val startupT0 = System.nanoTime()
             val ok = runCatching {
                 assets.openFd(assetName).use { afd ->
                     backend.initFromFd(
@@ -106,6 +107,7 @@ class DecoderSessionCoordinator(
                     backend.importPersonalJson(json, replace = true)
                 }
             }
+            if (ok) LatencyRecorder.recordNs(LatencyRecorder.Stage.STARTUP, startupT0)
             _isInitialized.value = ok
         }
     }
@@ -137,7 +139,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.setLayout(layout.id, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.LAYOUT_SWITCH, onResult)
         }
     }
 
@@ -146,7 +148,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.pushFuzzyKey(keyByte.code, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         }
     }
 
@@ -155,7 +157,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.pushExactSymbol(symId, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         }
     }
 
@@ -164,7 +166,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.cycleTone(sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.TONE_DECODE, onResult)
         }
     }
 
@@ -173,7 +175,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.pushTone(tone, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.TONE_DECODE, onResult)
         }
     }
 
@@ -182,7 +184,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.backspace(sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.BACKSPACE, onResult)
         }
     }
 
@@ -202,6 +204,7 @@ class DecoderSessionCoordinator(
                 ?: DecodeSnapshot.EMPTY.copy(sessionId = sid, layoutId = _snapshot.value.layoutId)
             val elapsedMicros = (System.nanoTime() - t0) / 1000L
             _lastLatencyMicros.value = elapsedMicros
+            LatencyRecorder.record(LatencyRecorder.Stage.COMMIT, elapsedMicros)
             if (sid >= latestSessionId.get() && snap.sessionId >= latestSessionId.get()) {
                 publishSnapshot(snap)
             }
@@ -218,7 +221,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.setFocusSpan(startToken, endToken, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         }
     }
 
@@ -237,7 +240,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.lockSpan(startToken, endToken, text, reading, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         }
     }
 
@@ -253,7 +256,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.lockHeadSyllable(syllableId, endToken, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         }
     }
 
@@ -266,7 +269,7 @@ class DecoderSessionCoordinator(
         scope.launch {
             val t0 = System.nanoTime()
             val snap = backend.forgetCandidate(text, sid, topK)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         }
     }
 
@@ -276,7 +279,7 @@ class DecoderSessionCoordinator(
             val t0 = System.nanoTime()
             val snap = backend.clear(sid, topK)
                 ?: DecodeSnapshot.EMPTY.copy(sessionId = sid, layoutId = _snapshot.value.layoutId)
-            publishIfCurrent(sid, snap, t0, onResult)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.CLEAR, onResult)
         }
     }
 
@@ -392,10 +395,12 @@ class DecoderSessionCoordinator(
         requestedSid: Long,
         snap: DecodeSnapshot?,
         startNano: Long,
+        stage: LatencyRecorder.Stage,
         onResult: ((DecodeSnapshot) -> Unit)?,
     ) {
         val elapsedMicros = (System.nanoTime() - startNano) / 1000L
         _lastLatencyMicros.value = elapsedMicros
+        LatencyRecorder.record(stage, elapsedMicros)
         if (snap == null) return
         if (snap.sessionId < latestSessionId.get() || requestedSid < latestSessionId.get()) {
             return
