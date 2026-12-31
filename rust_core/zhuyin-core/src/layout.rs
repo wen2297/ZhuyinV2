@@ -13,6 +13,10 @@ pub enum LayoutId {
     Orthogonal9 = 2,
     /// Full 41-key standard Daqian keyboard (exact symbols + deterministic pipeline)
     Daqian41 = 3,
+    /// Option: HTC / TouchPal 11-group (v1 default). Symbol grouping is identical
+    /// to Daqian11 (verified against v1 ZhuyinKeyLayout.kt), offered as a named
+    /// selectable option so v1 users can pick their familiar layout name.
+    HtcTouchPal11 = 4,
 }
 
 impl LayoutId {
@@ -21,6 +25,7 @@ impl LayoutId {
             1 => LayoutId::Nokia10,
             2 => LayoutId::Orthogonal9,
             3 => LayoutId::Daqian41,
+            4 => LayoutId::HtcTouchPal11,
             _ => LayoutId::Daqian11,
         }
     }
@@ -36,6 +41,7 @@ impl LayoutId {
             LayoutId::Nokia10 => &NOKIA10_KEYS,
             LayoutId::Orthogonal9 => &ORTHOGONAL9_KEYS,
             LayoutId::Daqian41 => &[],
+            LayoutId::HtcTouchPal11 => &DAQIAN11_KEYS,
         }
     }
 }
@@ -163,7 +169,7 @@ impl LayoutMap {
     pub fn adjacent_keys(&self, key_byte: u8) -> &'static [u8] {
         let k = key_byte.to_ascii_lowercase();
         match self.id {
-            LayoutId::Daqian11 => match k {
+            LayoutId::Daqian11 | LayoutId::HtcTouchPal11 => match k {
                 b'1' => b"24",
                 b'2' => b"135",
                 b'3' => b"26",

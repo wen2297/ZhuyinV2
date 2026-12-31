@@ -181,6 +181,26 @@ enum class KeyboardLayout(
         ),
         extraBottomKeys = emptyList(),
     ),
+    HTC_TOUCHPAL_11(
+        id = 4,
+        displayName = "HTC / 觸寶 11 組",
+        subtitle = "第一版預設排列・與大千交錯符號分組相同，可自由切換",
+        gridKeys = listOf(
+            KeySpec('1', "ㄅㄉㄚ"),
+            KeySpec('2', "ㄍㄐㄞ"),
+            KeySpec('3', "ㄓㄗㄢㄦ"),
+            KeySpec('4', "ㄆㄊㄛ"),
+            KeySpec('5', "ㄎㄑㄟ"),
+            KeySpec('6', "ㄔㄘㄣㄧ"),
+            KeySpec('7', "ㄇㄋㄜ"),
+            KeySpec('8', "ㄏㄒㄠㄡ"),
+            KeySpec('9', "ㄕㄙㄤㄨ"),
+        ),
+        extraBottomKeys = listOf(
+            KeySpec('0', "ㄈㄌㄝ"),
+            KeySpec('v', "ㄖㄥㄩ"),
+        ),
+    ),
     DAQIAN_41(
         id = 3,
         displayName = "大千 41 鍵（標準全鍵盤）",

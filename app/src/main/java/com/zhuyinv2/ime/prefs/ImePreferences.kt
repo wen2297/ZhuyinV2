@@ -45,6 +45,8 @@ data class ImeSettings(
     val hapticEnabled: Boolean = true,
     /** In-memory latency diagnostics (durations only, never input content). Default on. */
     val latencyDiagnosticsEnabled: Boolean = true,
+    /** Input history recording (user-requested). Default on; private fields never recorded. */
+    val inputHistoryEnabled: Boolean = true,
     /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
     val maintenanceRevision: Long = 0L,
 )
@@ -82,6 +84,7 @@ class ImePreferences(context: Context) {
             extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
             latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
+            inputHistoryEnabled = prefs.getBoolean(KEY_INPUT_HISTORY, true),
             maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
         )
     }
@@ -153,6 +156,11 @@ class ImePreferences(context: Context) {
         LatencyRecorder.enabled = enabled
     }
 
+    fun setInputHistoryEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_INPUT_HISTORY, enabled).apply()
+        _settings.value = _settings.value.copy(inputHistoryEnabled = enabled)
+    }
+
     fun bumpMaintenanceRevision() {
         val next = prefs.getLong(KEY_MAINT_REV, 0L) + 1L
         prefs.edit().putLong(KEY_MAINT_REV, next).apply()
@@ -173,6 +181,7 @@ class ImePreferences(context: Context) {
         private const val KEY_EXTRA_BOTTOM_DP = "extra_bottom_dp"
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
+        private const val KEY_INPUT_HISTORY = "input_history_enabled"
         private const val KEY_MAINT_REV = "maintenance_revision"
     }
 }

@@ -59,8 +59,9 @@ fn parse_args() -> (String, LayoutId, String, usize) {
                     Some("nokia10") => LayoutId::Nokia10,
                     Some("orthogonal9") => LayoutId::Orthogonal9,
                     Some("daqian41") => LayoutId::Daqian41,
+                    Some("htc11") => LayoutId::HtcTouchPal11,
                     other => {
-                        eprintln!("unknown layout: {other:?} (daqian11|nokia10|orthogonal9|daqian41)");
+                        eprintln!("unknown layout: {other:?} (daqian11|nokia10|orthogonal9|daqian41|htc11)");
                         std::process::exit(2);
                     }
                 };
@@ -229,6 +230,7 @@ fn main() {
         LayoutId::Nokia10 => "nokia10",
         LayoutId::Orthogonal9 => "orthogonal9",
         LayoutId::Daqian41 => "daqian41",
+        LayoutId::HtcTouchPal11 => "htc11",
     };
     println!(
         "eval set={} layout={} top1={}/{}={:.1}% top5={}/{}={:.1}% untypable={} fallback_words={} elapsed={:.2}s",

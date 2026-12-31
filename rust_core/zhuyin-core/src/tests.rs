@@ -120,8 +120,9 @@ fn test_three_layouts_zero_missing_and_collision_metrics() {
     let d11 = compute_collision_metrics(LayoutId::Daqian11);
     let n10 = compute_collision_metrics(LayoutId::Nokia10);
     let o9 = compute_collision_metrics(LayoutId::Orthogonal9);
+    let htc = compute_collision_metrics(LayoutId::HtcTouchPal11);
 
-    for m in [&d11, &n10, &o9] {
+    for m in [&d11, &n10, &o9, &htc] {
         assert!(m.symbol_coverage_ok);
         assert_eq!(m.total_syllables, 412);
     }
@@ -130,6 +131,10 @@ fn test_three_layouts_zero_missing_and_collision_metrics() {
     assert!(o9.unique_codes > 150);
     assert!(o9.max_bucket_size <= 6);
     assert_eq!(n10.same_key_adjacent_syllables, 0);
+    // HTC/TouchPal 11-group grouping is identical to Daqian11 (v1-verified).
+    assert_eq!(htc.unique_codes, d11.unique_codes);
+    assert_eq!(htc.max_bucket_size, d11.max_bucket_size);
+    assert_eq!(LayoutId::from_u8(4), LayoutId::HtcTouchPal11);
 }
 
 #[test]

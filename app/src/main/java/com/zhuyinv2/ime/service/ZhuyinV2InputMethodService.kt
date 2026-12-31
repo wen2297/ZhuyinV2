@@ -1,5 +1,8 @@
 package com.zhuyinv2.ime.service
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
@@ -54,10 +57,17 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private lateinit var preferences: ImePreferences
     private lateinit var coordinator: DecoderSessionCoordinator
     private lateinit var commitController: CandidateCommitController
+    private lateinit var historyStore: InputHistoryStore
+
+    /** Raw-typed run (English letters etc.) buffered until a word boundary for history. */
+    private val pendingRawHistory = StringBuilder()
 
     private val editorCommitSink = object : EditorCommitSink {
-        override fun commitText(text: CharSequence): Boolean =
-            SafeInputConnection.commitText(currentInputConnection, text)
+        override fun commitText(text: CharSequence): Boolean {
+            val ok = SafeInputConnection.commitText(currentInputConnection, text)
+            if (ok) recordCommittedSegment(text.toString())
+            return ok
+        }
 
         override fun setComposing(text: CharSequence): Boolean =
             SafeInputConnection.setComposing(currentInputConnection, text)
@@ -65,11 +75,15 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         override fun commitAndUpdateComposing(
             committed: CharSequence,
             remainingComposing: CharSequence,
-        ): Boolean = SafeInputConnection.commitAndUpdateComposing(
-            currentInputConnection,
-            committed = committed,
-            remainingComposing = remainingComposing,
-        )
+        ): Boolean {
+            val ok = SafeInputConnection.commitAndUpdateComposing(
+                currentInputConnection,
+                committed = committed,
+                remainingComposing = remainingComposing,
+            )
+            if (ok) recordCommittedSegment(committed.toString())
+            return ok
+        }
 
         override fun finishComposing(): Boolean =
             SafeInputConnection.finishComposing(currentInputConnection)
@@ -87,6 +101,9 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         personalLexiconFile = File(filesDir, DecoderSessionCoordinator.PERSONAL_LEXICON_FILE_NAME)
         touchCalibrationFile = File(filesDir, TouchCalibrator.CALIBRATION_FILE_NAME)
         lastMaintenanceRevision = preferences.settings.value.maintenanceRevision
+
+        historyStore = InputHistoryStore(File(filesDir, InputHistoryStore.FILE_NAME))
+        maintenanceScope.launch { historyStore.load() }
 
         coordinator = DecoderSessionCoordinator()
         commitController = CandidateCommitController(
@@ -177,7 +194,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                     5 -> "˙"
                                     else -> " "
                                 }
-                                SafeInputConnection.commitText(currentInputConnection, toneChar)
+                                commitDirectRaw(toneChar)
                             }
                         },
                         onCycleTone = {
@@ -186,7 +203,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                     syncComposingOnMain(updated)
                                 }
                             } else {
-                                SafeInputConnection.commitText(currentInputConnection, " ")
+                                commitDirectRaw(" ")
                             }
                         },
                         onLockHeadSyllable = { syllableId, endToken ->
@@ -232,6 +249,9 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 SafeInputConnection.deleteBackwardWhenNotComposing(
                                     currentInputConnection
                                 )
+                                if (pendingRawHistory.isNotEmpty()) {
+                                    pendingRawHistory.deleteCharAt(pendingRawHistory.length - 1)
+                                }
                                 refreshLeftContextIfAllowed()
                             }
                         },
@@ -256,7 +276,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             if (current.tokenCount > 0 && top != null) {
                                 commitController.onCandidateSelected(top)
                             } else {
-                                SafeInputConnection.commitText(currentInputConnection, " ")
+                                commitDirectRaw(" ")
                             }
                         },
                         onCursorMove = { delta ->
@@ -279,7 +299,29 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onCommitRawSymbol = { rawText ->
-                            commitController.onCommitPrimaryAndRawSymbol(rawText)
+                            if (coordinator.snapshot.value.tokenCount > 0) {
+                                commitController.onCommitPrimaryAndRawSymbol(rawText)
+                            } else {
+                                commitDirectRaw(rawText)
+                            }
+                        },
+                        clipboardTextProvider = { readClipboardText() },
+                        historyProvider = { historyStore.snapshot() },
+                        historyEnabled = settings.inputHistoryEnabled,
+                        onClearHistory = {
+                            historyStore.clear()
+                            pendingRawHistory.setLength(0)
+                        },
+                        onCopyToClipboard = { text -> writeClipboardText(text) },
+                        onClearClipboard = { writeClipboardText("") },
+                        onPasteText = { text ->
+                            // Paste commits without re-recording into history.
+                            if (coordinator.snapshot.value.tokenCount > 0) {
+                                SafeInputConnection.finishComposing(currentInputConnection)
+                                coordinator.clear()
+                            }
+                            SafeInputConnection.commitText(currentInputConnection, text)
+                            refreshLeftContextIfAllowed()
                         },
                     )
                 }
@@ -310,6 +352,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         if (settings.maintenanceRevision != lastMaintenanceRevision) {
             lastMaintenanceRevision = settings.maintenanceRevision
             coordinator.reloadPersonalLexiconAsync(personalLexiconFile)
+            maintenanceScope.launch { historyStore.load() }
             maintenanceScope.launch {
                 if (touchCalibrationFile.exists()) {
                     touchCalibrator.loadFromFile(touchCalibrationFile)
@@ -335,6 +378,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         SafeInputConnection.finishComposing(currentInputConnection)
+        flushPendingRawHistory()
         coordinator.clear()
         // Flush personal lexicon and spatial calibration strictly off the hot path on Dispatchers.IO.
         if (!coordinator.privateMode.value) {
@@ -360,6 +404,73 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         super.onDestroy()
     }
 
+    private fun commitDirectRaw(text: String) {
+        if (SafeInputConnection.commitText(currentInputConnection, text)) {
+            recordRawTyped(text)
+            refreshLeftContextIfAllowed()
+        }
+    }
+
+    private fun historyRecordingAllowed(): Boolean =
+        ::historyStore.isInitialized &&
+            ::preferences.isInitialized &&
+            preferences.settings.value.inputHistoryEnabled &&
+            !coordinator.privateMode.value
+
+    /** Candidate / phrase commits: one history entry per committed segment. */
+    private fun recordCommittedSegment(text: String) {
+        if (!historyRecordingAllowed()) return
+        flushPendingRawHistory()
+        val segment = text.trim().trimEnd { it.toString() in HISTORY_BOUNDARY_PUNCT }
+        if (segment.isNotEmpty() && historyStore.record(segment)) {
+            maintenanceScope.launch { historyStore.persist() }
+        }
+    }
+
+    /**
+     * Raw typing (English, digits, punctuation, emoji): buffer letter/digit
+     * runs and flush at word boundaries so history holds words, not keystrokes.
+     * CJK/emoji commits flush immediately as their own entry.
+     */
+    private fun recordRawTyped(text: String) {
+        if (!historyRecordingAllowed()) {
+            pendingRawHistory.setLength(0)
+            return
+        }
+        val isWordChar = text.length == 1 && (text[0].isLetterOrDigit() || text[0] == '\'' || text[0] == '-')
+        when {
+            isWordChar && text[0].code < 128 -> pendingRawHistory.append(text)
+            text.isBlank() || text in HISTORY_BOUNDARY_PUNCT -> flushPendingRawHistory()
+            else -> {
+                flushPendingRawHistory()
+                if (historyStore.record(text)) {
+                    maintenanceScope.launch { historyStore.persist() }
+                }
+            }
+        }
+    }
+
+    private fun flushPendingRawHistory() {
+        if (pendingRawHistory.isEmpty()) return
+        val word = pendingRawHistory.toString()
+        pendingRawHistory.setLength(0)
+        if (historyRecordingAllowed() && historyStore.record(word)) {
+            maintenanceScope.launch { historyStore.persist() }
+        }
+    }
+
+    private fun readClipboardText(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0)?.coerceToText(this)?.toString()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun writeClipboardText(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        runCatching { cm.setPrimaryClip(ClipData.newPlainText("ZhuyinV2", text)) }
+    }
+
     private fun configureEdgeToEdgeWindow(win: Window?) {
         win?.let {
             WindowCompat.setDecorFitsSystemWindows(it, false)
@@ -371,6 +482,12 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             val left = SafeInputConnection.readLeftContext(currentInputConnection, 62)
             coordinator.setLeftContext(left)
         }
+    }
+
+    companion object {
+        private val HISTORY_BOUNDARY_PUNCT = setOf(
+            "，", "。", "？", "！", "、", "：", "；", "…", ",", ".", "?", "!", ":", ";",
+        )
     }
 
     private fun syncComposingOnMain(snapshot: DecodeSnapshot) {

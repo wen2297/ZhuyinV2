@@ -67,7 +67,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 private const val LEFT_GRID_GROUP_WEIGHT = 3f
-private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.25f
+private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.0f
 
 /**
  * Layout-stability invariants: keyboard geometry must NOT change when composition
@@ -76,7 +76,9 @@ private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.25f
  * blank strip), so key widths/heights never jump while typing.
  */
 internal object KeyboardLayoutInvariants {
-    const val HEAD_SIDEBAR_WIDTH_DP = 50
+    const val HEAD_SIDEBAR_WIDTH_DP = 44
+    const val KEY_GAP_DP = 5
+    const val HORIZONTAL_PADDING_DP = 6
     const val COMPOSING_BAR_HEIGHT_DP = 30
     const val COMPOSING_DIVIDER_HEIGHT_DP = 0.75f
     const val TOP_STRIP_HEIGHT_DP = 44
@@ -85,6 +87,27 @@ internal object KeyboardLayoutInvariants {
     fun composingBarHeightDp(isComposing: Boolean): Float =
         COMPOSING_BAR_HEIGHT_DP + COMPOSING_DIVIDER_HEIGHT_DP
     fun topStripHeightDp(hasCandidates: Boolean): Int = TOP_STRIP_HEIGHT_DP
+
+    /**
+     * Width budget for one nine-grid zhuyin key: screen minus padding, the
+     * reserved sidebar, gaps, split 3 zhuyin keys vs 1 right action key.
+     * At 360dp this yields ~71dp; a 4-symbol key at 16.5sp needs ~69dp.
+     */
+    fun zhuyinKeyWidthDp(screenWidthDp: Float): Float {
+        val column = screenWidthDp - 2 * HORIZONTAL_PADDING_DP - HEAD_SIDEBAR_WIDTH_DP - KEY_GAP_DP
+        val gaps = 3 * KEY_GAP_DP
+        return (column - gaps) / 4f
+    }
+
+    fun symbolFontSizeSp(symbolCount: Int): Float = when {
+        symbolCount >= 5 -> 14.5f
+        symbolCount == 4 -> 16.5f
+        else -> 19f
+    }
+
+    /** Estimated rendered width of a symbol row (glyph ~= font size, 1dp spacing). */
+    fun symbolRowWidthDp(symbolCount: Int): Float =
+        symbolCount * symbolFontSizeSp(symbolCount) + (symbolCount - 1) * 1f
 }
 
 private enum class KeyboardPanelMode {
@@ -92,6 +115,9 @@ private enum class KeyboardPanelMode {
     EXPANDED_CANDIDATES,
     NUMBER_PAD,
     PUNCTUATION_PAD,
+    ENGLISH,
+    EMOJI,
+    CLIPBOARD_HISTORY,
 }
 
 /**
@@ -137,6 +163,13 @@ fun ZhuyinKeyboardRoot(
     onCursorMove: (Int) -> Unit,
     onEnter: () -> Unit,
     onCommitRawSymbol: (String) -> Unit,
+    clipboardTextProvider: () -> String? = { null },
+    historyProvider: () -> List<String> = { emptyList() },
+    historyEnabled: Boolean = true,
+    onClearHistory: () -> Unit = {},
+    onCopyToClipboard: (String) -> Unit = {},
+    onClearClipboard: () -> Unit = {},
+    onPasteText: (String) -> Unit = onCommitRawSymbol,
 ) {
     val palette = LocalKeyboardPalette.current
     val density = LocalDensity.current
@@ -269,6 +302,56 @@ fun ZhuyinKeyboardRoot(
                     onBackspace = onBackspace,
                     onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
                     onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
+                )
+            }
+            KeyboardPanelMode.ENGLISH -> {
+                EnglishKeyboardGrid(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(gridHeight)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    insetFraction = insetFraction,
+                    triggerHaptic = triggerHaptic,
+                    onSymbol = onCommitRawSymbol,
+                    onBackspace = onBackspace,
+                    onBackspaceSwipeClear = onBackspaceSwipeClear,
+                    onEnter = onEnter,
+                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                    onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
+                )
+            }
+            KeyboardPanelMode.EMOJI -> {
+                EmojiPadGrid(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(gridHeight)
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    insetFraction = insetFraction,
+                    triggerHaptic = triggerHaptic,
+                    onSymbol = onCommitRawSymbol,
+                    onBackspace = onBackspace,
+                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                )
+            }
+            KeyboardPanelMode.CLIPBOARD_HISTORY -> {
+                ClipboardHistoryPanel(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(gridHeight)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    isPrivateMode = isPrivateMode,
+                    historyEnabled = historyEnabled,
+                    clipboardTextProvider = clipboardTextProvider,
+                    historyProvider = historyProvider,
+                    triggerHaptic = triggerHaptic,
+                    onPasteText = { text ->
+                        onPasteText(text)
+                        panelMode = KeyboardPanelMode.ZHUYIN
+                    },
+                    onCopyToClipboard = onCopyToClipboard,
+                    onClearClipboard = onClearClipboard,
+                    onClearHistory = onClearHistory,
+                    onClose = { panelMode = KeyboardPanelMode.ZHUYIN },
                 )
             }
             KeyboardPanelMode.ZHUYIN -> {
@@ -523,6 +606,12 @@ private fun TopHeaderHost(
                         }
                     )
                 },
+                onTogglePanel = { mode ->
+                    triggerHaptic()
+                    onPanelModeChange(
+                        if (panelMode == mode) KeyboardPanelMode.ZHUYIN else mode
+                    )
+                },
                 onExitFocusEdit = {
                     triggerHaptic()
                     onClearFocusSpan()
@@ -604,10 +693,17 @@ private fun NineGridKeyboardHost(
     onCommitPrimaryOrSpace: () -> Unit,
     onEnter: () -> Unit,
     onCommitRawSymbol: (String) -> Unit,
+    clipboardTextProvider: () -> String? = { null },
+    historyProvider: () -> List<String> = { emptyList() },
+    historyEnabled: Boolean = true,
+    onClearHistory: () -> Unit = {},
+    onCopyToClipboard: (String) -> Unit = {},
+    onClearClipboard: () -> Unit = {},
+    onPasteText: (String) -> Unit = onCommitRawSymbol,
 ) {
     val palette = LocalKeyboardPalette.current
     val visual by keycapVisualStateFlow.collectAsState()
-    val keyGap = 6.dp
+    val keyGap = KeyboardLayoutInvariants.KEY_GAP_DP.dp
     val showHeadSidebar = visual.hasTokens && visual.headSyllables.isNotEmpty()
 
     Row(
@@ -1518,6 +1614,32 @@ private fun ForgetConfirmStrip(
 }
 
 @Composable
+private fun ToolbarTextButton(label: String, active: Boolean, onClick: () -> Unit) {
+    val palette = LocalKeyboardPalette.current
+    Box(
+        modifier = Modifier
+            .width(0.75.dp)
+            .height(20.dp)
+            .background(palette.hairlineDivider)
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxHeight()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (active) palette.keyPrimaryAccent else palette.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun CandidateStrip(
     candidates: List<CandidateItem>,
     is41KeyMode: Boolean,
@@ -1532,6 +1654,7 @@ private fun CandidateStrip(
     onToggleExpand: () -> Unit,
     onToggleNumberPad: () -> Unit,
     onTogglePunctPad: () -> Unit,
+    onTogglePanel: (KeyboardPanelMode) -> Unit,
     onExitFocusEdit: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
@@ -1601,6 +1724,21 @@ private fun CandidateStrip(
                     fontWeight = FontWeight.Medium,
                 )
             }
+            ToolbarTextButton(
+                label = if (panelMode == KeyboardPanelMode.ENGLISH) "注音" else "EN",
+                active = panelMode == KeyboardPanelMode.ENGLISH,
+                onClick = { onTogglePanel(KeyboardPanelMode.ENGLISH) },
+            )
+            ToolbarTextButton(
+                label = "☺",
+                active = panelMode == KeyboardPanelMode.EMOJI,
+                onClick = { onTogglePanel(KeyboardPanelMode.EMOJI) },
+            )
+            ToolbarTextButton(
+                label = "剪貼",
+                active = panelMode == KeyboardPanelMode.CLIPBOARD_HISTORY,
+                onClick = { onTogglePanel(KeyboardPanelMode.CLIPBOARD_HISTORY) },
+            )
             Box(
                 modifier = Modifier
                     .width(0.75.dp)
@@ -2306,7 +2444,7 @@ private fun NineGridKeyCap(
         contentAlignment = Alignment.Center,
     ) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(1.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             keySpec.symbols.forEachIndexed { idx, ch ->
@@ -2314,7 +2452,7 @@ private fun NineGridKeyCap(
                 Text(
                     text = ch.toString(),
                     color = if (isLegal) palette.textPrimary else palette.textDimmed,
-                    fontSize = if (keySpec.symbols.length >= 5) 16.sp else 19.sp,
+                    fontSize = KeyboardLayoutInvariants.symbolFontSizeSp(keySpec.symbols.length).sp,
                     fontWeight = if (isLegal) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                 )
@@ -2834,5 +2972,492 @@ private fun Modifier.antiSlipInsetGesture(
                 curPressed(false)
             }
         }
+    }
+}
+
+/**
+ * English QWERTY panel (same height as the zhuyin grid, so switching never
+ * resizes the keyboard). Plain letter commit, no prediction; shift toggles
+ * uppercase, double-tap shift for caps lock.
+ */
+@Composable
+private fun EnglishKeyboardGrid(
+    modifier: Modifier,
+    insetFraction: Float,
+    triggerHaptic: () -> Unit,
+    onSymbol: (String) -> Unit,
+    onBackspace: () -> Unit,
+    onBackspaceSwipeClear: () -> Unit,
+    onEnter: () -> Unit,
+    onSwitchToZhuyin: () -> Unit,
+    onSwitchToNumber: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    var shiftState by remember { mutableIntStateOf(0) } // 0 off, 1 one-shot, 2 caps lock
+    var lastShiftTapMs by remember { mutableStateOf(0L) }
+    val rows = remember { listOf("qwertyuiop", "asdfghjkl", "zxcvbnm") }
+    val gap = 4.dp
+
+    fun letterKey(ch: Char): String =
+        if (shiftState > 0) ch.uppercaseChar().toString() else ch.toString()
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        rows.forEachIndexed { rowIdx, letters ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                if (rowIdx == 2) {
+                    ActionKeyCap(
+                        modifier = Modifier
+                            .weight(1.5f)
+                            .fillMaxHeight(),
+                        label = if (shiftState == 2) "⇪" else "⇧",
+                        fontSizeSp = 17f,
+                        backgroundColor = if (shiftState > 0) palette.keyPrimaryAccent else palette.keyActionSurface,
+                        textColor = if (shiftState > 0) palette.keyPrimaryOnAccent else palette.textPrimary,
+                        insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
+                        onTap = {
+                            val now = System.currentTimeMillis()
+                            shiftState = when {
+                                shiftState == 2 -> 0
+                                now - lastShiftTapMs < 350L -> 2
+                                shiftState == 1 -> 0
+                                else -> 1
+                            }
+                            lastShiftTapMs = now
+                        },
+                    )
+                }
+                if (rowIdx == 1) Spacer(modifier = Modifier.weight(0.5f))
+                letters.forEach { ch ->
+                    ActionKeyCap(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        label = letterKey(ch),
+                        fontSizeSp = 17f,
+                        backgroundColor = palette.keySurface,
+                        textColor = palette.textPrimary,
+                        insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
+                        onTap = {
+                            onSymbol(letterKey(ch))
+                            if (shiftState == 1) shiftState = 0
+                        },
+                    )
+                }
+                if (rowIdx == 1) Spacer(modifier = Modifier.weight(0.5f))
+                if (rowIdx == 2) {
+                    BackspaceActionKeyCap(
+                        modifier = Modifier
+                            .weight(1.5f)
+                            .fillMaxHeight(),
+                        insetFraction = insetFraction,
+                        disabled = false,
+                        onTouchDownHaptic = triggerHaptic,
+                        onTap = onBackspace,
+                        onSwipeLeftOrLongPress = onBackspaceSwipeClear,
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.6f)
+                    .fillMaxHeight(),
+                label = "注音",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.keyPrimaryAccent,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onSwitchToZhuyin,
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.2f)
+                    .fillMaxHeight(),
+                label = "123",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onSwitchToNumber,
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                label = ",",
+                fontSizeSp = 17f,
+                backgroundColor = palette.keySurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onSymbol(",") },
+            )
+            SpaceCursorKeyCap(
+                modifier = Modifier
+                    .weight(4f)
+                    .fillMaxHeight(),
+                label = "space",
+                insetFraction = insetFraction,
+                allowCursorDrag = false,
+                onTouchDownHaptic = triggerHaptic,
+                onCursorDragStateChange = {},
+                onCursorMove = {},
+                onTap = { onSymbol(" ") },
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                label = ".",
+                fontSizeSp = 17f,
+                backgroundColor = palette.keySurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onSymbol(".") },
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1.6f)
+                    .fillMaxHeight(),
+                label = "↵",
+                fontSizeSp = 18f,
+                backgroundColor = palette.keyPrimaryAccent,
+                textColor = palette.keyPrimaryOnAccent,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onEnter,
+            )
+        }
+    }
+}
+
+private val EMOJI_LIST = listOf(
+    "😀", "😂", "🤣", "😊", "😍", "😘", "😎", "🤔", "😴", "😭",
+    "😡", "🥺", "😱", "🤯", "🥳", "😇", "🙏", "👍", "👎", "👏",
+    "💪", "🔥", "❤️", "💔", "✨", "🎉", "🎂", "🌸", "🍈", "🍉",
+    "☀️", "🌧️", "⭐", "🌙", "💰", "🧧", "🚗", "🏠", "📱", "💻",
+    "✅", "❌", "⚠️", "❓", "❗", "💯", "🆗", "🙂", "😅", "🤝",
+)
+
+/**
+ * Emoji panel: tap to commit, same grid height as zhuyin (no resize jump).
+ * Pure Unicode text commit, nothing is learned from emoji picks beyond the
+ * transparent input history the user opted into.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EmojiPadGrid(
+    modifier: Modifier,
+    insetFraction: Float,
+    triggerHaptic: () -> Unit,
+    onSymbol: (String) -> Unit,
+    onBackspace: () -> Unit,
+    onSwitchToZhuyin: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            EMOJI_LIST.forEach { emoji ->
+                Box(
+                    modifier = Modifier
+                        .width(52.dp)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.keySurface)
+                        .clickable {
+                            triggerHaptic()
+                            onSymbol(emoji)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = emoji, fontSize = 24.sp, maxLines = 1)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                label = "注音",
+                fontSizeSp = 15f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.keyPrimaryAccent,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onSwitchToZhuyin,
+            )
+            ActionKeyCap(
+                modifier = Modifier
+                    .weight(2f)
+                    .fillMaxHeight(),
+                label = "空白",
+                fontSizeSp = 15f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onSymbol(" ") },
+            )
+            BackspaceActionKeyCap(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                insetFraction = insetFraction,
+                disabled = false,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = onBackspace,
+                onSwipeLeftOrLongPress = onBackspace,
+            )
+        }
+    }
+}
+
+/**
+ * Clipboard + input-history panel.
+ * - Clipboard tab reads the system clipboard only while this panel is open
+ *   (IME is foreground then); tap to paste, button to clear the clipboard.
+ * - History tab shows the transparent on-device input history (newest first);
+ *   tap to paste again, 複製 to copy, 清除全部 wipes it. Private fields are
+ *   never recorded, and the panel says so instead of showing history there.
+ */
+@Composable
+private fun ClipboardHistoryPanel(
+    modifier: Modifier,
+    isPrivateMode: Boolean,
+    historyEnabled: Boolean,
+    clipboardTextProvider: () -> String?,
+    historyProvider: () -> List<String>,
+    triggerHaptic: () -> Unit,
+    onPasteText: (String) -> Unit,
+    onCopyToClipboard: (String) -> Unit,
+    onClearClipboard: () -> Unit,
+    onClearHistory: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    var tab by remember { mutableIntStateOf(0) } // 0 clipboard, 1 history
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val clipboardText = remember(refreshTick, tab) {
+        if (tab == 0) clipboardTextProvider() else null
+    }
+    val history = remember(refreshTick, tab) {
+        if (tab == 1) historyProvider() else emptyList()
+    }
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(0 to "剪貼簿", 1 to "輸入歷史").forEach { (id, label) ->
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (tab == id) palette.keyPrimaryAccent else palette.keyActionSurface)
+                        .clickable {
+                            triggerHaptic()
+                            tab = id
+                            refreshTick++
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (tab == id) palette.keyPrimaryOnAccent else palette.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = "重新整理",
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clickable {
+                        triggerHaptic()
+                        refreshTick++
+                    }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+            Text(
+                text = "關閉",
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clickable(onClick = onClose)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+
+        if (tab == 0) {
+            if (clipboardText.isNullOrEmpty()) {
+                Text(
+                    text = "剪貼簿目前是空的。在其他 App 複製文字後，回來這裡就能貼上。",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    HistoryRow(
+                        text = clipboardText,
+                        actionLabel = "貼上",
+                        triggerHaptic = triggerHaptic,
+                        onTap = { onPasteText(clipboardText) },
+                        onAction = { onPasteText(clipboardText) },
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PanelActionButton("清除剪貼簿") {
+                        triggerHaptic()
+                        onClearClipboard()
+                        refreshTick++
+                    }
+                }
+            }
+        } else {
+            when {
+                isPrivateMode -> Text(
+                    text = "目前是密碼／無痕欄位，不紀錄也不顯示輸入歷史。",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                !historyEnabled -> Text(
+                    text = "輸入歷史已在設定關閉。開啟後會紀錄最近 100 段上字內容，只存在本機、可隨時清除。",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                history.isEmpty() -> Text(
+                    text = "還沒有紀錄。打字上字後會出現在這裡（最近 100 段，只存本機）。",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        itemsIndexed(history, key = { idx, text -> "${idx}_$text" }) { _, text ->
+                            HistoryRow(
+                                text = text,
+                                actionLabel = "複製",
+                                triggerHaptic = triggerHaptic,
+                                onTap = { onPasteText(text) },
+                                onAction = {
+                                    onCopyToClipboard(text)
+                                    refreshTick++
+                                },
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PanelActionButton("清除全部歷史") {
+                            triggerHaptic()
+                            onClearHistory()
+                            refreshTick++
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PanelActionButton(label: String, onClick: () -> Unit) {
+    val palette = LocalKeyboardPalette.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(palette.keyActionSurface)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Text(text = label, color = palette.textPrimary, fontSize = 13.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun HistoryRow(
+    text: String,
+    actionLabel: String,
+    triggerHaptic: () -> Unit,
+    onTap: () -> Unit,
+    onAction: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.keySurface)
+            .clickable {
+                triggerHaptic()
+                onTap()
+            }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = actionLabel,
+            color = palette.keyPrimaryAccent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clickable {
+                    triggerHaptic()
+                    onAction()
+                }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }

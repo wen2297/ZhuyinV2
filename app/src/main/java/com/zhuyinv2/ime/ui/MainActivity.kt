@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -57,6 +58,7 @@ import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.ThemeMode
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import com.zhuyinv2.ime.service.CrashLogStore
+import com.zhuyinv2.ime.service.InputHistoryStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -100,6 +102,12 @@ class MainActivity : ComponentActivity() {
             var crashLogText by remember {
                 mutableStateOf(CrashLogStore.readLatest(this@MainActivity))
             }
+            var historyCount by remember {
+                mutableIntStateOf(
+                    InputHistoryStore(File(filesDir, InputHistoryStore.FILE_NAME))
+                        .apply { load() }.size()
+                )
+            }
 
             val exportLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -136,6 +144,8 @@ class MainActivity : ComponentActivity() {
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         latencyDiagnosticsEnabled = settings.latencyDiagnosticsEnabled,
+                        inputHistoryEnabled = settings.inputHistoryEnabled,
+                        historyCount = historyCount,
                         calibrationSamples = calibrationSamples,
                         crashLogText = crashLogText,
                         statusMessage = statusMessage,
@@ -154,6 +164,19 @@ class MainActivity : ComponentActivity() {
                         onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
                         onToggleHaptic = { preferences.setHapticEnabled(it) },
                         onToggleLatencyDiagnostics = { preferences.setLatencyDiagnosticsEnabled(it) },
+                        onToggleInputHistory = { preferences.setInputHistoryEnabled(it) },
+                        onClearInputHistory = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    InputHistoryStore(
+                                        File(filesDir, InputHistoryStore.FILE_NAME)
+                                    ).clear()
+                                }
+                                preferences.bumpMaintenanceRevision()
+                                historyCount = 0
+                                statusMessage = "已清除輸入歷史"
+                            }
+                        },
                         onCopyLatencyReport = {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(
@@ -264,6 +287,8 @@ private fun SettingsScreen(
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
     latencyDiagnosticsEnabled: Boolean,
+    inputHistoryEnabled: Boolean,
+    historyCount: Int,
     calibrationSamples: Int,
     crashLogText: String?,
     statusMessage: String?,
@@ -277,6 +302,8 @@ private fun SettingsScreen(
     onChangeExtraBottom: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
     onToggleLatencyDiagnostics: (Boolean) -> Unit,
+    onToggleInputHistory: (Boolean) -> Unit,
+    onClearInputHistory: () -> Unit,
     onCopyLatencyReport: () -> Unit,
     onResetTouchCalibration: () -> Unit,
     onExportPersonalLexicon: () -> Unit,
@@ -290,6 +317,7 @@ private fun SettingsScreen(
     var benchmarkResult by remember { mutableStateOf<LatencyBenchmarkResult?>(null) }
     var benchmarkRunning by remember { mutableStateOf(false) }
     var latencyRefreshTick by remember { mutableIntStateOf(0) }
+    var advancedExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -557,6 +585,44 @@ private fun SettingsScreen(
             }
         }
 
+        // 5b. Input history (user-requested, transparent, on-device only)
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "輸入歷史",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "紀錄最近 ${InputHistoryStore.MAX_ENTRIES} 段上字內容，只存在本機、不上傳、不備份。" +
+                                "密碼／無痕欄位絕不紀錄。鍵盤工具列「剪貼」可查看、貼上或清除。目前 $historyCount 段。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = inputHistoryEnabled,
+                        onCheckedChange = onToggleInputHistory,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClearInputHistory,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("清除全部輸入歷史")
+                }
+            }
+        }
+
         // 6. Theme Switcher
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -639,7 +705,36 @@ private fun SettingsScreen(
         }
 
 
-        // 7b. Latency diagnostics (durations only, in-memory, ported from v1)
+        // 7b. Advanced & diagnostics (collapsed by default)
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { advancedExpanded = !advancedExpanded }
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "進階與診斷",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "延遲診斷與本機閃退紀錄，平常不用打開。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = if (advancedExpanded) "⌃" else "⌄",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (advancedExpanded) {
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -746,6 +841,7 @@ private fun SettingsScreen(
             }
         }
 
+        }
         Spacer(modifier = Modifier.height(12.dp))
     }
 }

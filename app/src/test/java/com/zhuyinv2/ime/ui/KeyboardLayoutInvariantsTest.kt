@@ -30,6 +30,21 @@ class KeyboardLayoutInvariantsTest {
     }
 
     @Test
+    fun `four symbol keys fit without clipping at 360dp and 400dp`() {
+        // Regression: right action column + 50dp sidebar squeezed 4-symbol keys
+        // (e.g. ㄓㄗㄢㄦ) so the last symbol was clipped in screenshots.
+        for (screen in listOf(360f, 393f, 400f, 412f)) {
+            val keyWidth = KeyboardLayoutInvariants.zhuyinKeyWidthDp(screen)
+            assertTrue(
+                "screen=$screen key=$keyWidth row=${KeyboardLayoutInvariants.symbolRowWidthDp(4)}",
+                KeyboardLayoutInvariants.symbolRowWidthDp(4) <= keyWidth,
+            )
+            assertTrue(KeyboardLayoutInvariants.symbolRowWidthDp(5) <= keyWidth)
+            assertTrue(KeyboardLayoutInvariants.symbolRowWidthDp(3) <= keyWidth)
+        }
+    }
+
+    @Test
     fun `top strip height is constant with and without candidates`() {
         assertEquals(
             KeyboardLayoutInvariants.topStripHeightDp(hasCandidates = false),
