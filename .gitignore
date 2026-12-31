@@ -1,0 +1,39 @@
+# Keystores and secrets (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+keystore.properties
+local.properties
+
+# Android / Gradle
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Rust / Cargo
+rust_core/target/
+**/*.rs.bk
+*.pdb
+
+# Compiled native libraries (built in CI / locally; keep repo clean)
+app/src/main/jniLibs/
+
+# Temporary downloaded upstream data (reproducible via scripts/build_lexicon.py)
+scripts/.cache/
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

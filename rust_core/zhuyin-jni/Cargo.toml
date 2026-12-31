@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "zhuyin-jni"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Thin panic-safe JNI bridge for ZhuyinV2 (UTF-8 direct conversion, zero ModifiedUTF8)"
+
+[lib]
+name = "zhuyin_v2_core"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+zhuyin-core = { path = "../zhuyin-core" }
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

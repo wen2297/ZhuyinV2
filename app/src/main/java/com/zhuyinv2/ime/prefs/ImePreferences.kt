@@ -1,0 +1,80 @@
+package com.zhuyinv2.ime.prefs
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.compose.runtime.Immutable
+import com.zhuyinv2.ime.bridge.KeyboardLayout
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+enum class ThemeMode(val id: Int, val label: String) {
+    SYSTEM(0, "跟隨系統"),
+    LIGHT(1, "淺色"),
+    DARK_AMOLED(2, "深色 AMOLED");
+
+    companion object {
+        fun fromId(id: Int): ThemeMode = entries.firstOrNull { it.id == id } ?: SYSTEM
+    }
+}
+
+@Immutable
+data class ImeSettings(
+    val layout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
+    /** Invisible hitbox inset percentage on each edge (0..20, default 5). */
+    val hitboxInsetPercent: Int = 5,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+)
+
+class ImePreferences(context: Context) {
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(readSettings())
+    val settings: StateFlow<ImeSettings> = _settings.asStateFlow()
+
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        _settings.value = readSettings()
+    }
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    private fun readSettings(): ImeSettings = ImeSettings(
+        layout = KeyboardLayout.fromId(prefs.getInt(KEY_LAYOUT, KeyboardLayout.DAQIAN_11.id)),
+        hitboxInsetPercent = prefs.getInt(KEY_HITBOX_INSET, 5).coerceIn(0, 20),
+        themeMode = ThemeMode.fromId(prefs.getInt(KEY_THEME, ThemeMode.SYSTEM.id)),
+    )
+
+    fun refresh() {
+        _settings.value = readSettings()
+    }
+
+    fun setLayout(layout: KeyboardLayout) {
+        prefs.edit().putInt(KEY_LAYOUT, layout.id).apply()
+        _settings.value = _settings.value.copy(layout = layout)
+    }
+
+    fun setHitboxInsetPercent(percent: Int) {
+        val clamped = percent.coerceIn(0, 20)
+        prefs.edit().putInt(KEY_HITBOX_INSET, clamped).apply()
+        _settings.value = _settings.value.copy(hitboxInsetPercent = clamped)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.edit().putInt(KEY_THEME, mode.id).apply()
+        _settings.value = _settings.value.copy(themeMode = mode)
+    }
+
+    fun release() {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    companion object {
+        private const val PREFS_NAME = "zhuyin_v2_prefs"
+        private const val KEY_LAYOUT = "layout_id"
+        private const val KEY_HITBOX_INSET = "hitbox_inset_pct"
+        private const val KEY_THEME = "theme_mode"
+    }
+}

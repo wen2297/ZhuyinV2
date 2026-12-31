@@ -1,0 +1,14 @@
+[package]
+name = "zhuyin-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust core decoding engine for ZhuyinV2 (412 phonology, 3 nine-grid layouts, mmap trie, memoized DAG-DP)"
+
+[lib]
+name = "zhuyin_core"
+path = "src/lib.rs"
+
+[dependencies]
+# Intentionally zero external crate dependencies for pure-Rust portability,
+# minimal binary footprint, and fast hermetic `cargo test`.

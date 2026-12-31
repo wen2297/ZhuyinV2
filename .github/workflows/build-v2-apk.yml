@@ -1,0 +1,157 @@
+name: Build & Release ZhuyinV2 APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust_core -> target
+            rust_core/zhuyin-jni -> target
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Ensure Android NDK 27 LTS
+        shell: bash
+        run: |
+          NDK_VER="27.2.12479018"
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VER" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
+
+      - name: Build static McBopomofo mmap lexicon
+        run: |
+          python3 scripts/build_lexicon.py
+          ls -lh app/src/main/assets/zhuyin_v2_lexicon.bin
+
+      - name: Run Rust unit tests and latency benchmark
+        run: |
+          cargo test --manifest-path rust_core/Cargo.toml -- --nocapture
+          cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark -- --nocapture
+
+      - name: Build arm64-v8a native library (libzhuyin_v2_core.so)
+        working-directory: rust_core/zhuyin-jni
+        run: |
+          cargo ndk -t arm64-v8a -o ../../app/src/main/jniLibs build --release
+          ls -lh ../../app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so
+          readelf -l ../../app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | grep -E "LOAD|Align" || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare ephemeral CI release signing key (never committed)
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS_SECRET: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          KS_PATH="/tmp/zhuyinv2-ci-release.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            echo "RELEASE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASS_SECRET" >> "$GITHUB_ENV"
+          else
+            RAND_PASS="$(openssl rand -hex 16)"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias zhuyinv2 \
+              -storepass "$RAND_PASS" \
+              -keypass "$RAND_PASS" \
+              -dname "CN=ZhuyinV2 CI, OU=IME, O=ZhuyinV2, L=Taipei, C=TW"
+            echo "RELEASE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=zhuyinv2" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Android unit tests, Lint, and assembleRelease (R8 enabled)
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+
+      - name: Stage APK and verify Zero-Internet Privacy Redline
+        run: |
+          mkdir -p dist
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK_SRC" dist/ZhuyinV2-release.apk
+          ls -lh dist/ZhuyinV2-release.apk
+
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          echo "=== APK Permissions ==="
+          PERMS=$("$AAPT2" dump permissions dist/ZhuyinV2-release.apk)
+          echo "$PERMS"
+          if echo "$PERMS" | grep -qE "android\.permission\.(INTERNET|ACCESS_NETWORK_STATE)"; then
+            echo "ERROR: Forbidden network permission detected in release APK!"
+            exit 1
+          fi
+
+          echo "=== APK Package & Label ==="
+          BADGING=$("$AAPT2" dump badging dist/ZhuyinV2-release.apk)
+          echo "$BADGING" | grep -E "^(package:|application-label|native-code:)"
+          echo "$BADGING" | grep -q "name='com.zhuyinv2.ime'"
+          echo "$BADGING" | grep -q "arm64-v8a"
+
+      - name: Publish ZhuyinV2-release.apk to latest Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_SIZE=$(du -h dist/ZhuyinV2-release.apk | cut -f1)
+          APK_SHA256=$(sha256sum dist/ZhuyinV2-release.apk | awk '{print $1}')
+          LEX_SIZE=$(du -h app/src/main/assets/zhuyin_v2_lexicon.bin | cut -f1)
+          SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
+
+          NOTES=$(cat <<EOF
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 1 MVP
+
+          - **Package**: \`com.zhuyinv2.ime\`（可與舊版 \`com.zhuyin9grid.ime\` 並存安裝）
+          - **ABI**: \`arm64-v8a\`（含 16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
+          - **Zero-Internet Verified**: \`aapt2 dump permissions\` 通過，無 \`INTERNET\` 權限
+          - **APK Size**: ${APK_SIZE}
+          - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
+          - **Static mmap Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}
+          - **SHA-256**: \`${APK_SHA256}\`
+          - **Commit**: \`${GITHUB_SHA}\`
+          EOF
+          )
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/ZhuyinV2-release.apk --clobber
+            gh release edit latest --title "ZhuyinV2 Latest (MVP)" --notes "$NOTES"
+          else
+            gh release create latest dist/ZhuyinV2-release.apk \
+              --title "ZhuyinV2 Latest (MVP)" \
+              --notes "$NOTES" \
+              --latest
+          fi
