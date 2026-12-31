@@ -100,7 +100,7 @@ internal object KeyboardLayoutInvariants {
     }
 
     fun symbolFontSizeSp(symbolCount: Int): Float = when {
-        symbolCount >= 5 -> 14.5f
+        symbolCount >= 5 -> 13f
         symbolCount == 4 -> 16.5f
         else -> 19f
     }
