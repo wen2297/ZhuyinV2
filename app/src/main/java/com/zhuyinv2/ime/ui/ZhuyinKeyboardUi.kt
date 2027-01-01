@@ -1728,7 +1728,10 @@ private fun SingleLineComposingBar(
         ) {
             if (segments.isNotEmpty()) {
                 segments.forEach { seg ->
-                    val isFocused = focusStart == seg.startToken && focusEnd == seg.endToken
+                    val isFocused = focusStart >= 0 &&
+                        seg.startToken < focusEnd && seg.endToken > focusStart ||
+                        (focusStart >= 0 && focusEnd == focusStart &&
+                            seg.startToken == focusStart)
                     val chipBg = when {
                         isFocused -> palette.keyPrimaryAccent.copy(alpha = 0.18f)
                         seg.locked -> palette.keyActionSurface
@@ -1911,7 +1914,29 @@ private fun CandidateStrip(
             .background(palette.stripBackground),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && isFocusEditing) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable(onClick = onExitFocusEdit)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "改音✕",
+                    color = palette.keyPrimaryAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(0.75.dp)
+                    .height(20.dp)
+                    .background(palette.hairlineDivider)
+            )
+            Spacer(modifier = Modifier.weight(1f))
+        } else if (candidates.isEmpty()) {
             // Idle toolbar: one-tap 九宮格 ⇄ 41 鍵 toggle + 123 + 符 + quick punctuation
             Box(
                 modifier = Modifier

@@ -307,10 +307,14 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onCommitPrimaryOrSpace = {
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
-                            if (current.tokenCount > 0 && top != null) {
-                                commitController.onCandidateSelected(top)
-                            } else {
-                                commitDirectRaw(" ")
+                            when {
+                                current.tokenCount > 0 && top != null ->
+                                    commitController.onCandidateSelected(top)
+                                // Composing but nothing decodable yet (e.g.
+                                // mid-retype): space must not leak into the
+                                // editor or auto-commit the raw reading.
+                                current.tokenCount > 0 -> Unit
+                                else -> commitDirectRaw(" ")
                             }
                         },
                         onCursorMove = { delta ->
@@ -324,6 +328,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             val top = current.candidates.firstOrNull()
                             if (current.tokenCount > 0 && top != null) {
                                 commitController.onCandidateSelected(top)
+                            } else if (current.tokenCount > 0) {
+                                // No candidate (mid-retype): Enter commits
+                                // the composing preview as-is, explicitly.
+                                commitController.onCommitComposingAsIs()
                             } else {
                                 SafeInputConnection.performEnterOrAction(
                                     currentInputConnection,

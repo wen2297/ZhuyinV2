@@ -79,7 +79,7 @@ class CandidateCommitControllerTest {
     }
 
     @Test
-    fun tappingSecondPrefixCandidateCommitsPrefixAndAdvancesRemainingTokens() = runTest {
+    fun tappingSecondPrefixCandidateLocksSegmentWithoutCommitting() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val fake = FakeDecoderBackend()
         val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
@@ -92,20 +92,20 @@ class CandidateCommitControllerTest {
         assertEquals("台", secondCand.text)
         assertEquals(2, secondCand.consumedTokens)
 
-        // Short-tap 2nd candidate (prefix): immediately commits "台", then updates composing to remaining 4 tokens
+        // Batch 3: short-tap a partial candidate locks that segment inside
+        // the composing buffer; nothing reaches the editor yet and the
+        // unlocked remainder keeps decoding.
         controller.onCandidateSelected(secondCand)
-        assertEquals(listOf("台"), sink.committedTexts)
-
         advanceUntilIdle()
-        assertEquals(4, coordinator.snapshot.value.tokenCount)
-        assertEquals("rem-4", sink.composingUpdates.last())
-        assertEquals(listOf("台:2"), fake.committedLog)
+        assertTrue(sink.committedTexts.isEmpty())
+        assertTrue(fake.committedLog.isEmpty())
+        assertEquals(listOf("0..2:台"), fake.lockedSpans)
 
         coordinator.close()
     }
 
     @Test
-    fun tappingExpandedSingleCharCandidateCommitsAndAdvancesState() = runTest {
+    fun tappingExpandedSingleCharCandidateLocksSegment() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val fake = FakeDecoderBackend()
         val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
@@ -123,12 +123,10 @@ class CandidateCommitControllerTest {
             isFullSentence = false,
         )
         controller.onCandidateSelected(expandedSingle)
-        assertEquals(listOf("優"), sink.committedTexts)
-
         advanceUntilIdle()
-        assertEquals(2, coordinator.snapshot.value.tokenCount)
-        assertEquals("rem-2", sink.composingUpdates.last())
-        assertEquals(listOf("優:2"), fake.committedLog)
+        assertTrue(sink.committedTexts.isEmpty())
+        assertTrue(fake.committedLog.isEmpty())
+        assertEquals(listOf("0..2:優"), fake.lockedSpans)
 
         coordinator.close()
     }
@@ -219,6 +217,90 @@ class CandidateCommitControllerTest {
         assertEquals(listOf("南", "區", "台", "北"), sink.committedTexts)
         assertEquals(0, coordinator.snapshot.value.tokenCount)
         assertTrue(coordinator.keycapVisualState.value.headSyllables.isEmpty())
+
+        coordinator.close()
+    }
+
+    @Test
+    fun segmentCandidateAfterLockLocksItsOwnSpan() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+        val sink = RecordingEditorSink()
+        val controller = CandidateCommitController(coordinator, sink)
+
+        repeat(14) { coordinator.pushFuzzyKey('4') }
+        advanceUntilIdle()
+        assertEquals(14, coordinator.snapshot.value.tokenCount)
+
+        // Segment candidate for the first unlocked segment [8, 14).
+        val segCand = CandidateItem(
+            text = "晚上",
+            reading = "ㄨㄢˇ ㄕㄤˋ",
+            consumedTokens = 6,
+            isFullSentence = false,
+            startToken = 8,
+        )
+        controller.onCandidateSelected(segCand)
+        advanceUntilIdle()
+        assertTrue(sink.committedTexts.isEmpty())
+        assertEquals(listOf("8..14:晚上"), fake.lockedSpans)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun punctuationCommitsFullSentencePlusSymbol() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+        val sink = RecordingEditorSink()
+        val controller = CandidateCommitController(coordinator, sink)
+
+        repeat(6) { coordinator.pushFuzzyKey('4') }
+        advanceUntilIdle()
+        controller.onCommitPrimaryAndRawSymbol("。")
+        advanceUntilIdle()
+        assertEquals(listOf("台北車站。"), sink.committedTexts)
+        assertEquals(listOf("台北車站:6"), fake.committedLog)
+        assertEquals(0, coordinator.snapshot.value.tokenCount)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun joinedSegmentTextUsesFocusTopCandidate() {
+        val snap = DecodeSnapshot(
+            tokenCount = 14,
+            composingReading = "ㄐㄧㄣㄊㄧㄢㄨㄢˇㄕㄤˋ",
+            segments = listOf(
+                ComposingSegment("今天", "ㄐㄧㄣ ㄊㄧㄢ", 0, 8, locked = true),
+                ComposingSegment("晚上", "ㄨㄢˇ ㄕㄤˋ", 8, 14, locked = false),
+            ),
+            focusStart = 8,
+            focusEnd = 14,
+            candidates = listOf(
+                CandidateItem("明天", "ㄇㄧㄥˊ ㄊㄧㄢ", 6, false, startToken = 8),
+            ),
+        )
+        assertEquals("今天明天", CandidateCommitController.joinedSegmentText(snap))
+    }
+
+    @Test
+    fun commitComposingAsIsCommitsPreviewAndClears() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+        val sink = RecordingEditorSink()
+        val controller = CandidateCommitController(coordinator, sink)
+
+        coordinator.pushFuzzyKey('4')
+        advanceUntilIdle()
+        val preview = CandidateCommitController.previewForSnapshot(coordinator.snapshot.value)
+        controller.onCommitComposingAsIs()
+        advanceUntilIdle()
+        assertEquals(listOf(preview), sink.committedTexts)
+        assertEquals(0, coordinator.snapshot.value.tokenCount)
 
         coordinator.close()
     }

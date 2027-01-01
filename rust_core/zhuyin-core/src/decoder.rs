@@ -236,6 +236,10 @@ pub struct ComposingSegment {
 pub struct Candidate {
     pub text: String,
     pub reading: String,
+    /// Token index where this candidate's span starts. 0 for full-sentence
+    /// and head candidates; > 0 for the first-unlocked-segment candidates
+    /// offered after earlier segments were locked (batch 3 segment lock).
+    pub start_token: usize,
     pub consumed_tokens: usize,
     pub score: i32,
     pub is_full_sentence: bool,
@@ -335,6 +339,7 @@ struct BeamNode {
 #[derive(Clone, Copy)]
 struct HeadCandidate<'a> {
     text: &'a str,
+    start_token: usize,
     syl_ids: [u16; MAX_PHRASE_SYLLABLES],
     syl_len: u8,
     tones_packed: u32,
@@ -350,9 +355,10 @@ impl HeadCandidate<'_> {
                 &self.syl_ids[..self.syl_len as usize],
                 self.tones_packed,
             ),
+            start_token: self.start_token,
             consumed_tokens: self.consumed_tokens,
             score: self.score,
-            is_full_sentence: self.consumed_tokens == total_tokens,
+            is_full_sentence: self.start_token == 0 && self.consumed_tokens == total_tokens,
             is_correction: false,
         }
     }
@@ -421,6 +427,11 @@ pub struct DecoderEngine {
     locks: Vec<SessionLock>,
     /// Active on-spot edit focus span `[start, end)`.
     focus_span: Option<(usize, usize)>,
+    /// Batch 3 in-place retype: while `Some(cursor)`, keystrokes insert at
+    /// `cursor` inside the focused segment instead of appending at the end,
+    /// and `focus_span == (segment_start, cursor)`. Other segments and
+    /// locks shift but are never rewritten.
+    focus_retype_cursor: Option<usize>,
     /// Privacy flag: disables personal learning, forgetting, and context in password/no-learn fields.
     private_mode: bool,
     personal: PersonalLexicon,
@@ -455,6 +466,7 @@ impl DecoderEngine {
             head_syllable_lock: None,
             locks: Vec::new(),
             focus_span: None,
+            focus_retype_cursor: None,
             private_mode: false,
             personal: PersonalLexicon::new(),
             last_committed_word: None,
@@ -521,6 +533,7 @@ impl DecoderEngine {
             self.locks.clear();
             self.head_syllable_lock = None;
             self.focus_span = None;
+            self.focus_retype_cursor = None;
             self.rebuild_all_dp();
         }
     }
@@ -638,6 +651,7 @@ impl DecoderEngine {
             return false;
         }
         self.focus_span = None;
+        self.focus_retype_cursor = None;
         self.rebuild_all_dp();
         true
     }
@@ -650,6 +664,7 @@ impl DecoderEngine {
     }
 
     pub fn set_focus_span(&mut self, start_token: usize, end_token: usize) -> bool {
+        self.focus_retype_cursor = None;
         if start_token < end_token && end_token <= self.tokens.len() {
             self.focus_span = Some((start_token, end_token));
             true
@@ -661,6 +676,157 @@ impl DecoderEngine {
 
     pub fn clear_focus_span(&mut self) {
         self.focus_span = None;
+        self.focus_retype_cursor = None;
+    }
+
+    /// True while the user is retyping the focused segment in place.
+    pub fn is_focus_retyping(&self) -> bool {
+        self.focus_retype_cursor.is_some()
+    }
+
+    /// Shift locks starting at/after `from` by `delta` (retype insert/delete).
+    fn shift_locks_from(&mut self, from: usize, delta: isize) {
+        for lock in &mut self.locks {
+            if lock.start_token >= from {
+                lock.start_token = (lock.start_token as isize + delta).max(0) as usize;
+                lock.end_token = (lock.end_token as isize + delta).max(0) as usize;
+            }
+        }
+    }
+
+    /// Insert one token at the focus-retype cursor. The first keystroke
+    /// after tapping a segment replaces that segment's tokens wholesale;
+    /// later keystrokes insert at the cursor. Locks overlapping the old
+    /// segment are dropped (it is being rewritten); locks after it shift.
+    /// Full DP rebuild: retype is a deliberate edit, not the typing hot
+    /// path, and correctness of shifted spans beats incremental patching.
+    fn focus_retype_insert(&mut self, tok: InputToken) -> bool {
+        let Some((fs, fe)) = self.focus_span else {
+            return false;
+        };
+        self.head_syllable_lock = None;
+        match self.focus_retype_cursor {
+            None => {
+                if self.tokens.len() - (fe - fs) + 1 > MAX_COMPOSING_TOKENS {
+                    return false;
+                }
+                self.locks
+                    .retain(|l| l.end_token <= fs || l.start_token >= fe);
+                let delta = 1isize - (fe - fs) as isize;
+                self.shift_locks_from(fe, delta);
+                self.tokens.splice(fs..fe, [tok]);
+                self.focus_retype_cursor = Some(fs + 1);
+                self.focus_span = Some((fs, fs + 1));
+            }
+            Some(cursor) => {
+                if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+                    return false;
+                }
+                self.shift_locks_from(cursor, 1);
+                self.tokens.insert(cursor, tok);
+                self.focus_retype_cursor = Some(cursor + 1);
+                self.focus_span = Some((fs, cursor + 1));
+            }
+        }
+        self.rebuild_all_dp();
+        true
+    }
+
+    /// Tone key during focus edit. Not retyping yet: retone the focused
+    /// segment in place (replace its trailing tone token, or append one at
+    /// its end) without touching other segments. Retyping: tone applies to
+    /// the syllable just typed at the cursor.
+    fn focus_apply_tone(&mut self, tone: u8) -> bool {
+        let Some((fs, fe)) = self.focus_span else {
+            return false;
+        };
+        self.head_syllable_lock = None;
+        match self.focus_retype_cursor {
+            None => {
+                if fe > fs && matches!(self.tokens.get(fe - 1), Some(InputToken::Tone(_))) {
+                    self.tokens[fe - 1] = InputToken::Tone(tone);
+                } else {
+                    if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+                        return false;
+                    }
+                    self.shift_locks_from(fe, 1);
+                    self.tokens.insert(fe, InputToken::Tone(tone));
+                    self.focus_span = Some((fs, fe + 1));
+                }
+                // A lock on exactly this span no longer matches its reading.
+                self.locks
+                    .retain(|l| !(l.start_token == fs && l.end_token >= fe));
+            }
+            Some(cursor) => {
+                if cursor == fs {
+                    return false;
+                }
+                if matches!(self.tokens.get(cursor - 1), Some(InputToken::Tone(_))) {
+                    self.tokens[cursor - 1] = InputToken::Tone(tone);
+                } else {
+                    if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+                        return false;
+                    }
+                    self.shift_locks_from(cursor, 1);
+                    self.tokens.insert(cursor, InputToken::Tone(tone));
+                    self.focus_retype_cursor = Some(cursor + 1);
+                    self.focus_span = Some((fs, cursor + 1));
+                }
+            }
+        }
+        self.rebuild_all_dp();
+        true
+    }
+
+    /// Backspace during focus edit: deletes inside the focused segment
+    /// first (entering retype mode), then keeps deleting backward across
+    /// the segment boundary so hold-to-delete never stalls or jumps to
+    /// the buffer end. Tokens after the cursor are never touched until
+    /// everything before them is gone.
+    fn focus_backspace(&mut self) -> bool {
+        let Some((fs, fe)) = self.focus_span else {
+            return false;
+        };
+        self.head_syllable_lock = None;
+        match self.focus_retype_cursor {
+            None => {
+                if fe == 0 {
+                    self.clear_focus_span();
+                    return false;
+                }
+                // Delete the focused segment's last token, enter retype.
+                self.locks
+                    .retain(|l| l.end_token <= fs || l.start_token >= fe);
+                self.shift_locks_from(fe, -1);
+                self.tokens.remove(fe - 1);
+                let cursor = fe - 1;
+                self.focus_retype_cursor = Some(cursor);
+                self.focus_span = Some((fs.min(cursor), cursor));
+            }
+            Some(cursor) => {
+                if cursor == 0 {
+                    self.clear_focus_span();
+                    return false;
+                }
+                self.tokens.remove(cursor - 1);
+                // Locks entirely after the deletion shift left; a lock
+                // straddling it is dropped (its reading changed).
+                self.locks.retain(|l| {
+                    l.end_token <= cursor - 1 || l.start_token >= cursor
+                });
+                self.shift_locks_from(cursor, -1);
+                let new_cursor = cursor - 1;
+                let new_fs = fs.min(new_cursor);
+                self.focus_retype_cursor = Some(new_cursor);
+                self.focus_span = Some((new_fs, new_cursor));
+            }
+        }
+        if self.tokens.is_empty() {
+            self.clear();
+            return true;
+        }
+        self.rebuild_all_dp();
+        true
     }
 
     pub fn lock_span(
@@ -683,6 +849,7 @@ impl DecoderEngine {
         });
         self.locks.sort_unstable_by_key(|l| l.start_token);
         self.focus_span = None;
+        self.focus_retype_cursor = None;
         self.rebuild_all_dp();
         true
     }
@@ -692,6 +859,7 @@ impl DecoderEngine {
         self.locks.clear();
         self.head_syllable_lock = None;
         self.focus_span = None;
+        self.focus_retype_cursor = None;
         self.reset_memo_tables();
     }
 
@@ -700,14 +868,19 @@ impl DecoderEngine {
     }
 
     pub fn push_fuzzy_key(&mut self, key_byte: u8) -> bool {
-        if self.tokens.len() >= MAX_COMPOSING_TOKENS || self.layout.id.is_41_key() {
+        if self.layout.id.is_41_key() {
             return false;
         }
         let k = key_byte.to_ascii_lowercase();
         if self.layout.symbols_for_key(k) == 0 {
             return false;
         }
-        self.focus_span = None;
+        if self.focus_span.is_some() {
+            return self.focus_retype_insert(InputToken::FuzzyKey(k));
+        }
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+            return false;
+        }
         self.push_token_nine_grid(InputToken::FuzzyKey(k));
         true
     }
@@ -720,7 +893,7 @@ impl DecoderEngine {
     /// Decoding stays on the incremental nine-grid DP: only the new end
     /// position is computed, exactly like a plain fuzzy key.
     pub fn push_spatial_key(&mut self, choices: &[SpatialKeyChoice]) -> bool {
-        if self.tokens.len() >= MAX_COMPOSING_TOKENS || self.layout.id.is_41_key() {
+        if self.layout.id.is_41_key() {
             return false;
         }
         let mut sanitized = [SpatialKeyChoice {
@@ -748,25 +921,35 @@ impl DecoderEngine {
         if count == 0 {
             return false;
         }
-        self.focus_span = None;
-        if count == 1 {
-            self.push_token_nine_grid(InputToken::FuzzyKey(sanitized[0].key_byte));
+        let tok = if count == 1 {
+            InputToken::FuzzyKey(sanitized[0].key_byte)
         } else {
-            let primary = sanitized[0].key_byte;
-            self.push_token_nine_grid(InputToken::SpatialKey {
-                primary,
+            InputToken::SpatialKey {
+                primary: sanitized[0].key_byte,
                 choices: sanitized,
                 count: count as u8,
-            });
+            }
+        };
+        if self.focus_span.is_some() {
+            return self.focus_retype_insert(tok);
         }
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+            return false;
+        }
+        self.push_token_nine_grid(tok);
         true
     }
 
     pub fn push_exact_symbol(&mut self, sym_id: u8) -> bool {
-        if self.tokens.len() >= MAX_COMPOSING_TOKENS || sym_id >= 37 {
+        if sym_id >= 37 {
             return false;
         }
-        self.focus_span = None;
+        if self.focus_span.is_some() {
+            return self.focus_retype_insert(InputToken::ExactSymbol(sym_id));
+        }
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+            return false;
+        }
         if self.layout.id.is_41_key() {
             self.tokens.push(InputToken::ExactSymbol(sym_id));
             self.append_41_key_token_dp();
@@ -781,7 +964,7 @@ impl DecoderEngine {
     /// When `choices.len() == 1` (25% SUC center anchor), degrades to strict `ExactSymbol` so the
     /// language model is forbidden from hijacking the key.
     pub fn push_spatial_41(&mut self, choices: &[SpatialChoice]) -> bool {
-        if self.tokens.len() >= MAX_COMPOSING_TOKENS || !self.layout.id.is_41_key() {
+        if !self.layout.id.is_41_key() {
             return false;
         }
         let mut sanitized = [SpatialChoice {
@@ -808,17 +991,22 @@ impl DecoderEngine {
         if count == 0 {
             return false;
         }
-        self.focus_span = None;
-        if count == 1 {
-            self.tokens.push(InputToken::ExactSymbol(sanitized[0].sym_id));
+        let tok = if count == 1 {
+            InputToken::ExactSymbol(sanitized[0].sym_id)
         } else {
-            let primary = sanitized[0].sym_id;
-            self.tokens.push(InputToken::Spatial41 {
-                primary,
+            InputToken::Spatial41 {
+                primary: sanitized[0].sym_id,
                 choices: sanitized,
                 count: count as u8,
-            });
+            }
+        };
+        if self.focus_span.is_some() {
+            return self.focus_retype_insert(tok);
         }
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS {
+            return false;
+        }
+        self.tokens.push(tok);
         self.append_41_key_token_dp();
         true
     }
@@ -843,13 +1031,15 @@ impl DecoderEngine {
         if !(1..=5).contains(&tone) || self.tokens.is_empty() {
             return false;
         }
+        if self.focus_span.is_some() {
+            return self.focus_apply_tone(tone);
+        }
         if matches!(self.tokens.last(), Some(InputToken::Tone(_))) {
             self.pop_token();
         }
         if self.tokens.is_empty() || self.tokens.len() >= MAX_COMPOSING_TOKENS {
             return false;
         }
-        self.focus_span = None;
         if self.layout.id.is_41_key() {
             self.tokens.push(InputToken::Tone(tone));
             self.append_41_key_token_dp();
@@ -863,6 +1053,23 @@ impl DecoderEngine {
         if self.tokens.is_empty() {
             return 0;
         }
+        // Focus edit: cycle the focused segment's tone in place.
+        if let Some((_, fe)) = self.focus_span {
+            let end = self.focus_retype_cursor.unwrap_or(fe);
+            if end == 0 {
+                return 0;
+            }
+            let current_tone = match self.tokens.get(end - 1) {
+                Some(InputToken::Tone(t)) => *t,
+                _ => 0,
+            };
+            let valid_mask = self.compute_valid_tones_mask_at(end);
+            let next_tone = PhonologyTable::cycle_valid_tone(valid_mask, current_tone);
+            if self.focus_apply_tone(next_tone) {
+                return next_tone;
+            }
+            return current_tone;
+        }
         let current_tone = match self.tokens.last() {
             Some(InputToken::Tone(t)) => *t,
             _ => 0,
@@ -874,9 +1081,11 @@ impl DecoderEngine {
     }
 
     pub fn pop_token(&mut self) -> bool {
+        if self.focus_span.is_some() {
+            return self.focus_backspace();
+        }
         if self.tokens.pop().is_some() {
             let new_len = self.tokens.len();
-            self.focus_span = None;
             let locks_before = self.locks.len();
             self.locks.retain(|l| l.end_token <= new_len);
             let locks_dropped = self.locks.len() != locks_before;
@@ -934,6 +1143,7 @@ impl DecoderEngine {
             self.update_left_context_tails();
         }
         self.focus_span = None;
+        self.focus_retype_cursor = None;
         self.head_syllable_lock = None;
         let consume = consumed_tokens.min(self.tokens.len());
         if consume == self.tokens.len() {
@@ -1345,6 +1555,7 @@ impl DecoderEngine {
                 return Some(Candidate {
                     text: text.to_string(),
                     reading: reading.to_string(),
+                    start_token: 0,
                     consumed_tokens: self.tokens.len(),
                     score: -100,
                     is_full_sentence: true,
@@ -1979,10 +2190,14 @@ impl DecoderEngine {
     }
 
     fn populate_dp_at_pos(&mut self, end_pos: usize, spans: &[SylSpan]) {
-        let mut new_trie_states: Vec<TriePrefixState> = Vec::new();
+        let mut new_trie_states: Vec<TriePrefixState>;
         let mut candidates_beam: Vec<BeamNode> = Vec::new();
         let mut new_dag_edges: Vec<DagPhraseEdge> = Vec::new();
 
+        // Locked segment ending here: its edge is the only beam path across
+        // the span. Trie transitions below are still built for every span
+        // (including inside locks) so a locked segment can be re-focused
+        // and re-chosen in place; only edge emission respects locks.
         if let Some(lock) = self.lock_ending_at(end_pos).cloned() {
             let start = lock.start_token;
             if !self.beam[start].is_empty() {
@@ -2000,7 +2215,8 @@ impl DecoderEngine {
                 self.expand_single_edge(&locked_edge, &mut candidates_beam);
                 new_dag_edges.push(locked_edge);
             }
-        } else {
+        }
+        {
             // Collect trie transitions first, dedup dominated variants, then
             // emit edges once per kept transition. Spatial widening (41-key
             // neighbors / nine-grid neighbor keys) multiplies span x state
@@ -2015,25 +2231,39 @@ impl DecoderEngine {
             for &span in spans {
                 let start = span.start as usize;
 
-                // 1. Depth-1 Trie transition
-                if !self.span_violates_lock(start, end_pos) {
-                    if let Some(best_prev) = self.beam[start].first() {
-                        if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
-                            let mut syl_ids = [0u16; MAX_PHRASE_SYLLABLES];
-                            syl_ids[0] = span.syllable_id;
-                            let mut req_tones = [0u8; MAX_PHRASE_SYLLABLES];
-                            req_tones[0] = span.tone_filter;
-                            transitions.push(TriePrefixState {
-                                phrase_start: span.start,
-                                node_id: root_node,
-                                syl_len: 1,
-                                syl_ids,
-                                req_tones,
-                                best_prefix_score: best_prev.score,
-                                tone_mismatch: span.tone_mismatch,
-                                spatial_log_prob: span.spatial_log_prob,
-                            });
-                        }
+                // 1. Depth-1 Trie transition. Beam is empty strictly inside
+                // a locked span (no path crosses it except the lock edge);
+                // fall back to score 0 there so focus candidates for the
+                // locked segment still resolve. Edge emission below still
+                // suppresses every lock-violating span, and collect_edges
+                // re-checks beam reachability, so no path leaks through.
+                let best_prev_score = match self.beam[start].first() {
+                    Some(best_prev) => Some(best_prev.score),
+                    None if self
+                        .locks
+                        .iter()
+                        .any(|l| start > l.start_token && start < l.end_token) =>
+                    {
+                        Some(0)
+                    }
+                    None => None,
+                };
+                if let Some(best_prev_score) = best_prev_score {
+                    if let Some(root_node) = self.lexicon.root_child(span.syllable_id) {
+                        let mut syl_ids = [0u16; MAX_PHRASE_SYLLABLES];
+                        syl_ids[0] = span.syllable_id;
+                        let mut req_tones = [0u8; MAX_PHRASE_SYLLABLES];
+                        req_tones[0] = span.tone_filter;
+                        transitions.push(TriePrefixState {
+                            phrase_start: span.start,
+                            node_id: root_node,
+                            syl_len: 1,
+                            syl_ids,
+                            req_tones,
+                            best_prefix_score: best_prev_score,
+                            tone_mismatch: span.tone_mismatch,
+                            spatial_log_prob: span.spatial_log_prob,
+                        });
                     }
                 }
 
@@ -2041,9 +2271,6 @@ impl DecoderEngine {
                 if !self.trie_states[start].is_empty() {
                     for prev_st in &self.trie_states[start] {
                         if (prev_st.syl_len as usize) >= MAX_PHRASE_SYLLABLES {
-                            continue;
-                        }
-                        if self.span_violates_lock(prev_st.phrase_start as usize, end_pos) {
                             continue;
                         }
                         if let Some(next_node) =
@@ -2096,6 +2323,9 @@ impl DecoderEngine {
             let mut matched_entries: Vec<LexiconEntry<'_>> =
                 Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
             for st in &new_trie_states {
+                if self.span_violates_lock(st.phrase_start as usize, end_pos) {
+                    continue;
+                }
                 matched_entries.clear();
                 self.lexicon.collect_matching_entries(
                     st.node_id,
@@ -2563,6 +2793,7 @@ impl DecoderEngine {
                 Candidate {
                     text,
                     reading,
+                    start_token: 0,
                     consumed_tokens: n,
                     score,
                     is_full_sentence: true,
@@ -2953,6 +3184,7 @@ impl DecoderEngine {
         best_corr.map(|(score, text, reading)| Candidate {
             text,
             reading,
+            start_token: 0,
             consumed_tokens: n,
             score,
             is_full_sentence: true,
@@ -3094,6 +3326,7 @@ impl DecoderEngine {
                 raw.push(Candidate {
                     text: e.text.to_string(),
                     reading,
+                    start_token: fs,
                     consumed_tokens: fe - fs,
                     score: (e.score as i32) + boost,
                     is_full_sentence: false,
@@ -3119,6 +3352,7 @@ impl DecoderEngine {
                     raw.push(Candidate {
                         text: e.text.to_string(),
                         reading,
+                        start_token: fs,
                         consumed_tokens: fe - fs,
                         score: e.score as i32,
                         is_full_sentence: false,
@@ -3129,6 +3363,28 @@ impl DecoderEngine {
         }
 
         raw.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+        // Re-focusing an already-locked segment: its current text stays
+        // selectable (first) even if the lexicon ranking dropped it.
+        if let Some(lock) = self
+            .locks
+            .iter()
+            .find(|l| l.start_token == fs && l.end_token == fe)
+        {
+            if !raw.iter().any(|c| c.text == lock.text) {
+                raw.insert(
+                    0,
+                    Candidate {
+                        text: lock.text.clone(),
+                        reading: lock.reading.clone(),
+                        start_token: fs,
+                        consumed_tokens: fe - fs,
+                        score: i32::MAX / 2,
+                        is_full_sentence: false,
+                        is_correction: false,
+                    },
+                );
+            }
+        }
         let mut out = Vec::with_capacity(limit);
         let mut seen = HashSet::new();
         for c in raw {
@@ -3195,7 +3451,11 @@ impl DecoderEngine {
     }
 
     pub fn compute_valid_tones_mask(&self) -> u8 {
-        let n = self.tokens.len();
+        self.compute_valid_tones_mask_at(self.tokens.len())
+    }
+
+    fn compute_valid_tones_mask_at(&self, end_pos: usize) -> u8 {
+        let n = end_pos.min(self.tokens.len());
         if n == 0 {
             return 0x1F;
         }
@@ -3306,6 +3566,10 @@ impl DecoderEngine {
 
         let mut candidates: Vec<Candidate> = Vec::with_capacity(limit);
         let mut seen_texts: HashSet<String> = HashSet::with_capacity(limit * 2);
+        // First token not covered by a lock (segment-lock anchor).
+        let anchor = (0..n)
+            .find(|&i| !self.locks.iter().any(|l| i >= l.start_token && i < l.end_token))
+            .unwrap_or(n);
 
         // Compute composing reading & segments:
         // In 41-key mode, `composing_reading` is strictly immutable raw typed Bopomofo (no injected tones!).
@@ -3416,6 +3680,7 @@ impl DecoderEngine {
                     candidates.push(Candidate {
                         text,
                         reading,
+                        start_token: 0,
                         consumed_tokens: valid_end,
                         score: self.beam[valid_end][0].score,
                         is_full_sentence: false,
@@ -3429,7 +3694,7 @@ impl DecoderEngine {
         // it may lead only when no exact full-coverage candidate exists, and
         // the lookup itself is guarded to inputs that cannot form legal
         // complete syllables. Strictly disabled in nine-grid modes.
-        if is_41 && candidates.len() < limit {
+        if is_41 && candidates.len() < limit && self.locks.is_empty() {
             if let Some(abbr_cand) = self.lookup_41_key_abbreviation() {
                 if seen_texts.insert(abbr_cand.text.clone()) {
                     candidates.push(abbr_cand);
@@ -3437,7 +3702,12 @@ impl DecoderEngine {
             }
         }
 
-        // Tier 2 & Tier 3: Head candidates in strict 4 / 3 / 2 round-robin -> 1-char -> demoted.
+        // Tier 2 & Tier 3: segment candidates for the first unlocked span
+        // in strict 4 / 3 / 2 round-robin -> 1-char -> demoted. With no
+        // locks the anchor is 0 and this is exactly the old head-candidate
+        // behavior; after segment locking, candidates target the first
+        // unlocked segment (never crossing the next lock) so tapping one
+        // locks that segment and decoding continues on the rest.
         // Buckets hold allocation-free HeadCandidates (index = char len capped
         // at 5); text/reading strings are materialized only on emission.
         if candidates.len() < limit {
@@ -3450,11 +3720,25 @@ impl DecoderEngine {
             // same entry set; only the best spatial variant can win.
             let mut seen_head_nodes: FxHashSet<(usize, u32, [u8; MAX_PHRASE_SYLLABLES])> =
                 FxHashSet::default();
-            for end_p in (1..=n).rev() {
+            // End of the anchor region (next lock start, or buffer end).
+            let region_end = self
+                .locks
+                .iter()
+                .map(|l| l.start_token)
+                .filter(|&st| st > anchor)
+                .min()
+                .unwrap_or(n);
+            let region_len = region_end.saturating_sub(anchor);
+            let prev_locked_text: Option<&str> = self
+                .locks
+                .iter()
+                .find(|l| l.end_token == anchor)
+                .map(|l| l.text.as_str());
+            for end_p in ((anchor + 1)..=region_end).rev() {
                 // Best spatial variant first so dedup keeps it.
                 let mut head_states: Vec<&TriePrefixState> = self.trie_states[end_p]
                     .iter()
-                    .filter(|st| st.phrase_start == 0)
+                    .filter(|st| st.phrase_start as usize == anchor)
                     .collect();
                 head_states.sort_unstable_by(|a, b| b.spatial_log_prob.cmp(&a.spatial_log_prob));
                 for st in head_states {
@@ -3474,7 +3758,13 @@ impl DecoderEngine {
                         } else {
                             0
                         };
-                        let bg = self.compute_left_context_bigram(entry.text);
+                        let bg = if anchor == 0 {
+                            self.compute_left_context_bigram(entry.text)
+                        } else if let Some(prev) = prev_locked_text {
+                            self.compute_bigram_bonus(prev, entry.text)
+                        } else {
+                            0
+                        };
                         let sort_score = (entry.score as i32)
                             + ((st.syl_len as i32) - 1) * self.params.phrase_length_compensation_per_syl
                             + personal_boost
@@ -3483,10 +3773,11 @@ impl DecoderEngine {
 
                         let cand = HeadCandidate {
                             text: entry.text,
+                            start_token: anchor,
                             syl_ids: st.syl_ids,
                             syl_len: st.syl_len,
                             tones_packed: entry.tones_packed,
-                            consumed_tokens: end_p,
+                            consumed_tokens: end_p - anchor,
                             score: sort_score,
                         };
                         if st.tone_mismatch {
@@ -3555,7 +3846,7 @@ impl DecoderEngine {
                     while *idx < bucket.len() && seen_texts.contains(bucket[*idx].text) {
                         *idx += 1;
                     }
-                    if *idx < bucket.len() && bucket[*idx].consumed_tokens == n {
+                    if *idx < bucket.len() && bucket[*idx].consumed_tokens == region_len {
                         let c = &bucket[*idx];
                         *idx += 1;
                         progressed = true;
@@ -3640,6 +3931,26 @@ impl DecoderEngine {
             }
         }
 
+        // Segment-lock flow: once any segment is locked, the next segment's
+        // candidates move right behind the top full-sentence candidate so
+        // locking segment-by-segment does not require opening the expanded
+        // grid. No locks -> ordering untouched (eval baseline invariant).
+        if !self.locks.is_empty() && candidates.len() > 1 && anchor < n {
+            let mut reordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
+            reordered.push(candidates[0].clone());
+            for c in candidates.iter().skip(1) {
+                if c.start_token == anchor && !c.is_full_sentence {
+                    reordered.push(c.clone());
+                }
+            }
+            for c in candidates.iter().skip(1) {
+                if !(c.start_token == anchor && !c.is_full_sentence) {
+                    reordered.push(c.clone());
+                }
+            }
+            candidates = reordered;
+        }
+
         // Conservative single-key adjacent substitution correction strictly at 4th slot (index 3)
         if let Some(corr) = self.find_conservative_neighbor_correction(&seen_texts) {
             let insert_idx = 3.min(candidates.len());
@@ -3649,7 +3960,7 @@ impl DecoderEngine {
             }
         }
 
-        if candidates.is_empty() && n == 1 {
+        if candidates.is_empty() && n == 1 && self.locks.is_empty() {
             let mask = self.token_sym_mask(self.tokens[0]);
             let mut m = mask;
             while m != 0 && candidates.len() < limit {
@@ -3661,6 +3972,7 @@ impl DecoderEngine {
                         candidates.push(Candidate {
                             text: s.clone(),
                             reading: s,
+                            start_token: 0,
                             consumed_tokens: 1,
                             score: -9999,
                             is_full_sentence: true,

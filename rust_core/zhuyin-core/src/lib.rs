@@ -93,6 +93,11 @@ pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
         push_json_str(&mut out, &c.text);
         out.push_str(",\"reading\":");
         push_json_str(&mut out, &c.reading);
+        // Omit start when 0 (the common case) to keep per-key JSON small.
+        if c.start_token > 0 {
+            out.push_str(",\"start\":");
+            out.push_str(&c.start_token.to_string());
+        }
         out.push_str(",\"consumed\":");
         out.push_str(&c.consumed_tokens.to_string());
         out.push_str(",\"full\":");

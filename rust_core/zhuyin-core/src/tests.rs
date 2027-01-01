@@ -1399,3 +1399,233 @@ fn test_nine_grid_spatial_key_joint_decoding() {
     assert_eq!(map.adjacent_keys(b'v'), b"9");
     assert_eq!(map.adjacent_keys(b'0'), b"7");
 }
+
+// ---- Batch 3: segment locking + in-place retype (分段鎖定＋就地改音) ----
+
+#[test]
+fn test_segment_lock_then_unlocked_segment_candidates() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+    // 今天晚上 with explicit tones: 4+4+3+3 = 14 tokens.
+    feed_fuzzy_with_anchors(
+        &mut engine,
+        LayoutId::Daqian11,
+        "ㄐㄧㄣ ㄊㄧㄢ ㄨㄢˇ ㄕㄤˋ",
+        true,
+        &[],
+    );
+    assert_eq!(engine.token_count(), 14);
+    let snap = engine.snapshot(1, 72);
+    assert_eq!(snap.candidates[0].text, "今天晚上");
+    assert!(snap.candidates[0].is_full_sentence);
+    // Partial (segment) candidates exist and start at 0; tapping one locks
+    // that segment instead of committing it to the editor.
+    assert!(snap
+        .candidates
+        .iter()
+        .any(|c| !c.is_full_sentence && c.start_token == 0 && c.consumed_tokens < 14));
+
+    // Tap partial candidate -> lock segment in place, rest keeps decoding.
+    assert!(engine.lock_span(0, 8, "今天", "ㄐㄧㄣ ㄊㄧㄢ"));
+    let snap = engine.snapshot(2, 72);
+    assert_eq!(snap.candidates[0].text, "今天晚上");
+    assert!(snap.segments[0].locked && snap.segments[0].text == "今天");
+    // Segment candidates now target the first unlocked segment [8, 14).
+    // Promoted behind the top full candidate for segment-by-segment flow.
+    let seg_pos = snap
+        .candidates
+        .iter()
+        .position(|c| c.text == "晚上" && c.start_token == 8 && c.consumed_tokens == 6)
+        .expect("segment candidate 晚上");
+    assert!(seg_pos <= 8, "segment candidate buried at {seg_pos}");
+    assert!(snap
+        .candidates
+        .iter()
+        .filter(|c| !c.is_full_sentence)
+        .all(|c| c.start_token == 8 && c.start_token + c.consumed_tokens <= 14));
+
+    // Lock the second segment too; full candidate still commits whole.
+    assert!(engine.lock_span(8, 14, "晚上", "ㄨㄢˇ ㄕㄤˋ"));
+    // Keep typing after locking: locked segments are retained verbatim.
+    feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, "ㄑㄩˋ ㄕˋ ㄔㄤˇ", true, &[]);
+    let snap = engine.snapshot(3, 72);
+    assert!(snap.candidates[0].text.starts_with("今天晚上"));
+    assert_eq!(
+        snap.segments
+            .iter()
+            .filter(|s| s.locked)
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["今天", "晚上"]
+    );
+}
+
+#[test]
+fn test_locked_segment_refocus_candidates_and_relock() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+    feed_fuzzy_with_anchors(
+        &mut engine,
+        LayoutId::Daqian11,
+        "ㄐㄧㄣ ㄊㄧㄢ ㄨㄢˇ ㄕㄤˋ",
+        true,
+        &[],
+    );
+    assert!(engine.lock_span(0, 8, "今天", "ㄐㄧㄣ ㄊㄧㄢ"));
+    // Re-tapping the locked multi-syllable segment must offer candidates
+    // again (previously empty: trie states inside locks were never built).
+    assert!(engine.set_focus_span(0, 8));
+    let snap = engine.snapshot(1, 72);
+    assert!(!snap.candidates.is_empty());
+    assert!(snap.candidates.iter().any(|c| c.text == "今天"));
+    assert!(snap
+        .candidates
+        .iter()
+        .all(|c| c.start_token == 0 && c.consumed_tokens == 8));
+    // Choose a different reading for the same span; rest is untouched.
+    assert!(engine.lock_span(0, 8, "金天", "ㄐㄧㄣ ㄊㄧㄢ"));
+    let snap = engine.snapshot(2, 72);
+    assert_eq!(snap.candidates[0].text, "金天晚上");
+    assert!(snap.segments[0].locked && snap.segments[0].text == "金天");
+}
+
+#[test]
+fn test_focus_retype_middle_segment_keeps_other_locks() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+    // 今天晚上一起去 explicit tones: 8 + 6 + 5 + 3 = 22 tokens.
+    feed_fuzzy_with_anchors(
+        &mut engine,
+        LayoutId::Daqian11,
+        "ㄐㄧㄣ ㄊㄧㄢ ㄨㄢˇ ㄕㄤˋ ㄧˋ ㄑㄧˇ ㄑㄩˋ",
+        true,
+        &[],
+    );
+    assert_eq!(engine.token_count(), 22);
+    assert!(engine.lock_span(0, 8, "今天", "ㄐㄧㄣ ㄊㄧㄢ"));
+    assert!(engine.lock_span(14, 22, "一起去", "ㄧˋ ㄑㄧˇ ㄑㄩˋ"));
+
+    // Tap middle segment 晚上 [8,14) and retype 明天 (8 tokens) in place.
+    assert!(engine.set_focus_span(8, 14));
+    feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, "ㄇㄧㄥˊ ㄊㄧㄢ", true, &[]);
+    assert!(engine.is_focus_retyping());
+    assert_eq!(engine.token_count(), 24);
+    let snap = engine.snapshot(1, 72);
+    assert_eq!(snap.focus_start, Some(8));
+    assert_eq!(snap.focus_end, Some(16));
+    // Focus candidates cover only the retyped span.
+    assert!(snap
+        .candidates
+        .iter()
+        .all(|c| c.start_token == 8 && c.consumed_tokens == 8));
+
+    engine.clear_focus_span();
+    let snap = engine.snapshot(2, 72);
+    assert!(snap
+        .candidates
+        .iter()
+        .any(|c| c.text == "今天明天一起去" && c.is_full_sentence));
+    let locked: Vec<(&str, usize, usize)> = snap
+        .segments
+        .iter()
+        .filter(|s| s.locked)
+        .map(|s| (s.text.as_str(), s.start_token, s.end_token))
+        .collect();
+    assert_eq!(locked, vec![("今天", 0, 8), ("一起去", 16, 24)]);
+}
+
+#[test]
+fn test_focus_backspace_hold_delete_never_stalls() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+    feed_fuzzy_with_anchors(
+        &mut engine,
+        LayoutId::Daqian11,
+        "ㄐㄧㄣ ㄊㄧㄢ ㄨㄢˇ ㄕㄤˋ",
+        true,
+        &[],
+    );
+    assert!(engine.lock_span(0, 8, "今天", "ㄐㄧㄣ ㄊㄧㄢ"));
+    assert!(engine.set_focus_span(8, 14));
+    // Hold-to-delete: every pop removes exactly one token, first inside
+    // the focused segment, then backward across its boundary, until empty.
+    let mut prev = engine.token_count();
+    while engine.token_count() > 0 {
+        assert!(engine.pop_token(), "backspace stalled at {prev} tokens");
+        assert_eq!(engine.token_count(), prev - 1);
+        prev = engine.token_count();
+        let _ = engine.snapshot(1, 16);
+    }
+    assert!(!engine.pop_token());
+}
+
+#[test]
+fn test_focus_tone_change_in_place() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+    // 今天 explicit tones: [0,4) 今 [4,8) 天(tone1 token at 7).
+    feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, "ㄐㄧㄣ ㄊㄧㄢ", true, &[]);
+    assert_eq!(engine.token_count(), 8);
+    assert!(engine.set_focus_span(4, 8));
+    // Retone 天 -> ㄊㄧㄢˇ without touching 今 or the token count.
+    assert!(engine.push_tone(3));
+    assert_eq!(engine.token_count(), 8);
+    let snap = engine.snapshot(1, 72);
+    assert_eq!(snap.focus_start, Some(4));
+    assert_eq!(snap.focus_end, Some(8));
+    assert!(!snap.candidates.is_empty());
+    assert!(snap.candidates.iter().all(|c| c.text != "天"));
+    assert!(snap
+        .candidates
+        .iter()
+        .all(|c| c.start_token == 4 && c.consumed_tokens == 4));
+}
+
+#[test]
+fn test_segment_candidates_never_cross_next_lock() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
+    feed_fuzzy_with_anchors(
+        &mut engine,
+        LayoutId::Daqian11,
+        "ㄐㄧㄣ ㄊㄧㄢ ㄨㄢˇ ㄕㄤˋ ㄧˋ ㄑㄧˇ ㄑㄩˋ",
+        true,
+        &[],
+    );
+    assert!(engine.lock_span(14, 22, "一起去", "ㄧˋ ㄑㄧˇ ㄑㄩˋ"));
+    let snap = engine.snapshot(1, 72);
+    assert!(snap.candidates[0].text.ends_with("一起去"));
+    assert!(snap
+        .candidates
+        .iter()
+        .filter(|c| !c.is_full_sentence)
+        .all(|c| c.start_token == 0 && c.consumed_tokens <= 14));
+}
+
+#[test]
+fn test_41key_segment_lock_refocus_and_retype() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(lex, LayoutId::Daqian41);
+    feed_exact_41key(&mut engine, "ㄐㄧㄣㄊㄧㄢㄨㄢˇㄕㄤˋ");
+    assert_eq!(engine.token_count(), 12);
+    assert!(engine.lock_span(0, 6, "金天", "ㄐㄧㄣ ㄊㄧㄢ"));
+    let snap = engine.snapshot(1, 72);
+    assert!(snap.candidates[0].text.starts_with("金天"));
+    assert!(snap
+        .candidates
+        .iter()
+        .any(|c| c.start_token == 6 && !c.is_full_sentence));
+    // Locked segment can be re-focused with candidates...
+    assert!(engine.set_focus_span(0, 6));
+    let snap = engine.snapshot(2, 72);
+    assert!(snap.candidates.iter().any(|c| c.text == "金天"));
+    // ...or retyped in place: 明天 (7 tokens) replaces 金天 (6 tokens).
+    feed_exact_41key(&mut engine, "ㄇㄧㄥˊㄊㄧㄢ");
+    assert_eq!(engine.token_count(), 13);
+    engine.clear_focus_span();
+    let snap = engine.snapshot(3, 72);
+    assert!(snap.candidates[0].text.starts_with("明天"));
+    assert!(snap.candidates[0].text.contains("晚上"));
+    // Raw composing reading reflects exactly what was typed.
+    assert!(snap.composing_reading.contains("ㄇㄧㄥ"));
+}

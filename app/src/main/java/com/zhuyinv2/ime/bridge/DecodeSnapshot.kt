@@ -236,6 +236,9 @@ data class CandidateItem(
     val consumedTokens: Int,
     val isFullSentence: Boolean,
     val isCorrection: Boolean = false,
+    /** Token index where this candidate's span starts; >0 for segment
+     *  candidates after earlier segments were locked (batch 3). */
+    val startToken: Int = 0,
 )
 
 @Immutable
@@ -263,7 +266,7 @@ data class CandidateBarState(
         get() = tokenCount > 0 || composingReading.isNotEmpty()
 
     val isFocusEditing: Boolean
-        get() = focusStart >= 0 && focusEnd > focusStart
+        get() = focusStart >= 0 && focusEnd >= focusStart
 
     companion object {
         val EMPTY = CandidateBarState()
@@ -304,7 +307,7 @@ data class DecodeSnapshot(
     val headSyllables: List<HeadSyllableOption> = emptyList(),
 ) {
     val isFocusEditing: Boolean
-        get() = focusStart >= 0 && focusEnd > focusStart
+        get() = focusStart >= 0 && focusEnd >= focusStart
 
     fun toCandidateBarState(): CandidateBarState = CandidateBarState(
         composingReading = composingReading,
@@ -359,6 +362,7 @@ data class DecodeSnapshot(
                                 consumedTokens = obj.optInt("consumed", 0),
                                 isFullSentence = obj.optBoolean("full", false),
                                 isCorrection = obj.optBoolean("correction", false),
+                                startToken = obj.optInt("start", 0),
                             )
                         )
                     }
