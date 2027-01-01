@@ -53,13 +53,31 @@ object SafeInputConnection {
 
     fun setComposing(ic: InputConnection?, text: CharSequence): Boolean {
         if (ic == null) return false
+        if (text.isEmpty()) return clearComposing(ic)
         ic.beginBatchEdit()
         return try {
-            if (text.isEmpty()) {
-                ic.finishComposingText()
-            } else {
-                ic.setComposingText(text, 1)
-            }
+            ic.setComposingText(text, 1)
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    /**
+     * Removes the composing region WITHOUT committing it.
+     *
+     * Regression fix (2027-01-01): clearing used to call only
+     * `finishComposingText()`, which commits whatever preview text was in
+     * the editor -- so deleting every Bopomofo token (or swipe-clearing)
+     * left an unselected guessed character behind as real text. Replacing
+     * the composing text with empty first, then finishing, deletes it.
+     */
+    fun clearComposing(ic: InputConnection?): Boolean {
+        if (ic == null) return false
+        ic.beginBatchEdit()
+        return try {
+            val replaced = ic.setComposingText("", 1)
+            val finished = ic.finishComposingText()
+            replaced || finished
         } finally {
             ic.endBatchEdit()
         }

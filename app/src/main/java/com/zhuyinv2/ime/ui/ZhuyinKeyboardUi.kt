@@ -63,6 +63,7 @@ import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.KeycapVisualState
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -791,7 +792,7 @@ private fun NineGridKeyboardHost(
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
                     onTap = onBackspace,
-                    onSwipeLeftOrLongPress = onBackspaceSwipeClear,
+                    onSwipeLeft = onBackspaceSwipeClear,
                 )
             }
 
@@ -1318,7 +1319,7 @@ private fun Daqian41KeyboardHost(
                 disabled = cursorDragging,
                 onTouchDownHaptic = triggerHaptic,
                 onTap = onBackspace,
-                onSwipeLeftOrLongPress = onBackspaceSwipeClear,
+                onSwipeLeft = onBackspaceSwipeClear,
             )
         }
 
@@ -2166,17 +2167,15 @@ private fun NumberPadGrid(
                     }
                 }
                 when (rIdx) {
-                    0 -> ActionKeyCap(
+                    0 -> BackspaceActionKeyCap(
                         modifier = Modifier
                             .weight(RIGHT_ACTION_COLUMN_WEIGHT)
                             .fillMaxHeight(),
-                        label = "⌫",
-                        fontSizeSp = 20f,
-                        backgroundColor = palette.keyActionSurface,
-                        textColor = palette.textPrimary,
                         insetFraction = insetFraction,
+                        disabled = false,
                         onTouchDownHaptic = triggerHaptic,
                         onTap = onBackspace,
+                        onSwipeLeft = onBackspace,
                     )
                     1 -> ActionKeyCap(
                         modifier = Modifier
@@ -2359,17 +2358,15 @@ private fun PunctuationPadGrid(
                 onTouchDownHaptic = triggerHaptic,
                 onTap = { onSymbol("—") },
             )
-            ActionKeyCap(
+            BackspaceActionKeyCap(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
-                label = "⌫",
-                fontSizeSp = 20f,
-                backgroundColor = palette.keyActionSurface,
-                textColor = palette.textPrimary,
                 insetFraction = insetFraction,
+                disabled = false,
                 onTouchDownHaptic = triggerHaptic,
                 onTap = onBackspace,
+                onSwipeLeft = onBackspace,
             )
         }
     }
@@ -2668,7 +2665,26 @@ private fun SpaceCursorKeyCap(
 }
 
 /**
- * Backspace key supporting tap-to-delete AND left-swipe (>= 36dp) or long-press quick clear/delete word.
+ * Hold-to-repeat timing for the backspace key.
+ *
+ * Regression fix (2027-01-01 screen recording): long-press used to fire the
+ * swipe-clear action once at 360ms, so holding delete never kept deleting.
+ * Now a quick tap deletes once (on release, as before), holding past
+ * [INITIAL_DELAY_MS] deletes repeatedly, and left-swipe still clears.
+ */
+internal object BackspaceRepeatPolicy {
+    const val INITIAL_DELAY_MS = 400L
+    const val REPEAT_INTERVAL_MS = 70L
+    const val FAST_REPEAT_INTERVAL_MS = 40L
+    const val FAST_AFTER_REPEATS = 12
+
+    fun intervalMs(repeatCount: Int): Long =
+        if (repeatCount >= FAST_AFTER_REPEATS) FAST_REPEAT_INTERVAL_MS else REPEAT_INTERVAL_MS
+}
+
+/**
+ * Backspace key: tap deletes once, press-and-hold deletes repeatedly,
+ * left-swipe (>= 36dp) quick-clears / deletes a word.
  */
 @Composable
 private fun BackspaceActionKeyCap(
@@ -2677,14 +2693,14 @@ private fun BackspaceActionKeyCap(
     disabled: Boolean,
     onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
-    onSwipeLeftOrLongPress: () -> Unit,
+    onSwipeLeft: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
     var pressed by remember { mutableStateOf(false) }
     val swipeThresholdPx = with(LocalDensity.current) { 36.dp.toPx() }
     val curHaptic by rememberUpdatedState(onTouchDownHaptic)
     val curTap by rememberUpdatedState(onTap)
-    val curSwipe by rememberUpdatedState(onSwipeLeftOrLongPress)
+    val curSwipe by rememberUpdatedState(onSwipeLeft)
 
     Box(
         modifier = modifier
@@ -2712,32 +2728,47 @@ private fun BackspaceActionKeyCap(
                     val downTime = down.uptimeMillis
                     val downX = down.position.x
                     val downY = down.position.y
-                    var specialFired = false
+                    var swipeFired = false
+                    var repeatCount = 0
+                    var nextRepeatAt = downTime + BackspaceRepeatPolicy.INITIAL_DELAY_MS
+                    var lastEventTime = downTime
 
                     try {
                         while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val waitMs = (nextRepeatAt - lastEventTime).coerceAtLeast(1L)
+                            val event = withTimeoutOrNull(waitMs) {
+                                awaitPointerEvent(PointerEventPass.Main)
+                            }
+                            if (event == null) {
+                                // Held past the initial delay with no pointer
+                                // event: delete once per interval until release.
+                                curTap()
+                                repeatCount++
+                                lastEventTime = nextRepeatAt
+                                nextRepeatAt += BackspaceRepeatPolicy.intervalMs(repeatCount)
+                                continue
+                            }
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            val cur = change.position
-                            val dx = cur.x - downX
-                            val dy = cur.y - downY
+                            lastEventTime = change.uptimeMillis
+                            val dx = change.position.x - downX
+                            val dy = change.position.y - downY
 
-                            if (!specialFired && dx <= -swipeThresholdPx && abs(dy) < swipeThresholdPx) {
-                                specialFired = true
+                            if (!swipeFired && dx <= -swipeThresholdPx && abs(dy) < swipeThresholdPx) {
+                                swipeFired = true
                                 change.consume()
                                 curHaptic()
                                 curSwipe()
                                 break
                             }
-                            val elapsed = change.uptimeMillis - downTime
-                            if (!specialFired && elapsed >= 360L && hypot(dx.toDouble(), dy.toDouble()) < 24.0) {
-                                specialFired = true
-                                curHaptic()
-                                curSwipe()
-                                break
+                            // Pointer events kept arriving while held (finger
+                            // micro-movement): fire any repeats that are due.
+                            while (change.pressed && lastEventTime >= nextRepeatAt) {
+                                curTap()
+                                repeatCount++
+                                nextRepeatAt += BackspaceRepeatPolicy.intervalMs(repeatCount)
                             }
                             if (!change.pressed) {
-                                if (!specialFired) {
+                                if (!swipeFired && repeatCount == 0) {
                                     curTap()
                                 }
                                 break
@@ -3082,7 +3113,7 @@ private fun EnglishKeyboardGrid(
                         disabled = false,
                         onTouchDownHaptic = triggerHaptic,
                         onTap = onBackspace,
-                        onSwipeLeftOrLongPress = onBackspaceSwipeClear,
+                        onSwipeLeft = onBackspaceSwipeClear,
                     )
                 }
             }
@@ -3257,7 +3288,7 @@ private fun EmojiPadGrid(
                 disabled = false,
                 onTouchDownHaptic = triggerHaptic,
                 onTap = onBackspace,
-                onSwipeLeftOrLongPress = onBackspace,
+                onSwipeLeft = onBackspace,
             )
         }
     }

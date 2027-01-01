@@ -214,7 +214,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onToggle41KeyMode = {
                             val current = coordinator.snapshot.value
                             if (current.tokenCount > 0) {
-                                SafeInputConnection.finishComposing(currentInputConnection)
+                                SafeInputConnection.clearComposing(currentInputConnection)
                             }
                             val nextLayout = preferences.toggle41KeyMode()
                             coordinator.setLayout(nextLayout) { updated ->
@@ -317,7 +317,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onPasteText = { text ->
                             // Paste commits without re-recording into history.
                             if (coordinator.snapshot.value.tokenCount > 0) {
-                                SafeInputConnection.finishComposing(currentInputConnection)
+                                SafeInputConnection.clearComposing(currentInputConnection)
                                 coordinator.clear()
                             }
                             SafeInputConnection.commitText(currentInputConnection, text)
@@ -377,7 +377,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        SafeInputConnection.finishComposing(currentInputConnection)
+        // Never auto-commit an unselected composition when the keyboard closes.
+        SafeInputConnection.clearComposing(currentInputConnection)
         flushPendingRawHistory()
         coordinator.clear()
         // Flush personal lexicon and spatial calibration strictly off the hot path on Dispatchers.IO.

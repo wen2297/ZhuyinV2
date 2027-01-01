@@ -93,12 +93,28 @@ class CandidateCommitController(
     }
 
     companion object {
+        /**
+         * Editor composing text while the user has NOT selected a candidate.
+         *
+         * Regression fix (2027-01-01 screen recording): this used to return the
+         * decoder's guessed segment text, so backspacing through a composition
+         * visibly swapped characters in the editor (選字 -> 許 -> 區) even
+         * though the user never selected anything, and clearing the last token
+         * left the final guess behind. The editor now shows only the raw
+         * Bopomofo reading the user actually typed; guessed characters live
+         * in the candidate bar until an explicit tap/space/enter commits them.
+         * Segments the user explicitly locked in focus-edit mode keep their
+         * chosen text.
+         */
         fun previewForSnapshot(snapshot: DecodeSnapshot): String {
             if (snapshot.tokenCount <= 0 && snapshot.composingReading.isEmpty()) return ""
-            return if (snapshot.segments.isNotEmpty()) {
-                snapshot.segments.joinToString(separator = "") { it.text }
-            } else {
-                snapshot.candidates.firstOrNull()?.text ?: snapshot.composingReading
+            if (snapshot.segments.any { it.locked }) {
+                return snapshot.segments.joinToString(separator = "") { seg ->
+                    if (seg.locked) seg.text else seg.reading.replace(" ", "")
+                }
+            }
+            return snapshot.composingReading.ifEmpty {
+                snapshot.segments.joinToString(separator = "") { it.reading.replace(" ", "") }
             }
         }
     }

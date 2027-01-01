@@ -1,6 +1,8 @@
 package com.zhuyinv2.ime.service
 
 import com.zhuyinv2.ime.bridge.CandidateItem
+import com.zhuyinv2.ime.bridge.ComposingSegment
+import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.bridge.FakeDecoderBackend
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -96,7 +98,7 @@ class CandidateCommitControllerTest {
 
         advanceUntilIdle()
         assertEquals(4, coordinator.snapshot.value.tokenCount)
-        assertEquals("北車站", sink.composingUpdates.last())
+        assertEquals("rem-4", sink.composingUpdates.last())
         assertEquals(listOf("台:2"), fake.committedLog)
 
         coordinator.close()
@@ -125,7 +127,7 @@ class CandidateCommitControllerTest {
 
         advanceUntilIdle()
         assertEquals(2, coordinator.snapshot.value.tokenCount)
-        assertEquals("北車站", sink.composingUpdates.last())
+        assertEquals("rem-2", sink.composingUpdates.last())
         assertEquals(listOf("優:2"), fake.committedLog)
 
         coordinator.close()
@@ -219,5 +221,41 @@ class CandidateCommitControllerTest {
         assertTrue(coordinator.keycapVisualState.value.headSyllables.isEmpty())
 
         coordinator.close()
+    }
+
+    @Test
+    fun composingPreviewShowsRawReadingNotGuessedCharacters() {
+        // 2027-01-01 recording: backspacing 選字 swapped editor text to
+        // 許/區 without any selection. Preview must be the typed reading.
+        val snap = DecodeSnapshot(
+            tokenCount = 5,
+            composingReading = "ㄒㄩㄢˇㄗˋ",
+            segments = listOf(ComposingSegment("選字", "ㄒㄩㄢˇ ㄗˋ", 0, 5, locked = false)),
+            candidates = listOf(CandidateItem("選字", "ㄒㄩㄢˇ ㄗˋ", 5, true)),
+        )
+        assertEquals("ㄒㄩㄢˇㄗˋ", CandidateCommitController.previewForSnapshot(snap))
+        // After deleting tokens the reading shrinks; no character is swapped in.
+        val afterDelete = snap.copy(
+            tokenCount = 3,
+            composingReading = "ㄒㄩˇ",
+            segments = listOf(ComposingSegment("許", "ㄒㄩˇ", 0, 3, locked = false)),
+            candidates = listOf(CandidateItem("許", "ㄒㄩˇ", 3, true)),
+        )
+        assertEquals("ㄒㄩˇ", CandidateCommitController.previewForSnapshot(afterDelete))
+        // Fully deleted: empty preview, nothing left to auto-commit.
+        assertEquals("", CandidateCommitController.previewForSnapshot(DecodeSnapshot(tokenCount = 0)))
+    }
+
+    @Test
+    fun composingPreviewKeepsExplicitlyLockedSegmentText() {
+        val snap = DecodeSnapshot(
+            tokenCount = 6,
+            composingReading = "ㄐㄧㄣㄊㄧㄢ",
+            segments = listOf(
+                ComposingSegment("金", "ㄐㄧㄣ", 0, 3, locked = true),
+                ComposingSegment("天", "ㄊㄧㄢ", 3, 6, locked = false),
+            ),
+        )
+        assertEquals("金ㄊㄧㄢ", CandidateCommitController.previewForSnapshot(snap))
     }
 }
