@@ -67,8 +67,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 
-private const val LEFT_GRID_GROUP_WEIGHT = 3f
-private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.0f
+private const val LEFT_GRID_GROUP_WEIGHT = KeyboardLayoutInvariants.LEFT_GRID_GROUP_WEIGHT
+private const val RIGHT_ACTION_COLUMN_WEIGHT = KeyboardLayoutInvariants.RIGHT_ACTION_COLUMN_WEIGHT
 
 /**
  * Layout-stability invariants: keyboard geometry must NOT change when composition
@@ -77,7 +77,11 @@ private const val RIGHT_ACTION_COLUMN_WEIGHT = 1.0f
  * blank strip), so key widths/heights never jump while typing.
  */
 internal object KeyboardLayoutInvariants {
-    const val HEAD_SIDEBAR_WIDTH_DP = 44
+    const val HEAD_SIDEBAR_WIDTH_DP = 40
+    const val LEFT_GRID_GROUP_WEIGHT = 3f
+    // Right action column (backspace/tone/enter) narrower than one zhuyin key:
+    // user feedback 2027-01-01 — right column was wider than the main keys.
+    const val RIGHT_ACTION_COLUMN_WEIGHT = 0.8f
     const val KEY_GAP_DP = 5
     const val HORIZONTAL_PADDING_DP = 6
     const val COMPOSING_BAR_HEIGHT_DP = 30
@@ -90,20 +94,37 @@ internal object KeyboardLayoutInvariants {
     fun topStripHeightDp(hasCandidates: Boolean): Int = TOP_STRIP_HEIGHT_DP
 
     /**
-     * Width budget for one nine-grid zhuyin key: screen minus padding, the
-     * reserved sidebar, gaps, split 3 zhuyin keys vs 1 right action key.
-     * At 360dp this yields ~71dp; a 4-symbol key at 16.5sp needs ~69dp.
+     * Width budget for one nine-grid zhuyin key, exact mirror of the Row
+     * weights: screen minus padding, reserved sidebar and outer gap, split
+     * left group (3 keys) vs right action column by weight, minus inner gaps.
+     * At 360dp: zhuyin key ~75.1dp, right column ~62.7dp (was 70.2 / 73.5).
      */
     fun zhuyinKeyWidthDp(screenWidthDp: Float): Float {
-        val column = screenWidthDp - 2 * HORIZONTAL_PADDING_DP - HEAD_SIDEBAR_WIDTH_DP - KEY_GAP_DP
-        val gaps = 3 * KEY_GAP_DP
-        return (column - gaps) / 4f
+        val avail = screenWidthDp - 2 * HORIZONTAL_PADDING_DP -
+            HEAD_SIDEBAR_WIDTH_DP - 2 * KEY_GAP_DP
+        val leftGroup = avail * LEFT_GRID_GROUP_WEIGHT /
+            (LEFT_GRID_GROUP_WEIGHT + RIGHT_ACTION_COLUMN_WEIGHT)
+        return (leftGroup - 2 * KEY_GAP_DP) / 3f
     }
 
+    fun rightActionWidthDp(screenWidthDp: Float): Float {
+        val avail = screenWidthDp - 2 * HORIZONTAL_PADDING_DP -
+            HEAD_SIDEBAR_WIDTH_DP - 2 * KEY_GAP_DP
+        return avail * RIGHT_ACTION_COLUMN_WEIGHT /
+            (LEFT_GRID_GROUP_WEIGHT + RIGHT_ACTION_COLUMN_WEIGHT)
+    }
+
+    /** One nine-grid row height for a grid height (4 rows, 6dp v-padding). */
+    fun rowHeightDp(gridHeightDp: Float): Float =
+        (gridHeightDp - 12f - 3 * KEY_GAP_DP) / 4f
+
+    /** Tone key bottom row: 5 labels at 10.5sp with 1.5dp spacing. */
+    fun toneRowWidthDp(): Float = 5 * 10.5f + 4 * 1.5f
+
     fun symbolFontSizeSp(symbolCount: Int): Float = when {
-        symbolCount >= 5 -> 13f
-        symbolCount == 4 -> 16.5f
-        else -> 19f
+        symbolCount >= 5 -> 13.5f
+        symbolCount == 4 -> 17.5f
+        else -> 20f
     }
 
     /** Estimated rendered width of a symbol row (glyph ~= font size, 1dp spacing). */
@@ -177,7 +198,7 @@ fun ZhuyinKeyboardRoot(
     val hostView = LocalView.current
     // Single authoritative bottom inset source for Android 15–17 / HyperOS 4 Edge-to-Edge.
     val bottomPadding = with(density) { navBarBottomPx.coerceAtLeast(0).toDp() } +
-        6.dp + extraBottomMarginDp.coerceIn(0, 24).dp
+        10.dp + extraBottomMarginDp.coerceIn(0, 24).dp
 
     var exactPickerKey by remember(layout) { mutableStateOf<KeySpec?>(null) }
     var panelMode by remember { mutableStateOf(KeyboardPanelMode.ZHUYIN) }
@@ -1164,8 +1185,8 @@ private fun Daqian41KeyboardHost(
     val visual by keycapVisualStateFlow.collectAsState()
     val hGap = 3.dp
     val vGap = 5.dp
-    // Give 5-row 41-key layout slightly more comfortable vertical room while honoring preset.
-    val fullHeight = (gridHeight + 18.dp).coerceIn(234.dp, 320.dp)
+    // Same total height as nine-grid/panels so toggling never jumps.
+    val fullHeight = gridHeight
 
     Column(
         modifier = Modifier
@@ -2530,7 +2551,7 @@ private fun SideToneKeyCap(
             )
             Spacer(modifier = Modifier.height(3.dp))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(1.5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 toneLabels.forEach { (toneId, label) ->
@@ -2543,7 +2564,7 @@ private fun SideToneKeyCap(
                             legal -> palette.textSecondary
                             else -> palette.textDimmed
                         },
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                     )

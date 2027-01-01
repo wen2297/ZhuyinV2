@@ -20,9 +20,9 @@ enum class ThemeMode(val id: Int, val label: String) {
 }
 
 enum class KeyboardHeightPreset(val id: Int, val label: String, val gridHeightDp: Int) {
-    COMPACT(0, "精巧", 224),
-    STANDARD(1, "標準", 256),
-    TALL(2, "加高", 292);
+    COMPACT(0, "精巧", 240),
+    STANDARD(1, "標準", 282),
+    TALL(2, "加高", 310);
 
     companion object {
         fun fromId(id: Int): KeyboardHeightPreset =

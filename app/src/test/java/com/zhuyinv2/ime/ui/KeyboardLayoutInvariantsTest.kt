@@ -45,6 +45,30 @@ class KeyboardLayoutInvariantsTest {
     }
 
     @Test
+    fun `right action column is narrower than a zhuyin key and tone row fits`() {
+        // Regression 2027-01-01: right column (86.5dp at 412) was wider than
+        // one zhuyin key (83.2dp); main keys must be the bulk of the board.
+        for (screen in listOf(360f, 393f, 400f, 412f)) {
+            val key = KeyboardLayoutInvariants.zhuyinKeyWidthDp(screen)
+            val right = KeyboardLayoutInvariants.rightActionWidthDp(screen)
+            assertTrue("screen=$screen key=$key right=$right", right < key)
+            assertTrue(
+                "screen=$screen tone=${KeyboardLayoutInvariants.toneRowWidthDp()} right=$right",
+                KeyboardLayoutInvariants.toneRowWidthDp() <= right,
+            )
+        }
+    }
+
+    @Test
+    fun `standard height key proportion is not flat`() {
+        // Standard preset 282dp: row ~63.8dp; at 412dp key ~88.8dp, ratio < 1.4
+        // (was 256dp grid, ratio 1.45 — user said too short / odd proportion).
+        val ratio = KeyboardLayoutInvariants.zhuyinKeyWidthDp(412f) /
+            KeyboardLayoutInvariants.rowHeightDp(282f)
+        assertTrue("ratio=$ratio", ratio < 1.4f)
+    }
+
+    @Test
     fun `top strip height is constant with and without candidates`() {
         assertEquals(
             KeyboardLayoutInvariants.topStripHeightDp(hasCandidates = false),
