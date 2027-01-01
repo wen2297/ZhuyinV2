@@ -204,6 +204,11 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 syncComposingOnMain(updated)
                             }
                         },
+                        onSpatialKey = { keyBytes, logProbsMilli, count ->
+                            coordinator.pushSpatialKey(keyBytes, logProbsMilli, count) { updated ->
+                                syncComposingOnMain(updated)
+                            }
+                        },
                         onPushTone = { toneId ->
                             if (coordinator.snapshot.value.tokenCount > 0) {
                                 coordinator.pushTone(toneId) { updated ->

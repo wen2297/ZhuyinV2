@@ -28,6 +28,21 @@ interface DecoderBackend {
             mutateOnly(1, symIds[0])
         }
     }
+    fun pushSpatialKey(
+        keyBytes: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (count <= 0 || keyBytes.isEmpty()) return null
+        return pushFuzzyKey(keyBytes[0], sessionId, topK)
+    }
+    fun mutateSpatialKeyOnly(keyBytes: IntArray, logProbsMilli: IntArray, count: Int) {
+        if (count > 0 && keyBytes.isNotEmpty()) {
+            mutateOnly(0, keyBytes[0])
+        }
+    }
     fun revertRecentCommit(): Boolean = false
     fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot?
     fun pushTone(tone: Int, sessionId: Long, topK: Int): DecodeSnapshot?
@@ -121,6 +136,24 @@ object NativeDecoderBridge {
     external fun nativeMutateSpatial41Only(
         handle: Long,
         symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+    )
+
+    @JvmStatic
+    external fun nativePushSpatialKey(
+        handle: Long,
+        keyBytes: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeMutateSpatialKeyOnly(
+        handle: Long,
+        keyBytes: IntArray,
         logProbsMilli: IntArray,
         count: Int,
     )
@@ -275,6 +308,32 @@ class JniDecoderBackend : DecoderBackend {
     override fun mutateSpatial41Only(symIds: IntArray, logProbsMilli: IntArray, count: Int) {
         if (handle != 0L && count > 0) {
             NativeDecoderBridge.nativeMutateSpatial41Only(handle, symIds, logProbsMilli, count)
+        }
+    }
+
+    override fun pushSpatialKey(
+        keyBytes: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L || count <= 0) return null
+        return DecodeSnapshot.fromUtf8Json(
+            NativeDecoderBridge.nativePushSpatialKey(
+                handle,
+                keyBytes,
+                logProbsMilli,
+                count,
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun mutateSpatialKeyOnly(keyBytes: IntArray, logProbsMilli: IntArray, count: Int) {
+        if (handle != 0L && count > 0) {
+            NativeDecoderBridge.nativeMutateSpatialKeyOnly(handle, keyBytes, logProbsMilli, count)
         }
     }
 

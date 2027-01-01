@@ -192,6 +192,9 @@ fun ZhuyinKeyboardRoot(
     onSpatial41Key: (IntArray, IntArray, Int) -> Unit = { symIds, _, count ->
         if (count > 0 && symIds.isNotEmpty()) onExactSymbol(symIds[0])
     },
+    onSpatialKey: (IntArray, IntArray, Int) -> Unit = { keyBytes, _, count ->
+        if (count > 0 && keyBytes.isNotEmpty()) onFuzzyKey(keyBytes[0].toChar())
+    },
     onPushTone: (Int) -> Unit,
     onCycleTone: () -> Unit,
     onLockHeadSyllable: (Int, Int) -> Unit,
@@ -468,6 +471,11 @@ fun ZhuyinKeyboardRoot(
                             pendingForgetCandidate = null
                             onFuzzyKey(keyByte)
                         },
+                        onSpatialKey = { keyBytes, logProbsMilli, count ->
+                            exactPickerKey = null
+                            pendingForgetCandidate = null
+                            onSpatialKey(keyBytes, logProbsMilli, count)
+                        },
                         onLongPressKey = { spec ->
                             exactPickerKey = spec
                         },
@@ -742,6 +750,7 @@ private fun NineGridKeyboardHost(
     cursorDragging: Boolean,
     triggerHaptic: () -> Unit,
     onFuzzyKey: (Char) -> Unit,
+    onSpatialKey: (IntArray, IntArray, Int) -> Unit,
     onLongPressKey: (KeySpec) -> Unit,
     onLockHeadSyllable: (Int, Int) -> Unit,
     onCycleTone: () -> Unit,
@@ -765,6 +774,30 @@ private fun NineGridKeyboardHost(
     val visual by keycapVisualStateFlow.collectAsState()
     val keyGap = KeyboardLayoutInvariants.KEY_GAP_DP.dp
     val showHeadSidebar = visual.hasTokens && visual.headSyllables.isNotEmpty()
+
+    // Nine-grid spatial x LM: SUC center taps stay plain fuzzy keys; only
+    // edge landings emit a neighbor-key distribution into Rust.
+    val dispatchNineGridTap: (KeySpec, Int, Int, Int, Float, Float, Float, Float) -> Unit =
+        { spec, rowIdx, colIdx, bucket, stableX, stableY, keyW, keyH ->
+            when (
+                val res = NineGridSpatialModel.resolve(
+                    layout = layout,
+                    row = rowIdx,
+                    col = colIdx,
+                    primaryKey = spec.keyByte,
+                    rawX = stableX,
+                    rawY = stableY,
+                    keyWidth = keyW,
+                    keyHeight = keyH,
+                    touchCalibrator = touchCalibrator,
+                    bucket = bucket,
+                )
+            ) {
+                is SpatialKeyResolution.Exact -> onFuzzyKey(res.keyByte)
+                is SpatialKeyResolution.Distribution ->
+                    onSpatialKey(res.keyBytes, res.logProbsMilli, res.count)
+            }
+        }
 
     Row(
         modifier = Modifier
@@ -838,7 +871,7 @@ private fun NineGridKeyboardHost(
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
-                            onTap = { onFuzzyKey(spec.keyByte) },
+                            onTapAt = { sx, sy, w, h -> dispatchNineGridTap(spec, 0, colIdx, bucket, sx, sy, w, h) },
                             onLongPress = { onLongPressKey(spec) },
                         )
                     }
@@ -886,7 +919,7 @@ private fun NineGridKeyboardHost(
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
-                            onTap = { onFuzzyKey(spec.keyByte) },
+                            onTapAt = { sx, sy, w, h -> dispatchNineGridTap(spec, 1, colIdx - 3, bucket, sx, sy, w, h) },
                             onLongPress = { onLongPressKey(spec) },
                         )
                     }
@@ -936,7 +969,7 @@ private fun NineGridKeyboardHost(
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
-                            onTap = { onFuzzyKey(spec.keyByte) },
+                            onTapAt = { sx, sy, w, h -> dispatchNineGridTap(spec, 2, colIdx - 6, bucket, sx, sy, w, h) },
                             onLongPress = { onLongPressKey(spec) },
                         )
                     }
@@ -993,7 +1026,9 @@ private fun NineGridKeyboardHost(
                                 isPrivateMode = isPrivateMode,
                                 disabled = cursorDragging,
                                 onTouchDownHaptic = triggerHaptic,
-                                onTap = { onFuzzyKey(k0.keyByte) },
+                                onTapAt = { sx, sy, w, h ->
+                                    dispatchNineGridTap(k0, 3, 0, touchCalibrator.bucketForGridCell(3, 0), sx, sy, w, h)
+                                },
                                 onLongPress = { onLongPressKey(k0) },
                             )
                             SpaceCursorKeyCap(
@@ -1026,7 +1061,9 @@ private fun NineGridKeyboardHost(
                                 isPrivateMode = isPrivateMode,
                                 disabled = cursorDragging,
                                 onTouchDownHaptic = triggerHaptic,
-                                onTap = { onFuzzyKey(kv.keyByte) },
+                                onTapAt = { sx, sy, w, h ->
+                                    dispatchNineGridTap(kv, 3, 2, touchCalibrator.bucketForGridCell(3, 2), sx, sy, w, h)
+                                },
                                 onLongPress = { onLongPressKey(kv) },
                             )
                         }
@@ -1046,7 +1083,9 @@ private fun NineGridKeyboardHost(
                                 isPrivateMode = isPrivateMode,
                                 disabled = cursorDragging,
                                 onTouchDownHaptic = triggerHaptic,
-                                onTap = { onFuzzyKey(k0.keyByte) },
+                                onTapAt = { sx, sy, w, h ->
+                                    dispatchNineGridTap(k0, 3, 0, touchCalibrator.bucketForGridCell(3, 0), sx, sy, w, h)
+                                },
                                 onLongPress = { onLongPressKey(k0) },
                             )
                             SpaceCursorKeyCap(
@@ -2622,7 +2661,7 @@ private fun NineGridKeyCap(
     isPrivateMode: Boolean,
     disabled: Boolean,
     onTouchDownHaptic: () -> Unit,
-    onTap: () -> Unit,
+    onTapAt: (stableX: Float, stableY: Float, keyW: Float, keyH: Float) -> Unit,
     onLongPress: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
@@ -2645,7 +2684,7 @@ private fun NineGridKeyCap(
                 rolloverEligible = true,
                 onPressedChange = { pressed = it },
                 onTouchDownHaptic = onTouchDownHaptic,
-                onTap = onTap,
+                onTapAt = onTapAt,
                 onLongPress = onLongPress,
             ),
         contentAlignment = Alignment.Center,

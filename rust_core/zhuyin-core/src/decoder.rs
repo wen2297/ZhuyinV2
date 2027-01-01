@@ -80,6 +80,11 @@ const EXPLICIT_TONE_BONUS: i32 = 140;
 /// Spatial model weight in permille when combining `log P_SM + lambda * log P_LM`
 /// in 41-key Weighted Syllable Lattice joint decoding.
 const SPATIAL_LOG_PROB_SCALE_PERMILLE: i32 = 1000;
+/// Nine-grid spatial span floor relative to the best span ending at the same
+/// position: syllables needing neighbor-key substitutions on every token at
+/// deep-edge penalties are dropped before DP, bounding lattice width. The
+/// primary-key path always survives (its log-prob is the reference).
+const SPATIAL_KEY_SPAN_RELATIVE_FLOOR: i32 = -1600;
 
 /// Tunable decoding parameters (milli-log10 units unless noted).
 ///
@@ -161,6 +166,17 @@ pub struct SpatialChoice {
     pub log_prob_milli: i16,
 }
 
+/// Single spatial candidate from a nine-grid edge touch point (primary fuzzy
+/// key + up to 3 immediate physical neighbor keys). `log_prob_milli` is
+/// normalized in milli-log10 (`0` for the closest key center, `<= 0` else).
+/// Nine-grid keys are large, so the UI only emits a distribution for edge
+/// landings; center (25% SUC anchor) taps stay plain `FuzzyKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpatialKeyChoice {
+    pub key_byte: u8,
+    pub log_prob_milli: i16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputToken {
     /// Fuzzy nine-grid key byte ('1'..'9', '0', 'v').
@@ -172,6 +188,16 @@ pub enum InputToken {
     Spatial41 {
         primary: u8,
         choices: [SpatialChoice; 4],
+        count: u8,
+    },
+    /// Nine-grid edge touch distribution: primary fuzzy key + up to 3 immediate
+    /// physical neighbor keys with 2D Gaussian spatial log-probabilities for
+    /// joint Spatial × LM lattice decoding. Each symbol belongs to exactly one
+    /// key per layout, so a syllable's spatial log-prob is the exact sum of
+    /// its symbols' key log-probs.
+    SpatialKey {
+        primary: u8,
+        choices: [SpatialKeyChoice; 4],
         count: u8,
     },
     /// Explicit tone anchor (1=一, 2=二ˊ, 3=三ˇ, 4=四ˋ, 5=輕˙).
@@ -686,6 +712,56 @@ impl DecoderEngine {
         true
     }
 
+    /// Push a nine-grid edge-touch spatial distribution (primary fuzzy key +
+    /// up to 3 immediate physical neighbor keys with 2D Gaussian spatial
+    /// log-probabilities in milli-log10). When `choices.len() == 1` (25% SUC
+    /// center anchor, or no neighbor inside the penalty budget), degrades to
+    /// strict `FuzzyKey` so the language model cannot hijack the key.
+    /// Decoding stays on the incremental nine-grid DP: only the new end
+    /// position is computed, exactly like a plain fuzzy key.
+    pub fn push_spatial_key(&mut self, choices: &[SpatialKeyChoice]) -> bool {
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS || self.layout.id.is_41_key() {
+            return false;
+        }
+        let mut sanitized = [SpatialKeyChoice {
+            key_byte: 0,
+            log_prob_milli: 0,
+        }; 4];
+        let mut count = 0usize;
+        for &c in choices {
+            let k = c.key_byte.to_ascii_lowercase();
+            if self.layout.symbols_for_key(k) == 0 {
+                continue;
+            }
+            if sanitized[..count].iter().any(|x| x.key_byte == k) {
+                continue;
+            }
+            sanitized[count] = SpatialKeyChoice {
+                key_byte: k,
+                log_prob_milli: c.log_prob_milli.min(0),
+            };
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        self.focus_span = None;
+        if count == 1 {
+            self.push_token_nine_grid(InputToken::FuzzyKey(sanitized[0].key_byte));
+        } else {
+            let primary = sanitized[0].key_byte;
+            self.push_token_nine_grid(InputToken::SpatialKey {
+                primary,
+                choices: sanitized,
+                count: count as u8,
+            });
+        }
+        true
+    }
+
     pub fn push_exact_symbol(&mut self, sym_id: u8) -> bool {
         if self.tokens.len() >= MAX_COMPOSING_TOKENS || sym_id >= 37 {
             return false;
@@ -914,7 +990,49 @@ impl DecoderEngine {
             InputToken::FuzzyKey(k) => self.layout.symbols_for_key(k),
             InputToken::ExactSymbol(sym) => 1u64 << sym,
             InputToken::Spatial41 { primary, .. } => 1u64 << primary,
+            InputToken::SpatialKey { choices, count, .. } => {
+                let mut mask = 0u64;
+                for c in &choices[..(count as usize).min(4)] {
+                    mask |= self.layout.symbols_for_key(c.key_byte);
+                }
+                mask
+            }
             InputToken::Tone(_) => 0,
+        }
+    }
+
+    /// Mask of the key the finger actually landed on (no neighbor widening).
+    /// Used for keycap dimming so an edge tap does not brighten neighbor keys.
+    #[inline]
+    fn token_primary_mask(&self, tok: InputToken) -> u64 {
+        match tok {
+            InputToken::SpatialKey { primary, .. } => self.layout.symbols_for_key(primary),
+            other => self.token_sym_mask(other),
+        }
+    }
+
+    /// Per-symbol spatial log-prob table for a nine-grid spatial token:
+    /// `table[sym]` is the log-prob of the (unique) choice key containing
+    /// `sym`, or `i16::MIN` when no choice key contains it. `None` for
+    /// non-spatial tokens (all-zero log-probs, fast path unchanged).
+    #[inline]
+    fn token_spatial_lp_table(&self, tok: InputToken) -> Option<[i16; 37]> {
+        match tok {
+            InputToken::SpatialKey { choices, count, .. } => {
+                let mut table = [i16::MIN; 37];
+                for c in &choices[..(count as usize).min(4)] {
+                    let mut mask = self.layout.symbols_for_key(c.key_byte);
+                    while mask != 0 {
+                        let sym = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if c.log_prob_milli > table[sym] {
+                            table[sym] = c.log_prob_milli;
+                        }
+                    }
+                }
+                Some(table)
+            }
+            _ => None,
         }
     }
 
@@ -1166,7 +1284,7 @@ impl DecoderEngine {
                             chunk.push(tc);
                         }
                     }
-                    InputToken::FuzzyKey(_) => {}
+                    InputToken::FuzzyKey(_) | InputToken::SpatialKey { .. } => {}
                 }
             }
             if !chunk.is_empty() {
@@ -1494,6 +1612,39 @@ impl DecoderEngine {
             return spans;
         }
 
+        self.collect_nine_grid_spans(sym_end, end_pos, tone_filter, false, &mut spans);
+        if spans.is_empty() && tone_filter != 0 {
+            self.collect_nine_grid_spans(sym_end, end_pos, 0, true, &mut spans);
+        }
+
+        // Conservative lattice bound: when spatial tokens widened the masks,
+        // drop spans far below the best span at this position before DP.
+        // Plain fuzzy input has all-zero log-probs and is untouched.
+        if spans.iter().any(|sp| sp.spatial_log_prob != 0) {
+            let best_lp = spans.iter().map(|sp| sp.spatial_log_prob).max().unwrap_or(0);
+            let floor = best_lp + SPATIAL_KEY_SPAN_RELATIVE_FLOOR;
+            spans.retain(|sp| sp.spatial_log_prob >= floor);
+            spans.sort_unstable_by(|a, b| b.spatial_log_prob.cmp(&a.spatial_log_prob));
+            // Bound worst-case lattice width (corner taps with 4 choices):
+            // keep the 20 highest-log-prob syllables per start position.
+            let mut per_start = [0usize; 4];
+            spans.retain(|sp| {
+                let slot = (end_pos - sp.start as usize).min(3);
+                per_start[slot] += 1;
+                per_start[slot] <= 20
+            });
+        }
+        spans
+    }
+
+    fn collect_nine_grid_spans(
+        &self,
+        sym_end: usize,
+        end_pos: usize,
+        tone_filter: u8,
+        tone_mismatch: bool,
+        spans: &mut Vec<SylSpan>,
+    ) {
         for len in 1..=3usize {
             if len > sym_end {
                 break;
@@ -1515,51 +1666,38 @@ impl DecoderEngine {
                     0
                 },
             ];
+            let lp_tables: [Option<[i16; 37]>; 3] = [
+                self.token_spatial_lp_table(self.tokens[start]),
+                if len >= 2 {
+                    self.token_spatial_lp_table(self.tokens[start + 1])
+                } else {
+                    None
+                },
+                if len >= 3 {
+                    self.token_spatial_lp_table(self.tokens[start + 2])
+                } else {
+                    None
+                },
+            ];
             self.match_syllables_for_masks(
                 start as u16,
                 end_pos,
                 len,
                 &masks,
+                &lp_tables,
                 tone_filter,
-                false,
-                &mut spans,
+                tone_mismatch,
+                spans,
             );
         }
+    }
 
-        if spans.is_empty() && tone_filter != 0 {
-            for len in 1..=3usize {
-                if len > sym_end {
-                    break;
-                }
-                let start = sym_end - len;
-                if matches!(self.tokens[start], InputToken::Tone(_)) {
-                    break;
-                }
-                let masks: [u64; 3] = [
-                    self.token_sym_mask(self.tokens[start]),
-                    if len >= 2 {
-                        self.token_sym_mask(self.tokens[start + 1])
-                    } else {
-                        0
-                    },
-                    if len >= 3 {
-                        self.token_sym_mask(self.tokens[start + 2])
-                    } else {
-                        0
-                    },
-                ];
-                self.match_syllables_for_masks(
-                    start as u16,
-                    end_pos,
-                    len,
-                    &masks,
-                    0,
-                    true,
-                    &mut spans,
-                );
-            }
+    #[inline]
+    fn sym_spatial_lp(table: &Option<[i16; 37]>, sym: u8) -> i32 {
+        match table {
+            Some(t) => t[sym as usize] as i32,
+            None => 0,
         }
-        spans
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1569,12 +1707,13 @@ impl DecoderEngine {
         end_pos: usize,
         len: usize,
         masks: &[u64; 3],
+        lp_tables: &[Option<[i16; 37]>; 3],
         tone_filter: u8,
         tone_mismatch: bool,
         out: &mut Vec<SylSpan>,
     ) {
         let head_lock = self.head_syllable_lock;
-        let mut push_if_valid = |init: u8, med: u8, fin: u8| {
+        let mut push_if_valid = |init: u8, med: u8, fin: u8, spatial_log_prob: i32| {
             if let Some(sid) = self.phonology.lookup_syllable(init, med, fin) {
                 // Enforce Lingxi left-sidebar head-syllable lock at token 0
                 if start == 0 {
@@ -1595,7 +1734,7 @@ impl DecoderEngine {
                     syllable_id: sid,
                     tone_filter,
                     tone_mismatch,
-                    spatial_log_prob: 0,
+                    spatial_log_prob,
                 });
             }
         };
@@ -1606,12 +1745,13 @@ impl DecoderEngine {
                 while m != 0 {
                     let s = m.trailing_zeros() as u8;
                     m &= m - 1;
+                    let lp = Self::sym_spatial_lp(&lp_tables[0], s);
                     if is_initial(s) {
-                        push_if_valid(s, NONE_SYM, NONE_SYM);
+                        push_if_valid(s, NONE_SYM, NONE_SYM, lp);
                     } else if is_medial(s) {
-                        push_if_valid(NONE_SYM, s, NONE_SYM);
+                        push_if_valid(NONE_SYM, s, NONE_SYM, lp);
                     } else if is_final(s) {
-                        push_if_valid(NONE_SYM, NONE_SYM, s);
+                        push_if_valid(NONE_SYM, NONE_SYM, s, lp);
                     }
                 }
             }
@@ -1622,16 +1762,18 @@ impl DecoderEngine {
                 while a != 0 {
                     let s0 = a.trailing_zeros() as u8;
                     a &= a - 1;
+                    let lp0 = Self::sym_spatial_lp(&lp_tables[0], s0);
                     let mut b = m1;
                     while b != 0 {
                         let s1 = b.trailing_zeros() as u8;
                         b &= b - 1;
+                        let lp = lp0 + Self::sym_spatial_lp(&lp_tables[1], s1);
                         if is_initial(s0) && is_medial(s1) {
-                            push_if_valid(s0, s1, NONE_SYM);
+                            push_if_valid(s0, s1, NONE_SYM, lp);
                         } else if is_initial(s0) && is_final(s1) {
-                            push_if_valid(s0, NONE_SYM, s1);
+                            push_if_valid(s0, NONE_SYM, s1, lp);
                         } else if is_medial(s0) && is_final(s1) {
-                            push_if_valid(NONE_SYM, s0, s1);
+                            push_if_valid(NONE_SYM, s0, s1, lp);
                         }
                     }
                 }
@@ -1646,15 +1788,18 @@ impl DecoderEngine {
                 while a != 0 {
                     let s0 = a.trailing_zeros() as u8;
                     a &= a - 1;
+                    let lp0 = Self::sym_spatial_lp(&lp_tables[0], s0);
                     let mut b = b_all;
                     while b != 0 {
                         let s1 = b.trailing_zeros() as u8;
                         b &= b - 1;
+                        let lp01 = lp0 + Self::sym_spatial_lp(&lp_tables[1], s1);
                         let mut c = c_all;
                         while c != 0 {
                             let s2 = c.trailing_zeros() as u8;
                             c &= c - 1;
-                            push_if_valid(s0, s1, s2);
+                            let lp = lp01 + Self::sym_spatial_lp(&lp_tables[2], s2);
+                            push_if_valid(s0, s1, s2, lp);
                         }
                     }
                 }
@@ -1856,9 +2001,17 @@ impl DecoderEngine {
                 new_dag_edges.push(locked_edge);
             }
         } else {
-            let mut matched_entries: Vec<LexiconEntry<'_>> =
-                Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
-
+            // Collect trie transitions first, dedup dominated variants, then
+            // emit edges once per kept transition. Spatial widening (41-key
+            // neighbors / nine-grid neighbor keys) multiplies span x state
+            // combinations that land on the same trie node; emitting edges
+            // for every variant was the hot-path blowup (nine-grid all-edge
+            // taps measured ~4.4ms/key push-only desktop vs ~0.67ms plain).
+            // Same (phrase_start, node, req_tones, tone_mismatch) means the
+            // same entry set, so keeping the best prefix+spatial variant is
+            // dominance-safe; only the reading of a same-text candidate can
+            // come from the kept variant.
+            let mut transitions: Vec<TriePrefixState> = Vec::new();
             for &span in spans {
                 let start = span.start as usize;
 
@@ -1870,8 +2023,7 @@ impl DecoderEngine {
                             syl_ids[0] = span.syllable_id;
                             let mut req_tones = [0u8; MAX_PHRASE_SYLLABLES];
                             req_tones[0] = span.tone_filter;
-
-                            new_trie_states.push(TriePrefixState {
+                            transitions.push(TriePrefixState {
                                 phrase_start: span.start,
                                 node_id: root_node,
                                 syl_len: 1,
@@ -1881,34 +2033,13 @@ impl DecoderEngine {
                                 tone_mismatch: span.tone_mismatch,
                                 spatial_log_prob: span.spatial_log_prob,
                             });
-
-                            matched_entries.clear();
-                            self.lexicon.collect_matching_entries(
-                                root_node,
-                                &req_tones[..1],
-                                MAX_ENTRIES_PER_NODE_DP,
-                                &mut matched_entries,
-                            );
-                            self.emit_edges_and_expand(
-                                start,
-                                end_pos,
-                                1,
-                                &syl_ids,
-                                &req_tones[..1],
-                                span.tone_mismatch,
-                                span.spatial_log_prob,
-                                &matched_entries,
-                                &mut new_dag_edges,
-                                &mut candidates_beam,
-                            );
                         }
                     }
                 }
 
                 // 2. Depth 2..=MAX_PHRASE_SYLLABLES extending memoized `trie_states[start]`
                 if !self.trie_states[start].is_empty() {
-                    let prev_states = self.trie_states[start].clone();
-                    for prev_st in &prev_states {
+                    for prev_st in &self.trie_states[start] {
                         if (prev_st.syl_len as usize) >= MAX_PHRASE_SYLLABLES {
                             continue;
                         }
@@ -1923,42 +2054,66 @@ impl DecoderEngine {
                             syl_ids[new_len - 1] = span.syllable_id;
                             let mut req_tones = prev_st.req_tones;
                             req_tones[new_len - 1] = span.tone_filter;
-                            let any_mismatch = prev_st.tone_mismatch || span.tone_mismatch;
-                            let total_spatial_lp = prev_st.spatial_log_prob + span.spatial_log_prob;
-
-                            new_trie_states.push(TriePrefixState {
+                            transitions.push(TriePrefixState {
                                 phrase_start: prev_st.phrase_start,
                                 node_id: next_node,
                                 syl_len: new_len as u8,
                                 syl_ids,
                                 req_tones,
                                 best_prefix_score: prev_st.best_prefix_score,
-                                tone_mismatch: any_mismatch,
-                                spatial_log_prob: total_spatial_lp,
+                                tone_mismatch: prev_st.tone_mismatch || span.tone_mismatch,
+                                spatial_log_prob: prev_st.spatial_log_prob
+                                    + span.spatial_log_prob,
                             });
-
-                            matched_entries.clear();
-                            self.lexicon.collect_matching_entries(
-                                next_node,
-                                &req_tones[..new_len],
-                                MAX_ENTRIES_PER_NODE_DP,
-                                &mut matched_entries,
-                            );
-                            self.emit_edges_and_expand(
-                                prev_st.phrase_start as usize,
-                                end_pos,
-                                new_len as u8,
-                                &syl_ids,
-                                &req_tones[..new_len],
-                                any_mismatch,
-                                total_spatial_lp,
-                                &matched_entries,
-                                &mut new_dag_edges,
-                                &mut candidates_beam,
-                            );
                         }
                     }
                 }
+            }
+
+            // Dedup dominated transitions (keep max prefix + spatial score).
+            let mut best_idx: FxHashMap<(u16, u32, [u8; MAX_PHRASE_SYLLABLES], bool), usize> =
+                FxHashMap::default();
+            let mut deduped: Vec<TriePrefixState> = Vec::with_capacity(transitions.len());
+            for st in transitions {
+                let key = (st.phrase_start, st.node_id, st.req_tones, st.tone_mismatch);
+                match best_idx.get(&key) {
+                    Some(&idx) => {
+                        let cur = &deduped[idx];
+                        if st.best_prefix_score + st.spatial_log_prob
+                            > cur.best_prefix_score + cur.spatial_log_prob
+                        {
+                            deduped[idx] = st;
+                        }
+                    }
+                    None => {
+                        best_idx.insert(key, deduped.len());
+                        deduped.push(st);
+                    }
+                }
+            }
+            new_trie_states = deduped;
+
+            let mut matched_entries: Vec<LexiconEntry<'_>> =
+                Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
+            for st in &new_trie_states {
+                matched_entries.clear();
+                self.lexicon.collect_matching_entries(
+                    st.node_id,
+                    &st.req_tones[..st.syl_len as usize],
+                    MAX_ENTRIES_PER_NODE_DP,
+                    &mut matched_entries,
+                );
+                self.collect_edges(
+                    st.phrase_start as usize,
+                    end_pos,
+                    st.syl_len,
+                    &st.syl_ids,
+                    &st.req_tones[..st.syl_len as usize],
+                    st.tone_mismatch,
+                    st.spatial_log_prob,
+                    &matched_entries,
+                    &mut new_dag_edges,
+                );
             }
         }
 
@@ -1985,11 +2140,59 @@ impl DecoderEngine {
                 }
             }
         }
+        let mut trusted_edge: Option<DagPhraseEdge> = None;
         if let Some((best_idx, best_sc)) = best_direct {
             if second_direct_score == i32::MIN || best_sc >= second_direct_score + 250 {
                 new_dag_edges[best_idx].base_step_score += self.params.trusted_dict_hit_bonus;
-                let trusted_edge = new_dag_edges[best_idx].clone();
-                self.expand_single_edge(&trusted_edge, &mut candidates_beam);
+                trusted_edge = Some(new_dag_edges[best_idx].clone());
+            }
+        }
+
+        // Edge prune before beam expansion: spatial widening can emit ~500
+        // edges/position, each expanding to 10 prev beam nodes with bigram
+        // lookups, only to prune the beam back to 96. Keep the top edges by
+        // an upper-bound key (best prev score at start + base step score);
+        // the trusted edge is force-kept. Plain fuzzy input emits ~100
+        // edges/position and is mostly below the cap.
+        const MAX_EXPAND_EDGES_PER_POS: usize = 128;
+        if new_dag_edges.len() > MAX_EXPAND_EDGES_PER_POS {
+            let beam_best: Vec<i32> = (0..=end_pos)
+                .map(|pos| self.beam[pos].first().map(|n| n.score).unwrap_or(i32::MIN / 2))
+                .collect();
+            new_dag_edges.sort_unstable_by(|a, b| {
+                let ka = beam_best[a.start as usize] + a.base_step_score;
+                let kb = beam_best[b.start as usize] + b.base_step_score;
+                kb.cmp(&ka)
+            });
+            new_dag_edges.truncate(MAX_EXPAND_EDGES_PER_POS);
+            if let Some(te) = &trusted_edge {
+                if !new_dag_edges.iter().any(|e| {
+                    e.start == te.start
+                        && e.text == te.text
+                        && e.base_step_score == te.base_step_score
+                }) {
+                    new_dag_edges.push(te.clone());
+                }
+            }
+        }
+
+        // Expand kept edges into beam candidates (prev indices cached per start).
+        {
+            let mut prev_cache: Vec<(usize, Vec<usize>)> = Vec::new();
+            for edge in &new_dag_edges {
+                if edge.locked {
+                    continue; // locked edge already expanded above
+                }
+                let start = edge.start as usize;
+                let idx = match prev_cache.iter().position(|(s, _)| *s == start) {
+                    Some(i) => i,
+                    None => {
+                        prev_cache.push((start, self.diverse_prev_indices(start)));
+                        prev_cache.len() - 1
+                    }
+                };
+                let prev_indices = &prev_cache[idx].1;
+                self.expand_single_edge_with_prev(edge, prev_indices, &mut candidates_beam);
             }
         }
 
@@ -2046,7 +2249,8 @@ impl DecoderEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_edges_and_expand(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_edges(
         &self,
         phrase_start: usize,
         end_pos: usize,
@@ -2057,7 +2261,6 @@ impl DecoderEngine {
         spatial_log_prob: i32,
         entries: &[LexiconEntry<'_>],
         out_edges: &mut Vec<DagPhraseEdge>,
-        out_beam: &mut Vec<BeamNode>,
     ) {
         if entries.is_empty() || self.beam[phrase_start].is_empty() {
             return;
@@ -2101,39 +2304,50 @@ impl DecoderEngine {
                 locked: false,
                 tone_mismatch,
             };
-            self.expand_single_edge(&edge, out_beam);
             out_edges.push(edge);
         }
     }
 
+    /// Diversity-aware prev selection: scan up to 40 beam nodes but expand
+    /// at most 10, at most 1 per last word (the best path per last word is
+    /// what the bigram sees). A plain top-10 cut is filled by variants of a
+    /// few last words, so a path ending in 搭 never reaches the 捷運 edge
+    /// where its bigram bonus applies. Computed once per phrase_start and
+    /// shared by every edge emitted from that start.
+    fn diverse_prev_indices(&self, start: usize) -> Vec<usize> {
+        let mut prev_indices: Vec<usize> = Vec::with_capacity(10);
+        // At most 10 distinct last words: linear scan beats a HashMap.
+        let mut seen_last_words: Vec<&str> = Vec::with_capacity(10);
+        for (idx, node) in self.beam[start].iter().take(40).enumerate() {
+            let last = &*node.phrase_text;
+            if seen_last_words.contains(&last) {
+                continue;
+            }
+            seen_last_words.push(last);
+            prev_indices.push(idx);
+            if prev_indices.len() >= 10 {
+                break;
+            }
+        }
+        prev_indices
+    }
+
     fn expand_single_edge(&self, edge: &DagPhraseEdge, out_beam: &mut Vec<BeamNode>) {
+        let prev_indices = self.diverse_prev_indices(edge.start as usize);
+        self.expand_single_edge_with_prev(edge, &prev_indices, out_beam);
+    }
+
+    fn expand_single_edge_with_prev(
+        &self,
+        edge: &DagPhraseEdge,
+        prev_indices: &[usize],
+        out_beam: &mut Vec<BeamNode>,
+    ) {
         let start = edge.start as usize;
         if self.beam[start].is_empty() {
             return;
         }
-        // Diversity-aware prev selection: scan up to 40 beam nodes but
-        // expand at most 10, at most 1 per last word (the best path per
-        // last word is what the bigram sees). A plain top-10 cut
-        // is filled by variants of a few last words, so a path ending in
-        // 搭 never reaches the 捷運 edge where its bigram bonus applies.
-        let mut prev_indices: Vec<usize> = Vec::with_capacity(10);
-        {
-            // At most 10 distinct last words: linear scan beats a HashMap
-            // allocation per emitted edge.
-            let mut seen_last_words: Vec<&str> = Vec::with_capacity(10);
-            for (idx, node) in self.beam[start].iter().take(40).enumerate() {
-                let last = &*node.phrase_text;
-                if seen_last_words.contains(&last) {
-                    continue;
-                }
-                seen_last_words.push(last);
-                prev_indices.push(idx);
-                if prev_indices.len() >= 10 {
-                    break;
-                }
-            }
-        }
-        for prev_idx in prev_indices {
+        for &prev_idx in prev_indices {
             let prev_node = &self.beam[start][prev_idx];
             let bigram_bonus = if start == 0 {
                 self.compute_left_context_bigram(&edge.text)
@@ -2490,9 +2704,29 @@ impl DecoderEngine {
                     0
                 },
             ];
+            let lp_tables: [Option<[i16; 37]>; 3] = [
+                self.token_spatial_lp_table(self.tokens[0]),
+                if sym_end >= 2 {
+                    self.token_spatial_lp_table(self.tokens[1])
+                } else {
+                    None
+                },
+                if sym_end >= 3 {
+                    self.token_spatial_lp_table(self.tokens[2])
+                } else {
+                    None
+                },
+            ];
             let mut tmp_spans = Vec::new();
             // Temporarily evaluate without head_syllable_lock filter
-            self.match_syllables_unfiltered(0, sym_end, &masks, tone_filter, &mut tmp_spans);
+            self.match_syllables_unfiltered(
+                0,
+                sym_end,
+                &masks,
+                &lp_tables,
+                tone_filter,
+                &mut tmp_spans,
+            );
             for sp in tmp_spans {
                 if !seen.insert((sp.syllable_id, end_pos)) {
                     continue;
@@ -2506,7 +2740,7 @@ impl DecoderEngine {
                     .map(|e| e.score as i32)
                     .unwrap_or(-9000);
                 // Prefer longer valid starting syllables slightly (e.g. ㄊㄞ over bare ㄜ)
-                let rank_sc = best_entry_sc + (sym_end as i32) * 420;
+                let rank_sc = best_entry_sc + (sym_end as i32) * 420 + sp.spatial_log_prob;
                 let selected = self.head_syllable_lock == Some((sp.syllable_id, end_pos));
                 scored.push((
                     rank_sc,
@@ -2533,10 +2767,11 @@ impl DecoderEngine {
         start: u16,
         len: usize,
         masks: &[u64; 3],
+        lp_tables: &[Option<[i16; 37]>; 3],
         tone_filter: u8,
         out: &mut Vec<SylSpan>,
     ) {
-        let mut push_if_valid = |init: u8, med: u8, fin: u8| {
+        let mut push_if_valid = |init: u8, med: u8, fin: u8, spatial_log_prob: i32| {
             if let Some(sid) = self.phonology.lookup_syllable(init, med, fin) {
                 if tone_filter != 0 {
                     let valid_tones = self.phonology.valid_tones_mask(sid);
@@ -2549,7 +2784,7 @@ impl DecoderEngine {
                     syllable_id: sid,
                     tone_filter,
                     tone_mismatch: false,
-                    spatial_log_prob: 0,
+                    spatial_log_prob,
                 });
             }
         };
@@ -2559,12 +2794,13 @@ impl DecoderEngine {
                 while m != 0 {
                     let s = m.trailing_zeros() as u8;
                     m &= m - 1;
+                    let lp = Self::sym_spatial_lp(&lp_tables[0], s);
                     if is_initial(s) {
-                        push_if_valid(s, NONE_SYM, NONE_SYM);
+                        push_if_valid(s, NONE_SYM, NONE_SYM, lp);
                     } else if is_medial(s) {
-                        push_if_valid(NONE_SYM, s, NONE_SYM);
+                        push_if_valid(NONE_SYM, s, NONE_SYM, lp);
                     } else if is_final(s) {
-                        push_if_valid(NONE_SYM, NONE_SYM, s);
+                        push_if_valid(NONE_SYM, NONE_SYM, s, lp);
                     }
                 }
             }
@@ -2573,16 +2809,18 @@ impl DecoderEngine {
                 while a != 0 {
                     let s0 = a.trailing_zeros() as u8;
                     a &= a - 1;
+                    let lp0 = Self::sym_spatial_lp(&lp_tables[0], s0);
                     let mut b = masks[1];
                     while b != 0 {
                         let s1 = b.trailing_zeros() as u8;
                         b &= b - 1;
+                        let lp = lp0 + Self::sym_spatial_lp(&lp_tables[1], s1);
                         if is_initial(s0) && is_medial(s1) {
-                            push_if_valid(s0, s1, NONE_SYM);
+                            push_if_valid(s0, s1, NONE_SYM, lp);
                         } else if is_initial(s0) && is_final(s1) {
-                            push_if_valid(s0, NONE_SYM, s1);
+                            push_if_valid(s0, NONE_SYM, s1, lp);
                         } else if is_medial(s0) && is_final(s1) {
-                            push_if_valid(NONE_SYM, s0, s1);
+                            push_if_valid(NONE_SYM, s0, s1, lp);
                         }
                     }
                 }
@@ -2597,15 +2835,18 @@ impl DecoderEngine {
                 while a != 0 {
                     let s0 = a.trailing_zeros() as u8;
                     a &= a - 1;
+                    let lp0 = Self::sym_spatial_lp(&lp_tables[0], s0);
                     let mut b = b_all;
                     while b != 0 {
                         let s1 = b.trailing_zeros() as u8;
                         b &= b - 1;
+                        let lp01 = lp0 + Self::sym_spatial_lp(&lp_tables[1], s1);
                         let mut c = c_all;
                         while c != 0 {
                             let s2 = c.trailing_zeros() as u8;
                             c &= c - 1;
-                            push_if_valid(s0, s1, s2);
+                            let lp = lp01 + Self::sym_spatial_lp(&lp_tables[2], s2);
+                            push_if_valid(s0, s1, s2, lp);
                         }
                     }
                 }
@@ -2636,7 +2877,8 @@ impl DecoderEngine {
             .filter_map(|(i, t)| match t {
                 InputToken::FuzzyKey(_)
                 | InputToken::ExactSymbol(_)
-                | InputToken::Spatial41 { .. } => Some(i),
+                | InputToken::Spatial41 { .. }
+                | InputToken::SpatialKey { .. } => Some(i),
                 _ => None,
             })
             .collect();
@@ -2666,6 +2908,21 @@ impl DecoderEngine {
                     .layout
                     .adjacent_keys(orig_k)
                     .iter()
+                    .map(|&adj_k| InputToken::FuzzyKey(adj_k))
+                    .collect(),
+                InputToken::SpatialKey {
+                    primary,
+                    choices,
+                    count,
+                } => self
+                    .layout
+                    .adjacent_keys(primary)
+                    .iter()
+                    .filter(|&&adj_k| {
+                        !choices[..(count as usize).min(4)]
+                            .iter()
+                            .any(|c| c.key_byte == adj_k)
+                    })
                     .map(|&adj_k| InputToken::FuzzyKey(adj_k))
                     .collect(),
                 InputToken::ExactSymbol(sym) | InputToken::Spatial41 { primary: sym, .. }
@@ -2742,7 +2999,14 @@ impl DecoderEngine {
                         0
                     },
                 ];
-                self.match_syllables_unfiltered(start as u16, len, &masks, tone_filter, &mut spans);
+                self.match_syllables_unfiltered(
+                    start as u16,
+                    len,
+                    &masks,
+                    &[None, None, None],
+                    tone_filter,
+                    &mut spans,
+                );
             }
 
             for span in spans {
@@ -2883,9 +3147,9 @@ impl DecoderEngine {
         if n == 0 || matches!(self.tokens[n - 1], InputToken::Tone(_)) {
             return ALL_SYMBOLS_MASK;
         }
-        let last_mask = self.token_sym_mask(self.tokens[n - 1]);
+        let last_mask = self.token_primary_mask(self.tokens[n - 1]);
         let prev_mask = if n >= 2 && !matches!(self.tokens[n - 2], InputToken::Tone(_)) {
-            self.token_sym_mask(self.tokens[n - 2])
+            self.token_primary_mask(self.tokens[n - 2])
         } else {
             0
         };
@@ -2985,7 +3249,7 @@ impl DecoderEngine {
                         out.push(ch);
                     }
                 }
-                InputToken::FuzzyKey(k) => {
+                InputToken::FuzzyKey(k) | InputToken::SpatialKey { primary: k, .. } => {
                     let mask = self.layout.symbols_for_key(k);
                     if mask != 0 {
                         let first_sym = mask.trailing_zeros() as u8;
@@ -3181,9 +3445,20 @@ impl DecoderEngine {
             let mut demoted: Vec<HeadCandidate<'_>> = Vec::new();
             let mut tmp_entries: Vec<LexiconEntry<'_>> = Vec::new();
 
+            // Dedup head states by (end_p, node, req_tones): spatial widening
+            // creates many variants landing on the same trie node with the
+            // same entry set; only the best spatial variant can win.
+            let mut seen_head_nodes: FxHashSet<(usize, u32, [u8; MAX_PHRASE_SYLLABLES])> =
+                FxHashSet::default();
             for end_p in (1..=n).rev() {
-                for st in &self.trie_states[end_p] {
-                    if st.phrase_start != 0 {
+                // Best spatial variant first so dedup keeps it.
+                let mut head_states: Vec<&TriePrefixState> = self.trie_states[end_p]
+                    .iter()
+                    .filter(|st| st.phrase_start == 0)
+                    .collect();
+                head_states.sort_unstable_by(|a, b| b.spatial_log_prob.cmp(&a.spatial_log_prob));
+                for st in head_states {
+                    if !seen_head_nodes.insert((end_p, st.node_id, st.req_tones)) {
                         continue;
                     }
                     let req = &st.req_tones[..st.syl_len as usize];
@@ -3203,7 +3478,8 @@ impl DecoderEngine {
                         let sort_score = (entry.score as i32)
                             + ((st.syl_len as i32) - 1) * self.params.phrase_length_compensation_per_syl
                             + personal_boost
-                            + bg;
+                            + bg
+                            + st.spatial_log_prob;
 
                         let cand = HeadCandidate {
                             text: entry.text,

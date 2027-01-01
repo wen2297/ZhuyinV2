@@ -3,7 +3,9 @@
 //! Usage: cargo run --release --example bench_decode -- [lexicon_path]
 use std::sync::Arc;
 use std::time::Instant;
-use zhuyin_core::{snapshot_to_json, DecoderEngine, LayoutId, SpatialChoice, StaticLexicon};
+use zhuyin_core::{
+    snapshot_to_json, DecoderEngine, LayoutId, SpatialChoice, SpatialKeyChoice, StaticLexicon,
+};
 
 fn pct(mut v: Vec<u128>, p: usize) -> u128 {
     v.sort_unstable();
@@ -120,4 +122,50 @@ fn main() {
         }
     }
     report("F 41key spatial4 per-key push+snapshot72+json", spatial);
+
+    // G/H: nine-grid spatial edge landings (primary + 2 neighbor keys).
+    // G = worst case, every tap on a key edge; H = realistic mix, 1 edge
+    // tap in 4, the rest plain fuzzy (SUC center anchor path).
+    fn neighbors_of(k: u8) -> &'static [u8] {
+        match k {
+            b'1' => b"24",
+            b'2' => b"135",
+            b'3' => b"26",
+            b'4' => b"157",
+            b'5' => b"2468",
+            b'6' => b"359",
+            b'7' => b"480",
+            b'8' => b"579",
+            b'9' => b"68v",
+            b'0' => b"7",
+            b'v' => b"9",
+            _ => b"",
+        }
+    }
+    for (name, edge_every) in [("G 9grid spatial-edge every key", 1usize), ("H 9grid spatial-edge 1-in-4", 4)] {
+        let mut v = Vec::new();
+        for _ in 0..rounds {
+            let mut e = DecoderEngine::new(lex.clone(), LayoutId::Daqian11);
+            for (i, &k) in keys.iter().enumerate() {
+                let t = Instant::now();
+                if i % edge_every == 0 {
+                    let nbrs = neighbors_of(k);
+                    let mut choices = vec![SpatialKeyChoice { key_byte: k, log_prob_milli: -50 }];
+                    if let Some(&n0) = nbrs.first() {
+                        choices.push(SpatialKeyChoice { key_byte: n0, log_prob_milli: -280 });
+                    }
+                    if let Some(&n1) = nbrs.get(1) {
+                        choices.push(SpatialKeyChoice { key_byte: n1, log_prob_milli: -560 });
+                    }
+                    e.push_spatial_key(&choices);
+                } else {
+                    e.push_fuzzy_key(k);
+                }
+                let snap = e.snapshot(1, 72);
+                let _ = snapshot_to_json(&snap);
+                v.push(t.elapsed().as_micros());
+            }
+        }
+        report(&format!("{name} per-key push+snapshot72+json"), v);
+    }
 }

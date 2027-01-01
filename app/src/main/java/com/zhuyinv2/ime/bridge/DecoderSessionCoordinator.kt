@@ -256,6 +256,33 @@ class DecoderSessionCoordinator(
     }
 
     /**
+     * Nine-grid edge-touch spatial distribution (primary fuzzy key + up to 3
+     * immediate physical neighbor keys with Gaussian log-probabilities) into
+     * the Rust joint Spatial x LM lattice. Center/SUC taps never reach here;
+     * they stay plain [pushFuzzyKey]. Coalesces during rollover bursts.
+     */
+    fun pushSpatialKey(
+        keyBytes: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        if (count <= 0 || keyBytes.isEmpty()) return
+        if (count == 1) {
+            pushFuzzyKey(keyBytes[0].toChar(), onResult)
+            return
+        }
+        val keyCopy = keyBytes.copyOf(count)
+        val probCopy = logProbsMilli.copyOf(count)
+        submitCustomSpeculative(
+            mutate = { backend.mutateSpatialKeyOnly(keyCopy, probCopy, count) },
+            stage = LatencyRecorder.Stage.KEY_DECODE,
+            decode = { sid -> backend.pushSpatialKey(keyCopy, probCopy, count, sid, topK) },
+            onResult = onResult,
+        )
+    }
+
+    /**
      * Phase 3A anti-pollution guard: rolls back the most recent personal-lexicon learning
      * transaction if the user backspaced it within 3 seconds of committing.
      */

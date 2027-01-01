@@ -1,4 +1,4 @@
-use crate::decoder::{DecoderEngine, SpatialChoice, MAX_BEAM_NODES};
+use crate::decoder::{DecoderEngine, SpatialChoice, SpatialKeyChoice, MAX_BEAM_NODES};
 use crate::layout::{compute_collision_metrics, LayoutId, LayoutMap};
 use crate::lexicon::StaticLexicon;
 use crate::personal_lexicon::{is_ambiguous_ending_word, PersonalLexicon};
@@ -564,7 +564,10 @@ fn test_conservative_adjacent_key_correction_at_slot_4() {
     let lex = load_real_lexicon();
     let mut engine = DecoderEngine::new(lex, LayoutId::Daqian11);
 
-    for b in b"63993v1" {
+    // 演算法 = 6399301; last syllable initial mistyped '7' for '0'
+    // (bottom row is [0, space, v] since the 2027-01-01 swap, so '0'
+    // is orthogonally adjacent to '7' above it, no longer to 'v').
+    for b in b"6399371" {
         assert!(engine.push_fuzzy_key(*b));
     }
     let snap = engine.snapshot(1, 10);
@@ -1277,3 +1280,122 @@ fn test_phase3a_personal_anti_pollution_and_context_window() {
     assert_eq!(engine.left_context(), "台北車站吃晚餐".chars().skip(1).collect::<String>());
 }
 
+
+/// Nine-grid spatial x LM joint decoding (batch 2): edge landings carry the
+/// primary fuzzy key + neighbor keys with Gaussian log-probs into the same
+/// incremental DP; 25% SUC center taps degrade to plain FuzzyKey.
+#[test]
+fn test_nine_grid_spatial_key_joint_decoding() {
+    let lex = load_real_lexicon();
+    let choice = |key_byte: u8, log_prob_milli: i16| SpatialKeyChoice {
+        key_byte,
+        log_prob_milli,
+    };
+    let top1 = |e: &DecoderEngine| {
+        e.snapshot(1, 72)
+            .candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default()
+    };
+
+    // Plain mistap: finger landed on '8' meaning '7' (你好 = 7688).
+    let mut plain = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    for k in b"8688" {
+        plain.push_fuzzy_key(*k);
+    }
+    assert_ne!(top1(&plain), "你好", "plain mistap must not magically decode");
+
+    // Edge landing on '8' toward '7': neighbor key rescues 你好 via LM.
+    let mut edge = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    assert!(edge.push_spatial_key(&[choice(b'8', -60), choice(b'7', -150)]));
+    for k in b"688" {
+        edge.push_fuzzy_key(*k);
+    }
+    assert_eq!(top1(&edge), "你好", "edge spatial distribution must rescue 你好");
+
+    // Longer phrase: first tap landed on '5' toward '4' (台北車站 = 42156733).
+    let mut edge2 = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    assert!(edge2.push_spatial_key(&[choice(b'5', -80), choice(b'4', -160)]));
+    for k in b"2156733" {
+        edge2.push_fuzzy_key(*k);
+    }
+    assert_eq!(top1(&edge2), "台北車站");
+
+    // Primary key correct + weak neighbor must NOT hijack the exact reading.
+    let mut exact = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    assert!(exact.push_spatial_key(&[choice(b'7', 0), choice(b'8', -600)]));
+    for k in b"688" {
+        exact.push_fuzzy_key(*k);
+    }
+    assert_eq!(top1(&exact), "你好", "weak neighbor must not hijack primary");
+
+    // Spatial penalty is monotone: a weaker neighbor scores the rescued
+    // candidate strictly lower (joint log P_SM + log P_LM, not a free pass).
+    let score_of = |neighbor_lp: i16| {
+        let mut e = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+        e.push_spatial_key(&[choice(b'8', 0), choice(b'7', neighbor_lp)]);
+        for k in b"688" {
+            e.push_fuzzy_key(*k);
+        }
+        e.snapshot(1, 72)
+            .candidates
+            .iter()
+            .find(|c| c.text == "你好")
+            .map(|c| c.score)
+            .expect("你好 candidate")
+    };
+    assert!(score_of(-150) > score_of(-700));
+
+    // SUC anchor: single-choice spatial == plain fuzzy, candidate-for-candidate.
+    let mut suc = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    assert!(suc.push_spatial_key(&[choice(b'7', 0)]));
+    for k in b"688" {
+        suc.push_fuzzy_key(*k);
+    }
+    let mut fuzzy = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    for k in b"7688" {
+        fuzzy.push_fuzzy_key(*k);
+    }
+    let a: Vec<String> = suc.snapshot(1, 72).candidates.iter().map(|c| c.text.clone()).collect();
+    let b: Vec<String> = fuzzy.snapshot(1, 72).candidates.iter().map(|c| c.text.clone()).collect();
+    assert_eq!(a, b, "single-choice spatial must equal plain fuzzy");
+
+    // Incremental pop + re-push matches a fresh engine (no full rebuild drift).
+    let mut inc = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    inc.push_spatial_key(&[choice(b'8', -60), choice(b'7', -150)]);
+    for k in b"688" {
+        inc.push_fuzzy_key(*k);
+    }
+    assert!(inc.pop_token());
+    inc.push_fuzzy_key(b'8');
+    let a: Vec<String> = inc.snapshot(1, 72).candidates.iter().map(|c| c.text.clone()).collect();
+    let b: Vec<String> = edge.snapshot(1, 72).candidates.iter().map(|c| c.text.clone()).collect();
+    assert_eq!(a, b, "pop/re-push spatial must match fresh engine");
+
+    // Head-syllable sidebar includes neighbor-key syllables, ranked with
+    // spatial penalty (ㄋㄧ present but not forced to the top).
+    let heads: Vec<String> = edge
+        .snapshot(1, 72)
+        .head_syllables
+        .iter()
+        .map(|h| h.text.clone())
+        .collect();
+    assert!(heads.iter().any(|h| h == "ㄋㄧ"), "head syllables: {heads:?}");
+
+    // Guards: invalid keys dropped, duplicates dropped, 41-key mode refuses,
+    // abbreviations stay disabled in nine-grid even with spatial tokens.
+    let mut g = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    assert!(!g.push_spatial_key(&[choice(b'!', 0)]));
+    assert!(g.push_spatial_key(&[choice(b'7', 0), choice(b'7', -100), choice(b'8', -200)]));
+    assert_eq!(g.token_count(), 1);
+    let mut e41 = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    assert!(!e41.push_spatial_key(&[choice(b'7', 0), choice(b'8', -100)]));
+
+    // Bottom-row geometry: [0, space, v] — 9 sits above v, 8 above space.
+    let map = LayoutMap::new(LayoutId::Daqian11);
+    assert!(map.adjacent_keys(b'9').contains(&b'v'));
+    assert!(!map.adjacent_keys(b'8').contains(&b'v'));
+    assert_eq!(map.adjacent_keys(b'v'), b"9");
+    assert_eq!(map.adjacent_keys(b'0'), b"7");
+}

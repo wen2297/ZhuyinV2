@@ -10,7 +10,7 @@ mod tests;
 
 pub use decoder::{
     Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, DecoderParams, HeadSyllableOption,
-    InputToken, SpatialChoice, MAX_BEAM_NODES,
+    InputToken, SpatialChoice, SpatialKeyChoice, MAX_BEAM_NODES,
 };
 pub use layout::{compute_collision_metrics, CollisionMetrics, LayoutId, LayoutMap};
 pub use lexicon::{LexiconEntry, StaticLexicon};

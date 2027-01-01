@@ -24,6 +24,7 @@ internal class FakeDecoderBackend : DecoderBackend {
     var snapshotDecodeCount: Int = 0
     var mutateOnlyCount: Int = 0
     val spatial41Log = mutableListOf<String>()
+    val spatialKeyLog = mutableListOf<String>()
     var revertCount: Int = 0
     var remainingAfterPartialCommit: DecodeSnapshot? = null
 
@@ -75,6 +76,30 @@ internal class FakeDecoderBackend : DecoderBackend {
             layoutId = KeyboardLayout.DAQIAN_41.id,
             composingReading = "spatial-$count",
             expectingTone = true,
+            tokenCount = activeTokenCount,
+        )
+    }
+
+    override fun mutateSpatialKeyOnly(keyBytes: IntArray, logProbsMilli: IntArray, count: Int) {
+        mutateOnlyCount++
+        activeTokenCount += 1
+        spatialKeyLog.add("mutate:${keyBytes.take(count).joinToString(",") { it.toChar().toString() }}")
+    }
+
+    override fun pushSpatialKey(
+        keyBytes: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot {
+        snapshotDecodeCount++
+        activeTokenCount += 1
+        spatialKeyLog.add("decode:${keyBytes.take(count).joinToString(",") { it.toChar().toString() }}")
+        return DecodeSnapshot(
+            sessionId = sessionId,
+            layoutId = KeyboardLayout.DAQIAN_11.id,
+            composingReading = "spatial-key-$count",
             tokenCount = activeTokenCount,
         )
     }
@@ -446,6 +471,27 @@ class DecoderSessionCoordinatorTest {
         coordinator.revertRecentCommit()
         advanceUntilIdle()
         assertEquals(1, fake.revertCount)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun nineGridSpatialKeyBurstCoalescingAndSingleChoiceFallback() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+
+        // Two rapid nine-grid edge taps coalesce: first mutates only, second decodes once.
+        coordinator.pushSpatialKey(intArrayOf('8'.code, '7'.code), intArrayOf(-60, -150), 2)
+        coordinator.pushSpatialKey(intArrayOf('6'.code, '5'.code), intArrayOf(-40, -300), 2)
+        advanceUntilIdle()
+        assertEquals(listOf("mutate:8,7", "decode:6,5"), fake.spatialKeyLog)
+
+        // Single-choice (SUC anchor) degrades to a plain fuzzy key.
+        coordinator.pushSpatialKey(intArrayOf('7'.code), intArrayOf(0), 1)
+        advanceUntilIdle()
+        assertTrue(fake.callLog.any { it.startsWith("key:7:") })
+        assertEquals(2, fake.spatialKeyLog.size)
 
         coordinator.close()
     }
