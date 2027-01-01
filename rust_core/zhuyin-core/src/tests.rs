@@ -1153,6 +1153,53 @@ fn test_phase3a_41_key_spatial_lm_suc_and_abbreviations() {
     assert!(!engine.snapshot(8, 8).expecting_tone);
 }
 
+/// Regression (2027-01-01 user recording: 41-key felt slow/not following):
+/// spatial DP used to rebuild every position on every keystroke
+/// (~17.9ms/key desktop). Incremental append/pop must produce identical
+/// candidates to a fresh engine fed the same final token sequence.
+#[test]
+fn test_spatial_incremental_dp_matches_fresh_rebuild() {
+    let lex = load_real_lexicon();
+    let sym = |c: char| char_to_sym(c).expect("valid zhuyin char");
+    let spatial = |primary: char, neighbor: char| {
+        [
+            SpatialChoice { sym_id: sym(primary), log_prob_milli: 0 },
+            SpatialChoice { sym_id: sym(neighbor), log_prob_milli: -250 },
+        ]
+    };
+    // 今天晚上一起去台北 (spatial slips on several finals), with a
+    // pop + re-push in the middle to exercise incremental backspace.
+    let seq: Vec<[SpatialChoice; 2]> = vec![
+        spatial('ㄐ', 'ㄑ'), spatial('ㄧ', 'ㄩ'), spatial('ㄣ', 'ㄢ'),
+        spatial('ㄊ', 'ㄉ'), spatial('ㄧ', 'ㄩ'), spatial('ㄢ', 'ㄣ'),
+        spatial('ㄨ', 'ㄩ'), spatial('ㄢ', 'ㄣ'), spatial('ㄕ', 'ㄙ'),
+        spatial('ㄤ', 'ㄥ'), spatial('ㄧ', 'ㄩ'), spatial('ㄑ', 'ㄐ'),
+        spatial('ㄧ', 'ㄩ'), spatial('ㄑ', 'ㄐ'), spatial('ㄩ', 'ㄧ'),
+        spatial('ㄊ', 'ㄉ'), spatial('ㄞ', 'ㄢ'), spatial('ㄅ', 'ㄆ'),
+        spatial('ㄟ', 'ㄞ'),
+    ];
+    let mut inc = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    for (i, choices) in seq.iter().enumerate() {
+        inc.push_spatial_41(choices);
+        if i == 9 {
+            // Backspace twice and retype the same two tokens.
+            assert!(inc.pop_token());
+            assert!(inc.pop_token());
+            inc.push_spatial_41(&seq[8]);
+            inc.push_spatial_41(&seq[9]);
+        }
+        let _ = inc.snapshot(1, 16);
+    }
+    let mut fresh = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    for choices in &seq {
+        fresh.push_spatial_41(choices);
+    }
+    let a: Vec<String> = inc.snapshot(2, 16).candidates.iter().map(|c| c.text.clone()).collect();
+    let b: Vec<String> = fresh.snapshot(2, 16).candidates.iter().map(|c| c.text.clone()).collect();
+    assert_eq!(a, b, "incremental spatial DP must match fresh rebuild");
+    assert_eq!(a.first().map(String::as_str), Some("今天晚上一起去台北"));
+}
+
 /// Phase 3A: Personal learning anti-pollution guards:
 /// - 3-second backspace rollback (`revert_recent_commit_at`) cleanly undoes
 ///   both the unigram count and the learned prev->curr bigram transition.

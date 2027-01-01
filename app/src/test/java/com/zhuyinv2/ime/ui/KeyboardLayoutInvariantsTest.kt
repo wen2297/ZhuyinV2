@@ -17,7 +17,8 @@ class KeyboardLayoutInvariantsTest {
             KeyboardLayoutInvariants.headSidebarWidthDp(showHeadSyllables = false),
             KeyboardLayoutInvariants.headSidebarWidthDp(showHeadSyllables = true),
         )
-        assertTrue(KeyboardLayoutInvariants.HEAD_SIDEBAR_WIDTH_DP > 0)
+        // 2027-01-01 recording: 40dp squeezed 3-symbol head syllables.
+        assertTrue(KeyboardLayoutInvariants.HEAD_SIDEBAR_WIDTH_DP >= 50)
     }
 
     @Test

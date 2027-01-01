@@ -3,7 +3,7 @@
 //! Usage: cargo run --release --example bench_decode -- [lexicon_path]
 use std::sync::Arc;
 use std::time::Instant;
-use zhuyin_core::{snapshot_to_json, DecoderEngine, LayoutId, StaticLexicon};
+use zhuyin_core::{snapshot_to_json, DecoderEngine, LayoutId, SpatialChoice, StaticLexicon};
 
 fn pct(mut v: Vec<u128>, p: usize) -> u128 {
     v.sort_unstable();
@@ -79,4 +79,45 @@ fn main() {
         v.push(t.elapsed().as_micros());
     }
     report("D json-only top72", v);
+
+    // E/F: 41-key exact (SUC center) vs spatial distribution (primary + 3
+    // neighbors) per-key push+snapshot72+json. Same sentence as above in
+    // exact bopomofo: 今天晚上一起去台北車站吃晚餐 (no tones).
+    let syms: Vec<u8> = "ㄐㄧㄣㄊㄧㄢㄨㄢㄕㄤㄧㄑㄧㄑㄩㄊㄞㄅㄟㄔㄜㄓㄢㄔㄨㄢㄘㄢ"
+        .chars()
+        .map(|c| {
+            const ALL: &str = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ";
+            ALL.chars().position(|s| s == c).unwrap() as u8
+        })
+        .collect();
+    let mut exact = Vec::new();
+    for _ in 0..rounds {
+        let mut e = DecoderEngine::new(lex.clone(), LayoutId::Daqian41);
+        for &s in &syms {
+            let t = Instant::now();
+            e.push_exact_symbol(s);
+            let snap = e.snapshot(1, 72);
+            let _ = snapshot_to_json(&snap);
+            exact.push(t.elapsed().as_micros());
+        }
+    }
+    report("E 41key exact per-key push+snapshot72+json", exact);
+    let mut spatial = Vec::new();
+    for _ in 0..rounds {
+        let mut e = DecoderEngine::new(lex.clone(), LayoutId::Daqian41);
+        for &s in &syms {
+            let choices = [
+                SpatialChoice { sym_id: s, log_prob_milli: 0 },
+                SpatialChoice { sym_id: (s + 1) % 37, log_prob_milli: -300 },
+                SpatialChoice { sym_id: (s + 10) % 37, log_prob_milli: -600 },
+                SpatialChoice { sym_id: (s + 11) % 37, log_prob_milli: -900 },
+            ];
+            let t = Instant::now();
+            e.push_spatial_41(&choices);
+            let snap = e.snapshot(1, 72);
+            let _ = snapshot_to_json(&snap);
+            spatial.push(t.elapsed().as_micros());
+        }
+    }
+    report("F 41key spatial4 per-key push+snapshot72+json", spatial);
 }

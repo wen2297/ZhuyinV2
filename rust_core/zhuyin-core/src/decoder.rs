@@ -306,6 +306,12 @@ pub struct DecoderEngine {
     /// Previous `last_committed_word` snapshot so 3-second backspace rollback restores the chain.
     prev_committed_word: Option<String>,
     params: DecoderParams,
+    /// True when memo tables were built by the 41-key spatial lattice path
+    /// for exactly the current token prefix. Appending one token then only
+    /// needs DP for the new end position (prefix spans/beam are unchanged),
+    /// instead of rebuilding every position on every keystroke — the full
+    /// rebuild measured ~17.9ms/key desktop vs ~0.7ms exact (2027-01-01).
+    dp_spatial_lattice: bool,
 }
 
 impl DecoderEngine {
@@ -329,12 +335,14 @@ impl DecoderEngine {
             last_committed_word: None,
             prev_committed_word: None,
             params: DecoderParams::default(),
+            dp_spatial_lattice: false,
         };
         engine.reset_memo_tables();
         engine
     }
 
     fn reset_memo_tables(&mut self) {
+        self.dp_spatial_lattice = false;
         self.trie_states.clear();
         self.beam.clear();
         self.syl_spans_ending.clear();
@@ -586,7 +594,7 @@ impl DecoderEngine {
         self.focus_span = None;
         if self.layout.id.is_41_key() {
             self.tokens.push(InputToken::ExactSymbol(sym_id));
-            self.rebuild_41_key_dp();
+            self.append_41_key_token_dp();
         } else {
             self.push_token_nine_grid(InputToken::ExactSymbol(sym_id));
         }
@@ -636,7 +644,7 @@ impl DecoderEngine {
                 count: count as u8,
             });
         }
-        self.rebuild_41_key_dp();
+        self.append_41_key_token_dp();
         true
     }
 
@@ -669,7 +677,7 @@ impl DecoderEngine {
         self.focus_span = None;
         if self.layout.id.is_41_key() {
             self.tokens.push(InputToken::Tone(tone));
-            self.rebuild_41_key_dp();
+            self.append_41_key_token_dp();
         } else {
             self.push_token_nine_grid(InputToken::Tone(tone));
         }
@@ -694,15 +702,22 @@ impl DecoderEngine {
         if self.tokens.pop().is_some() {
             let new_len = self.tokens.len();
             self.focus_span = None;
+            let locks_before = self.locks.len();
             self.locks.retain(|l| l.end_token <= new_len);
+            let locks_dropped = self.locks.len() != locks_before;
             if let Some((_, lock_end)) = self.head_syllable_lock {
                 if lock_end > new_len {
                     self.head_syllable_lock = None;
                 }
             }
-            if self.layout.id.is_41_key() {
+            if self.layout.id.is_41_key()
+                && !(self.dp_spatial_lattice && !locks_dropped && self.beam.len() == new_len + 2)
+            {
                 self.rebuild_41_key_dp();
             } else {
+                // Spatial lattice prefix tables stay valid after popping
+                // the last token; just drop its position (no full rebuild).
+                // (Also the nine-grid path.)
                 self.trie_states.pop();
                 self.beam.pop();
                 self.syl_spans_ending.pop();
@@ -1334,6 +1349,32 @@ impl DecoderEngine {
                 self.syl_spans_ending[end_pos] = spans.clone();
                 self.populate_dp_at_pos(end_pos, &spans);
             }
+        }
+        self.dp_spatial_lattice = true;
+    }
+
+    /// DP update after appending exactly one 41-key token. When the memo
+    /// tables already hold the spatial lattice for the previous prefix,
+    /// only the new end position is computed; otherwise full rebuild.
+    fn append_41_key_token_dp(&mut self) {
+        let n = self.tokens.len();
+        let incremental = self.dp_spatial_lattice
+            && n >= 1
+            && self.beam.len() == n
+            && self.trie_states.len() == n
+            && self.lookup_41_key_abbreviation().is_none();
+        if !incremental {
+            self.rebuild_41_key_dp();
+            return;
+        }
+        self.trie_states.push(Vec::new());
+        self.syl_spans_ending.push(Vec::new());
+        self.dag_edges_to.push(Vec::new());
+        self.beam.push(Vec::new());
+        let spans = self.compute_spatial_41_spans_ending_at(n);
+        if !spans.is_empty() {
+            self.syl_spans_ending[n] = spans.clone();
+            self.populate_dp_at_pos(n, &spans);
         }
     }
 

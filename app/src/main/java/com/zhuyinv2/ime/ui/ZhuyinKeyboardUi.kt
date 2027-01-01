@@ -77,11 +77,12 @@ private const val RIGHT_ACTION_COLUMN_WEIGHT = KeyboardLayoutInvariants.RIGHT_AC
  * blank strip), so key widths/heights never jump while typing.
  */
 internal object KeyboardLayoutInvariants {
-    const val HEAD_SIDEBAR_WIDTH_DP = 40
+    // Left sidebar widened 40 -> 50 (user feedback 2027-01-01: 3-symbol
+    // head syllables were squeezed/clipped); right action column shrunk
+    // again 0.8 -> 0.68 (backspace/tone/space/enter still too big).
+    const val HEAD_SIDEBAR_WIDTH_DP = 50
     const val LEFT_GRID_GROUP_WEIGHT = 3f
-    // Right action column (backspace/tone/enter) narrower than one zhuyin key:
-    // user feedback 2027-01-01 — right column was wider than the main keys.
-    const val RIGHT_ACTION_COLUMN_WEIGHT = 0.8f
+    const val RIGHT_ACTION_COLUMN_WEIGHT = 0.68f
     const val KEY_GAP_DP = 5
     const val HORIZONTAL_PADDING_DP = 6
     const val COMPOSING_BAR_HEIGHT_DP = 30
@@ -97,7 +98,9 @@ internal object KeyboardLayoutInvariants {
      * Width budget for one nine-grid zhuyin key, exact mirror of the Row
      * weights: screen minus padding, reserved sidebar and outer gap, split
      * left group (3 keys) vs right action column by weight, minus inner gaps.
-     * At 360dp: zhuyin key ~75.1dp, right column ~62.7dp (was 70.2 / 73.5).
+     * At 360dp: zhuyin key ~74.9dp, right column ~53.2dp, sidebar 50dp
+     * (was key 75.1 / right 62.7 / sidebar 40). At 412dp: key ~89.1dp,
+     * right ~62.8dp (was 88.8 / 73.7) — main keys stay the bulk.
      */
     fun zhuyinKeyWidthDp(screenWidthDp: Float): Float {
         val avail = screenWidthDp - 2 * HORIZONTAL_PADDING_DP -
@@ -118,8 +121,9 @@ internal object KeyboardLayoutInvariants {
     fun rowHeightDp(gridHeightDp: Float): Float =
         (gridHeightDp - 12f - 3 * KEY_GAP_DP) / 4f
 
-    /** Tone key bottom row: 5 labels at 10.5sp with 1.5dp spacing. */
-    fun toneRowWidthDp(): Float = 5 * 10.5f + 4 * 1.5f
+    /** Tone key bottom row: 5 labels at 10sp with 0.5dp spacing (fits the
+     *  narrower 0.68-weight right column: ~52dp <= 53.2dp at 360dp). */
+    fun toneRowWidthDp(): Float = 5 * 10f + 4 * 0.5f
 
     fun symbolFontSizeSp(symbolCount: Int): Float = when {
         symbolCount >= 5 -> 13.5f
@@ -1174,7 +1178,7 @@ private fun LingxiHeadSyllableSidebar(
                 Text(
                     text = opt.text,
                     color = if (opt.selected) palette.keyPrimaryOnAccent else palette.textPrimary,
-                    fontSize = if (opt.text.length >= 3) 12.sp else 14.sp,
+                    fontSize = if (opt.text.length >= 3) 13.sp else 15.sp,
                     fontWeight = if (opt.selected) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
                     softWrap = false,
@@ -2699,7 +2703,7 @@ private fun SideToneKeyCap(
             )
             Spacer(modifier = Modifier.height(3.dp))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+                horizontalArrangement = Arrangement.spacedBy(0.5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 toneLabels.forEach { (toneId, label) ->
@@ -2712,7 +2716,7 @@ private fun SideToneKeyCap(
                             legal -> palette.textSecondary
                             else -> palette.textDimmed
                         },
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                     )
