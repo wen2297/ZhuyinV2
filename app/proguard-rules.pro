@@ -13,9 +13,13 @@
 -keep public class com.zhuyinv2.ime.service.KeyboardViewLifecycleOwner { *; }
 -keep public class com.zhuyinv2.ime.service.CrashLogStore { *; }
 
-# Protect Layer 2 bridge & prefs models from overly aggressive R8 optimization
+# Protect Layer 2 bridge, service mirror, & prefs models from overly aggressive R8 optimization
 -keep class com.zhuyinv2.ime.bridge.** { *; }
 -keep class com.zhuyinv2.ime.prefs.** { *; }
+-keep class com.zhuyinv2.ime.service.LeftContextMirror { *; }
+-keep class com.zhuyinv2.ime.ui.Spatial41Resolution** { *; }
+-keep class com.zhuyinv2.ime.ui.PointerResolution { *; }
+-keep class com.zhuyinv2.ime.ui.VerticalSwipeDirection { *; }
 
 # Keep readable line numbers for offline local crash diagnostics (last_crash.txt)
 -keepattributes SourceFile,LineNumberTable

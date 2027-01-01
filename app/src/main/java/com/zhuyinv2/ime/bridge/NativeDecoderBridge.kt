@@ -13,6 +13,22 @@ interface DecoderBackend {
     fun setLeftContext(text: String)
     fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot?
     fun pushExactSymbol(symId: Int, sessionId: Long, topK: Int): DecodeSnapshot?
+    fun pushSpatial41(
+        symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (count <= 0 || symIds.isEmpty()) return null
+        return pushExactSymbol(symIds[0], sessionId, topK)
+    }
+    fun mutateSpatial41Only(symIds: IntArray, logProbsMilli: IntArray, count: Int) {
+        if (count > 0 && symIds.isNotEmpty()) {
+            mutateOnly(1, symIds[0])
+        }
+    }
+    fun revertRecentCommit(): Boolean = false
     fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot?
     fun pushTone(tone: Int, sessionId: Long, topK: Int): DecodeSnapshot?
     fun backspace(sessionId: Long, topK: Int): DecodeSnapshot?
@@ -90,6 +106,27 @@ object NativeDecoderBridge {
 
     @JvmStatic
     external fun nativePushExactSymbol(handle: Long, symId: Int, sessionId: Long, topK: Int): ByteArray?
+
+    @JvmStatic
+    external fun nativePushSpatial41(
+        handle: Long,
+        symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeMutateSpatial41Only(
+        handle: Long,
+        symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+    )
+
+    @JvmStatic
+    external fun nativeRevertRecentCommit(handle: Long): Boolean
 
     @JvmStatic
     external fun nativeCycleTone(handle: Long, sessionId: Long, topK: Int): ByteArray?
@@ -213,6 +250,37 @@ class JniDecoderBackend : DecoderBackend {
         return DecodeSnapshot.fromUtf8Json(
             NativeDecoderBridge.nativePushExactSymbol(handle, symId, sessionId, topK)
         )
+    }
+
+    override fun pushSpatial41(
+        symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L || count <= 0) return null
+        return DecodeSnapshot.fromUtf8Json(
+            NativeDecoderBridge.nativePushSpatial41(
+                handle,
+                symIds,
+                logProbsMilli,
+                count,
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun mutateSpatial41Only(symIds: IntArray, logProbsMilli: IntArray, count: Int) {
+        if (handle != 0L && count > 0) {
+            NativeDecoderBridge.nativeMutateSpatial41Only(handle, symIds, logProbsMilli, count)
+        }
+    }
+
+    override fun revertRecentCommit(): Boolean {
+        if (handle == 0L) return false
+        return NativeDecoderBridge.nativeRevertRecentCommit(handle)
     }
 
     override fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot? {

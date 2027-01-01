@@ -10,12 +10,13 @@ mod tests;
 
 pub use decoder::{
     Candidate, ComposingSegment, DecodeSnapshot, DecoderEngine, DecoderParams, HeadSyllableOption,
-    InputToken,
-    MAX_BEAM_NODES,
+    InputToken, SpatialChoice, MAX_BEAM_NODES,
 };
 pub use layout::{compute_collision_metrics, CollisionMetrics, LayoutId, LayoutMap};
 pub use lexicon::{LexiconEntry, StaticLexicon};
-pub use personal_lexicon::{PersonalEntry, PersonalLexicon};
+pub use personal_lexicon::{
+    is_ambiguous_ending_word, PersonalBigram, PersonalEntry, PersonalLexicon, REVERT_WINDOW_MS,
+};
 pub use phonology::PhonologyTable;
 
 /// Zero-dependency UTF-8 JSON serializer for `DecodeSnapshot` (used across thin JNI ByteArray boundary).
@@ -37,6 +38,8 @@ pub fn snapshot_to_json(snap: &DecodeSnapshot) -> String {
     out.push_str(&snap.valid_tones_mask.to_string());
     out.push_str(",\"activeTone\":");
     out.push_str(&snap.active_tone.to_string());
+    out.push_str(",\"expectingTone\":");
+    out.push_str(if snap.expecting_tone { "true" } else { "false" });
     out.push_str(",\"tokenCount\":");
     out.push_str(&snap.token_count.to_string());
     out.push_str(",\"focusStart\":");

@@ -1,6 +1,8 @@
 use crate::layout::{adjacent_symbols_41, LayoutId, LayoutMap};
 use crate::lexicon::{LexiconEntry, StaticLexicon};
-use crate::personal_lexicon::{is_learnable_word, PersonalLexicon};
+use crate::personal_lexicon::{
+    current_time_ms, is_learnable_word, PersonalLexicon, REVERT_WINDOW_MS,
+};
 use crate::phonology::{
     char_to_sym, is_final, is_initial, is_medial, sym_to_char, tone_to_char, PhonologyTable,
     ALL_SYMBOLS_MASK, INITIALS_MASK, NONE_SYM,
@@ -15,8 +17,9 @@ pub const MAX_BEAM_NODES: usize = 96;
 pub const MAX_PHRASE_SYLLABLES: usize = 8;
 /// Maximum composing tokens in a single session buffer.
 pub const MAX_COMPOSING_TOKENS: usize = 64;
-/// Maximum left context characters kept for cross-sentence Bigram & 64-char recurrence boost.
-pub const MAX_LEFT_CONTEXT_CHARS: usize = 64;
+/// Converged adaptive left context window (~6 CJK chars) balancing cross-sentence Bigram
+/// coherence against stale distant-text noise.
+pub const MAX_LEFT_CONTEXT_CHARS: usize = 6;
 /// Maximum active Trie walk prefixes kept per token position.
 const MAX_TRIE_STATES_PER_POS: usize = 112;
 /// Maximum lexicon entries expanded per Trie node in the DAG.
@@ -27,6 +30,9 @@ const MAX_ENTRIES_PER_NODE_DP: usize = 8;
 const MAX_DAG_EDGES_PER_POS: usize = 32;
 /// Bonus when an explicit tone anchor matches a lexicon entry.
 const EXPLICIT_TONE_BONUS: i32 = 140;
+/// Spatial model weight in permille when combining `log P_SM + lambda * log P_LM`
+/// in 41-key Weighted Syllable Lattice joint decoding.
+const SPATIAL_LOG_PROB_SCALE_PERMILLE: i32 = 1000;
 
 /// Tunable decoding parameters (milli-log10 units unless noted).
 ///
@@ -68,7 +74,7 @@ impl Default for DecoderParams {
 }
 /// Heavy penalty for isolated / tone-mismatched fallback paths so anchored paths always dominate.
 const TONE_MISMATCH_PENALTY: i32 = 4500;
-/// Recurrence boost when a multi-char word reappears within the last 64 chars of left context.
+/// Recurrence boost when a multi-char word reappears within the adaptive left context window.
 const RECURRENCE_BOOST: i32 = 360;
 /// High-frequency score floor required for conservative single-key adjacent typo correction.
 const CORRECTION_HIGH_FREQ_FLOOR: i32 = -3650;
@@ -100,14 +106,40 @@ const ABBREV_41KEY: [(&str, &str, &str); 20] = [
     ("ㄕㄐ", "手機", "ㄕㄡˇ ㄐㄧ"),
 ];
 
+/// Single spatial candidate from a 41-key non-SUC touch point (primary key + up to 3 physical neighbors).
+/// `log_prob_milli` is normalized in milli-log10 (`0` for top/center key, `<= 0` for neighbors).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpatialChoice {
+    pub sym_id: u8,
+    pub log_prob_milli: i16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputToken {
     /// Fuzzy nine-grid key byte ('1'..'9', '0', 'v').
     FuzzyKey(u8),
-    /// Exact Bopomofo symbol ID (0..37).
+    /// Exact Bopomofo symbol ID (0..37) — used for 25% SUC center taps and deterministic 41-key input.
     ExactSymbol(u8),
+    /// 41-key non-SUC spatial touch distribution: primary symbol + up to 3 immediate physical neighbors
+    /// with 2D normalized Gaussian spatial log-probabilities for joint Spatial × LM lattice decoding.
+    Spatial41 {
+        primary: u8,
+        choices: [SpatialChoice; 4],
+        count: u8,
+    },
     /// Explicit tone anchor (1=一, 2=二ˊ, 3=三ˇ, 4=四ˋ, 5=輕˙).
     Tone(u8),
+}
+
+impl InputToken {
+    #[inline]
+    pub fn primary_symbol(self) -> Option<u8> {
+        match self {
+            InputToken::ExactSymbol(sym) => Some(sym),
+            InputToken::Spatial41 { primary, .. } => Some(primary),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +181,9 @@ pub struct DecodeSnapshot {
     pub valid_tones_mask: u8,
     /// Active explicit tone at end of buffer (0 = none, 1..=5 = active tone).
     pub active_tone: u8,
+    /// True when the trailing token completes a valid syllable/final and a tone key may follow
+    /// (enables downward invisible touch extension of Row 1 tone keys in 41-key mode).
+    pub expecting_tone: bool,
     /// Number of input tokens currently in the composing buffer.
     pub token_count: usize,
     /// Lingxi-style left sidebar exact first-syllable lock options (nine-grid mode only).
@@ -176,6 +211,8 @@ struct SylSpan {
     syllable_id: u16,
     tone_filter: u8,
     tone_mismatch: bool,
+    /// Cumulative 2D spatial log-probability (milli-log10, <= 0) for 41-key Spatial × LM lattice.
+    spatial_log_prob: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,6 +224,7 @@ struct TriePrefixState {
     req_tones: [u8; MAX_PHRASE_SYLLABLES],
     best_prefix_score: i32,
     tone_mismatch: bool,
+    spatial_log_prob: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -234,9 +272,11 @@ fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Layer 3 stateful incremental decoding session supporting:
 /// - Nine-grid fuzzy + exact decoding with Bigram DAG-DP, Yen's K-Shortest Path (K <= 8),
 ///   McBopomofo 2.7^(len-1) length compensation, Trusted Dictionary Hit gate, Lingxi head-syllable
-///   lock, session locks, personal lexicon with decay & active forget, and conservative slot-4 correction.
-/// - 41-key standard Daqian deterministic pipeline: longest valid syllable segmentation,
-///   immutable raw composing display, safe Super-Zhuyin abbreviations, and disordered syllable remediation.
+///   lock, session locks, personal lexicon with decay & anti-pollution, and conservative slot-4 correction.
+/// - 41-key standard Daqian dual pipeline: deterministic longest-valid-syllable segmentation for
+///   exact/SUC taps, plus Weighted Syllable Lattice (`log P_SM + lambda * log P_LM`) joint decoding
+///   for non-SUC edge taps, immutable raw composing display, safe Super-Zhuyin abbreviations,
+///   and disordered syllable remediation.
 pub struct DecoderEngine {
     lexicon: Arc<StaticLexicon>,
     phonology: &'static PhonologyTable,
@@ -246,7 +286,7 @@ pub struct DecoderEngine {
     beam: Vec<Vec<BeamNode>>,
     syl_spans_ending: Vec<Vec<SylSpan>>,
     dag_edges_to: Vec<Vec<DagPhraseEdge>>,
-    /// Up to 64 chars of preceding committed text.
+    /// Converged adaptive left context (up to 6 CJK chars).
     left_context: String,
     /// Precomputed trailing 1..=4 char slices of `left_context` (zero allocation in inner DP loops!).
     left_context_tails: [String; 4],
@@ -263,6 +303,8 @@ pub struct DecoderEngine {
     /// Cleared by private mode, punctuation/non-CJK commits, and by an
     /// external left-context refresh that no longer ends with it.
     last_committed_word: Option<String>,
+    /// Previous `last_committed_word` snapshot so 3-second backspace rollback restores the chain.
+    prev_committed_word: Option<String>,
     params: DecoderParams,
 }
 
@@ -285,6 +327,7 @@ impl DecoderEngine {
             private_mode: false,
             personal: PersonalLexicon::new(),
             last_committed_word: None,
+            prev_committed_word: None,
             params: DecoderParams::default(),
         };
         engine.reset_memo_tables();
@@ -550,6 +593,53 @@ impl DecoderEngine {
         true
     }
 
+    /// Push a 41-key non-SUC spatial touch distribution (center symbol + up to 3 physical neighbors
+    /// with 2D normalized Gaussian spatial log-probabilities in milli-log10).
+    /// When `choices.len() == 1` (25% SUC center anchor), degrades to strict `ExactSymbol` so the
+    /// language model is forbidden from hijacking the key.
+    pub fn push_spatial_41(&mut self, choices: &[SpatialChoice]) -> bool {
+        if self.tokens.len() >= MAX_COMPOSING_TOKENS || !self.layout.id.is_41_key() {
+            return false;
+        }
+        let mut sanitized = [SpatialChoice {
+            sym_id: 0,
+            log_prob_milli: 0,
+        }; 4];
+        let mut count = 0usize;
+        for &c in choices {
+            if c.sym_id >= 37 {
+                continue;
+            }
+            if sanitized[..count].iter().any(|x| x.sym_id == c.sym_id) {
+                continue;
+            }
+            sanitized[count] = SpatialChoice {
+                sym_id: c.sym_id,
+                log_prob_milli: c.log_prob_milli.min(0),
+            };
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        self.focus_span = None;
+        if count == 1 {
+            self.tokens.push(InputToken::ExactSymbol(sanitized[0].sym_id));
+        } else {
+            let primary = sanitized[0].sym_id;
+            self.tokens.push(InputToken::Spatial41 {
+                primary,
+                choices: sanitized,
+                count: count as u8,
+            });
+        }
+        self.rebuild_41_key_dp();
+        true
+    }
+
     pub fn push_exact_char(&mut self, ch: char) -> bool {
         match ch {
             'ˊ' => self.push_tone(2),
@@ -625,11 +715,17 @@ impl DecoderEngine {
     }
 
     pub fn commit_candidate(&mut self, text: &str, consumed_tokens: usize) {
+        self.commit_candidate_at(text, consumed_tokens, current_time_ms());
+    }
+
+    pub fn commit_candidate_at(&mut self, text: &str, consumed_tokens: usize, now_ms: u64) {
         if !self.private_mode && !text.is_empty() {
-            self.personal.record_commit(text);
-            if let Some(prev) = self.last_committed_word.take() {
-                self.personal.record_bigram(&prev, text);
+            self.personal.record_commit_at(text, now_ms);
+            let prev = self.last_committed_word.take();
+            if let Some(ref p) = prev {
+                self.personal.record_bigram(p, text);
             }
+            self.prev_committed_word = prev;
             self.last_committed_word = if is_learnable_word(text) {
                 Some(text.to_string())
             } else {
@@ -673,11 +769,37 @@ impl DecoderEngine {
         }
     }
 
+    /// 3-second mis-commit undo rollback: called when idle Backspace deletes a freshly committed
+    /// word within `REVERT_WINDOW_MS` (3000 ms). Reverts positive unigram/bigram memory.
+    pub fn revert_recent_commit(&mut self) -> bool {
+        self.revert_recent_commit_at(current_time_ms())
+    }
+
+    pub fn revert_recent_commit_at(&mut self, now_ms: u64) -> bool {
+        if self.private_mode {
+            return false;
+        }
+        if self
+            .personal
+            .revert_recent_commit(now_ms, REVERT_WINDOW_MS)
+            .is_some()
+        {
+            self.last_committed_word = self.prev_committed_word.take();
+            if !self.tokens.is_empty() {
+                self.rebuild_all_dp();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     fn token_sym_mask(&self, tok: InputToken) -> u64 {
         match tok {
             InputToken::FuzzyKey(k) => self.layout.symbols_for_key(k),
             InputToken::ExactSymbol(sym) => 1u64 << sym,
+            InputToken::Spatial41 { primary, .. } => 1u64 << primary,
             InputToken::Tone(_) => 0,
         }
     }
@@ -698,18 +820,58 @@ impl DecoderEngine {
     }
 
     /// ------------------------------------------------------------------------
-    /// 41-KEY DETERMINISTIC PIPELINE (Daqian41)
+    /// 41-KEY DETERMINISTIC + SPATIAL × LM LATTICE PIPELINE (Daqian41)
     /// ------------------------------------------------------------------------
 
-    /// Try to match a 1..3 symbol slice as an exact canonical (I?, M?, F?) syllable.
+    #[inline]
+    fn has_spatial_41_tokens(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t, InputToken::Spatial41 { .. }))
+    }
+
+    #[inline]
+    fn token_spatial_choices(tok: InputToken) -> ([SpatialChoice; 4], usize) {
+        match tok {
+            InputToken::ExactSymbol(sym) => (
+                [
+                    SpatialChoice {
+                        sym_id: sym,
+                        log_prob_milli: 0,
+                    },
+                    SpatialChoice {
+                        sym_id: 0,
+                        log_prob_milli: 0,
+                    },
+                    SpatialChoice {
+                        sym_id: 0,
+                        log_prob_milli: 0,
+                    },
+                    SpatialChoice {
+                        sym_id: 0,
+                        log_prob_milli: 0,
+                    },
+                ],
+                1,
+            ),
+            InputToken::Spatial41 { choices, count, .. } => (choices, (count as usize).min(4)),
+            _ => (
+                [SpatialChoice {
+                    sym_id: 0,
+                    log_prob_milli: 0,
+                }; 4],
+                0,
+            ),
+        }
+    }
+
+    /// Try to match a 1..3 symbol slice as an exact canonical (I?, M?, F?) syllable using primary symbols.
     fn match_exact_ordered_syllable(&self, slice: &[InputToken]) -> Option<u16> {
         let mut init = NONE_SYM;
         let mut med = NONE_SYM;
         let mut fin = NONE_SYM;
         for &tok in slice {
-            let InputToken::ExactSymbol(sym) = tok else {
-                return None;
-            };
+            let sym = tok.primary_symbol()?;
             if is_initial(sym) {
                 if init != NONE_SYM || med != NONE_SYM || fin != NONE_SYM {
                     return None;
@@ -742,9 +904,7 @@ impl DecoderEngine {
         let mut med = NONE_SYM;
         let mut fin = NONE_SYM;
         for &tok in slice {
-            let InputToken::ExactSymbol(sym) = tok else {
-                return None;
-            };
+            let sym = tok.primary_symbol()?;
             if is_initial(sym) {
                 if init != NONE_SYM {
                     return None;
@@ -790,7 +950,7 @@ impl DecoderEngine {
                         unreachable!()
                     };
                     let slice = &self.tokens[i..i + len];
-                    if slice.iter().all(|t| matches!(t, InputToken::ExactSymbol(_))) {
+                    if slice.iter().all(|t| t.primary_symbol().is_some()) {
                         if let Some(sid) = self
                             .match_exact_ordered_syllable(slice)
                             .or_else(|| self.match_exact_disordered_syllable(slice))
@@ -833,10 +993,12 @@ impl DecoderEngine {
                     if i + len <= n {
                         let slice = &self.tokens[i..i + len];
                         if let Some(sid) = self.match_exact_disordered_syllable(slice) {
-                            // Only remediate when the cluster is at the end OR followed by a Tone / initial
                             let at_boundary = i + len == n
                                 || matches!(self.tokens[i + len], InputToken::Tone(_))
-                                || matches!(self.tokens[i + len], InputToken::ExactSymbol(s) if is_initial(s));
+                                || self.tokens[i + len]
+                                    .primary_symbol()
+                                    .map(is_initial)
+                                    .unwrap_or(false);
                             if at_boundary {
                                 chosen = Some((len, sid));
                                 break;
@@ -880,7 +1042,7 @@ impl DecoderEngine {
             let mut chunk = String::new();
             for &tok in &self.tokens[s.start..s.end] {
                 match tok {
-                    InputToken::ExactSymbol(id) => {
+                    InputToken::ExactSymbol(id) | InputToken::Spatial41 { primary: id, .. } => {
                         if let Some(ch) = sym_to_char(id) {
                             chunk.push(ch);
                         }
@@ -906,9 +1068,8 @@ impl DecoderEngine {
         parts.join(" ")
     }
 
-    /// True when the whole token buffer can be segmented into legal complete
-    /// syllables (ordered, or disordered-remediated). Abbreviations must stay
-    /// off in that case so they never hijack exact/full-syllable input
+    /// True when the whole token buffer (by primary aimed symbols) can be segmented into legal
+    /// complete syllables. Abbreviations stay off in that case so they never hijack full syllables
     /// (e.g. `ㄊㄨ` is the syllable 圖， not the abbreviation for 台灣）.
     fn can_form_complete_syllables(&self) -> bool {
         let n = self.tokens.len();
@@ -934,8 +1095,7 @@ impl DecoderEngine {
     }
 
     /// Safe 41-key Super-Zhuyin initial abbreviation lookup (e.g. `ㄋㄏ` -> `你好`, `ㄅㄓㄉ` -> `不知道`).
-    /// Guard: only when the input cannot form legal complete syllables
-    /// (e.g. `ㄊㄅ` -> 台北， `ㄅㄓㄉ` -> 不知道）; never in nine-grid modes.
+    /// Guard: only when primary symbols cannot form legal complete syllables; never in nine-grid modes.
     fn lookup_41_key_abbreviation(&self) -> Option<Candidate> {
         if !self.layout.id.is_41_key() || self.tokens.len() < 2 || self.tokens.len() > 5 {
             return None;
@@ -945,9 +1105,7 @@ impl DecoderEngine {
         }
         let mut raw = String::with_capacity(self.tokens.len() * 3);
         for &tok in &self.tokens {
-            let InputToken::ExactSymbol(id) = tok else {
-                return None;
-            };
+            let id = tok.primary_symbol()?;
             raw.push(sym_to_char(id)?);
         }
         for &(abbr, text, reading) in &ABBREV_41KEY {
@@ -965,7 +1123,177 @@ impl DecoderEngine {
         None
     }
 
-    /// Build memoized Bigram DAG-DP tables over the deterministic 41-key syllable sequence.
+    /// Enumerate Weighted Syllable Lattice spans ending at `end_pos` for 41-key non-SUC touches.
+    /// Combines primary + up to 3 physical neighbors (`SpatialChoice`) with 2D spatial log-probs.
+    fn compute_spatial_41_spans_ending_at(&self, end_pos: usize) -> Vec<SylSpan> {
+        let mut best_map: HashMap<(u16, u16, u8, bool), i32> = HashMap::new();
+        if end_pos == 0 {
+            return Vec::new();
+        }
+        let (sym_end, tone_filter) = match self.tokens[end_pos - 1] {
+            InputToken::Tone(t) => (end_pos - 1, t),
+            _ => (end_pos, 0u8),
+        };
+        if sym_end == 0 {
+            return Vec::new();
+        }
+
+        let mut insert_span = |start: u16, sid: u16, tf: u8, tm: bool, sp_lp: i32| {
+            let key = (start, sid, tf, tm);
+            best_map
+                .entry(key)
+                .and_modify(|cur| {
+                    if sp_lp > *cur {
+                        *cur = sp_lp;
+                    }
+                })
+                .or_insert(sp_lp);
+        };
+
+        for len in 1..=3usize {
+            if len > sym_end {
+                break;
+            }
+            let start = sym_end - len;
+            if matches!(self.tokens[start], InputToken::Tone(_)) {
+                break;
+            }
+            let (c0, n0) = Self::token_spatial_choices(self.tokens[start]);
+            if n0 == 0 {
+                continue;
+            }
+            match len {
+                1 => {
+                    for ch0 in &c0[..n0] {
+                        let s0 = ch0.sym_id;
+                        let sid_opt = if is_initial(s0) {
+                            self.phonology.lookup_syllable(s0, NONE_SYM, NONE_SYM)
+                        } else if is_medial(s0) {
+                            self.phonology.lookup_syllable(NONE_SYM, s0, NONE_SYM)
+                        } else if is_final(s0) {
+                            self.phonology.lookup_syllable(NONE_SYM, NONE_SYM, s0)
+                        } else {
+                            None
+                        };
+                        if let Some(sid) = sid_opt {
+                            let valid_tones = self.phonology.valid_tones_mask(sid);
+                            let tm = tone_filter != 0
+                                && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
+                            let tf = if tm { 0 } else { tone_filter };
+                            insert_span(start as u16, sid, tf, tm, ch0.log_prob_milli as i32);
+                        }
+                    }
+                }
+                2 => {
+                    let (c1, n1) = Self::token_spatial_choices(self.tokens[start + 1]);
+                    if n1 == 0 {
+                        continue;
+                    }
+                    for ch0 in &c0[..n0] {
+                        for ch1 in &c1[..n1] {
+                            let s0 = ch0.sym_id;
+                            let s1 = ch1.sym_id;
+                            let sid_opt = if is_initial(s0) && is_medial(s1) {
+                                self.phonology.lookup_syllable(s0, s1, NONE_SYM)
+                            } else if is_initial(s0) && is_final(s1) {
+                                self.phonology.lookup_syllable(s0, NONE_SYM, s1)
+                            } else if is_medial(s0) && is_final(s1) {
+                                self.phonology.lookup_syllable(NONE_SYM, s0, s1)
+                            } else {
+                                None
+                            };
+                            if let Some(sid) = sid_opt {
+                                let valid_tones = self.phonology.valid_tones_mask(sid);
+                                let tm = tone_filter != 0
+                                    && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
+                                let tf = if tm { 0 } else { tone_filter };
+                                let lp = (ch0.log_prob_milli as i32) + (ch1.log_prob_milli as i32);
+                                insert_span(start as u16, sid, tf, tm, lp);
+                            }
+                        }
+                    }
+                    // Also allow primary-symbol disordered remediation (e.g. ㄛㄨˇ -> ㄨㄛˇ)
+                    if let Some(sid) =
+                        self.match_exact_disordered_syllable(&self.tokens[start..start + 2])
+                    {
+                        let valid_tones = self.phonology.valid_tones_mask(sid);
+                        let tm = tone_filter != 0
+                            && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
+                        let tf = if tm { 0 } else { tone_filter };
+                        insert_span(start as u16, sid, tf, tm, -120);
+                    }
+                }
+                3 => {
+                    let (c1, n1) = Self::token_spatial_choices(self.tokens[start + 1]);
+                    let (c2, n2) = Self::token_spatial_choices(self.tokens[start + 2]);
+                    if n1 == 0 || n2 == 0 {
+                        continue;
+                    }
+                    for ch0 in &c0[..n0] {
+                        if !is_initial(ch0.sym_id) {
+                            continue;
+                        }
+                        for ch1 in &c1[..n1] {
+                            if !is_medial(ch1.sym_id) {
+                                continue;
+                            }
+                            for ch2 in &c2[..n2] {
+                                if !is_final(ch2.sym_id) {
+                                    continue;
+                                }
+                                if let Some(sid) = self.phonology.lookup_syllable(
+                                    ch0.sym_id,
+                                    ch1.sym_id,
+                                    ch2.sym_id,
+                                ) {
+                                    let valid_tones = self.phonology.valid_tones_mask(sid);
+                                    let tm = tone_filter != 0
+                                        && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
+                                    let tf = if tm { 0 } else { tone_filter };
+                                    let lp = (ch0.log_prob_milli as i32)
+                                        + (ch1.log_prob_milli as i32)
+                                        + (ch2.log_prob_milli as i32);
+                                    insert_span(start as u16, sid, tf, tm, lp);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sid) =
+                        self.match_exact_disordered_syllable(&self.tokens[start..start + 3])
+                    {
+                        let valid_tones = self.phonology.valid_tones_mask(sid);
+                        let tm = tone_filter != 0
+                            && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
+                        let tf = if tm { 0 } else { tone_filter };
+                        insert_span(start as u16, sid, tf, tm, -120);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut spans: Vec<SylSpan> = best_map
+            .into_iter()
+            .map(|((start, syllable_id, tone_filter, tone_mismatch), spatial_log_prob)| SylSpan {
+                start,
+                syllable_id,
+                tone_filter,
+                tone_mismatch,
+                spatial_log_prob,
+            })
+            .collect();
+        spans.sort_unstable_by(|a, b| b.spatial_log_prob.cmp(&a.spatial_log_prob));
+        if spans.len() > 24 {
+            spans.truncate(24);
+        }
+        spans
+    }
+
+    /// Build memoized Bigram DAG-DP tables for 41-key mode:
+    /// - Exact / 25% SUC taps (or deliberate Super-Zhuyin abbreviations): strict deterministic
+    ///   longest-valid-syllable segmentation (zero overhead, zero eval regression).
+    /// - Non-SUC edge taps (`Spatial41`): Weighted Syllable Lattice jointly decoded with the
+    ///   150,502+ Bigram language model (`log P_SM + lambda * log P_LM`).
     fn rebuild_41_key_dp(&mut self) {
         self.reset_memo_tables();
         let n = self.tokens.len();
@@ -979,18 +1307,33 @@ impl DecoderEngine {
             self.beam.push(Vec::new());
         }
 
-        let (syls, _) = self.segment_41_key_deterministic();
-        for s in syls {
-            let valid_mask = self.phonology.valid_tones_mask(s.syllable_id);
-            let tone_mismatch = s.tone_filter != 0 && (valid_mask & (1u8 << (s.tone_filter - 1))) == 0;
-            let span = SylSpan {
-                start: s.start as u16,
-                syllable_id: s.syllable_id,
-                tone_filter: if tone_mismatch { 0 } else { s.tone_filter },
-                tone_mismatch,
-            };
-            self.syl_spans_ending[s.end].push(span);
-            self.populate_dp_at_pos(s.end, &[span]);
+        // Fast deterministic path: all exact/SUC taps OR deliberate 41-key initial abbreviation
+        if !self.has_spatial_41_tokens() || self.lookup_41_key_abbreviation().is_some() {
+            let (syls, _) = self.segment_41_key_deterministic();
+            for s in syls {
+                let valid_mask = self.phonology.valid_tones_mask(s.syllable_id);
+                let tone_mismatch =
+                    s.tone_filter != 0 && (valid_mask & (1u8 << (s.tone_filter - 1))) == 0;
+                let span = SylSpan {
+                    start: s.start as u16,
+                    syllable_id: s.syllable_id,
+                    tone_filter: if tone_mismatch { 0 } else { s.tone_filter },
+                    tone_mismatch,
+                    spatial_log_prob: 0,
+                };
+                self.syl_spans_ending[s.end].push(span);
+                self.populate_dp_at_pos(s.end, &[span]);
+            }
+            return;
+        }
+
+        // Weighted Syllable Lattice path: spatial probability x Bigram LM joint decoding
+        for end_pos in 1..=n {
+            let spans = self.compute_spatial_41_spans_ending_at(end_pos);
+            if !spans.is_empty() {
+                self.syl_spans_ending[end_pos] = spans.clone();
+                self.populate_dp_at_pos(end_pos, &spans);
+            }
         }
     }
 
@@ -1112,6 +1455,7 @@ impl DecoderEngine {
                     syllable_id: sid,
                     tone_filter,
                     tone_mismatch,
+                    spatial_log_prob: 0,
                 });
             }
         };
@@ -1395,6 +1739,7 @@ impl DecoderEngine {
                                 req_tones,
                                 best_prefix_score: best_prev.score,
                                 tone_mismatch: span.tone_mismatch,
+                                spatial_log_prob: span.spatial_log_prob,
                             });
 
                             matched_entries.clear();
@@ -1411,6 +1756,7 @@ impl DecoderEngine {
                                 &syl_ids,
                                 &req_tones[..1],
                                 span.tone_mismatch,
+                                span.spatial_log_prob,
                                 &matched_entries,
                                 &mut new_dag_edges,
                                 &mut candidates_beam,
@@ -1438,6 +1784,7 @@ impl DecoderEngine {
                             let mut req_tones = prev_st.req_tones;
                             req_tones[new_len - 1] = span.tone_filter;
                             let any_mismatch = prev_st.tone_mismatch || span.tone_mismatch;
+                            let total_spatial_lp = prev_st.spatial_log_prob + span.spatial_log_prob;
 
                             new_trie_states.push(TriePrefixState {
                                 phrase_start: prev_st.phrase_start,
@@ -1447,6 +1794,7 @@ impl DecoderEngine {
                                 req_tones,
                                 best_prefix_score: prev_st.best_prefix_score,
                                 tone_mismatch: any_mismatch,
+                                spatial_log_prob: total_spatial_lp,
                             });
 
                             matched_entries.clear();
@@ -1463,6 +1811,7 @@ impl DecoderEngine {
                                 &syl_ids,
                                 &req_tones[..new_len],
                                 any_mismatch,
+                                total_spatial_lp,
                                 &matched_entries,
                                 &mut new_dag_edges,
                                 &mut candidates_beam,
@@ -1506,8 +1855,8 @@ impl DecoderEngine {
 
         if new_trie_states.len() > MAX_TRIE_STATES_PER_POS {
             new_trie_states.sort_unstable_by(|a, b| {
-                let ka = a.best_prefix_score + (a.syl_len as i32) * 350;
-                let kb = b.best_prefix_score + (b.syl_len as i32) * 350;
+                let ka = a.best_prefix_score + (a.syl_len as i32) * 350 + a.spatial_log_prob;
+                let kb = b.best_prefix_score + (b.syl_len as i32) * 350 + b.spatial_log_prob;
                 kb.cmp(&ka)
             });
             new_trie_states.truncate(MAX_TRIE_STATES_PER_POS);
@@ -1540,11 +1889,11 @@ impl DecoderEngine {
             if !seen_hashes.insert(node.surface_hash) {
                 continue;
             }
-            let count = per_last_word.entry(node.phrase_text.clone()).or_insert(0);
-            if *count >= 2 {
+            let cnt = per_last_word.entry(node.phrase_text.clone()).or_insert(0);
+            if *cnt >= 2 {
                 continue;
             }
-            *count += 1;
+            *cnt += 1;
             pruned_beam.push(node);
             if pruned_beam.len() >= MAX_BEAM_NODES {
                 break;
@@ -1565,6 +1914,7 @@ impl DecoderEngine {
         syl_ids: &[u16; MAX_PHRASE_SYLLABLES],
         req_tones: &[u8],
         tone_mismatch: bool,
+        spatial_log_prob: i32,
         entries: &[LexiconEntry<'_>],
         out_edges: &mut Vec<DagPhraseEdge>,
         out_beam: &mut Vec<BeamNode>,
@@ -1576,6 +1926,7 @@ impl DecoderEngine {
         // McBopomofo Unigram word-length compensation: 2.7^(len - 1)
         let length_comp = ((syl_len as i32) - 1) * self.params.phrase_length_compensation_per_syl;
         let mismatch_pen = if tone_mismatch { TONE_MISMATCH_PENALTY } else { 0 };
+        let spatial_term = (spatial_log_prob * SPATIAL_LOG_PROB_SCALE_PERMILLE) / 1000;
         let last_sid = syl_ids[(syl_len as usize) - 1];
 
         for entry in entries {
@@ -1593,6 +1944,7 @@ impl DecoderEngine {
                 + explicit_tones_count * EXPLICIT_TONE_BONUS
                 + personal_boost
                 + recurrence_boost
+                + spatial_term
                 - mismatch_pen;
 
             let edge = DagPhraseEdge {
@@ -1993,6 +2345,7 @@ impl DecoderEngine {
                     syllable_id: sid,
                     tone_filter,
                     tone_mismatch: false,
+                    spatial_log_prob: 0,
                 });
             }
         };
@@ -2077,7 +2430,9 @@ impl DecoderEngine {
             .iter()
             .enumerate()
             .filter_map(|(i, t)| match t {
-                InputToken::FuzzyKey(_) | InputToken::ExactSymbol(_) => Some(i),
+                InputToken::FuzzyKey(_)
+                | InputToken::ExactSymbol(_)
+                | InputToken::Spatial41 { .. } => Some(i),
                 _ => None,
             })
             .collect();
@@ -2109,7 +2464,9 @@ impl DecoderEngine {
                     .iter()
                     .map(|&adj_k| InputToken::FuzzyKey(adj_k))
                     .collect(),
-                InputToken::ExactSymbol(sym) if self.layout.id.is_41_key() => {
+                InputToken::ExactSymbol(sym) | InputToken::Spatial41 { primary: sym, .. }
+                    if self.layout.id.is_41_key() =>
+                {
                     adjacent_symbols_41(sym)
                         .into_iter()
                         .map(InputToken::ExactSymbol)
@@ -2401,11 +2758,25 @@ impl DecoderEngine {
         }
     }
 
+    pub fn compute_expecting_tone(&self) -> bool {
+        let n = self.tokens.len();
+        if n == 0 || matches!(self.tokens[n - 1], InputToken::Tone(_)) {
+            return false;
+        }
+        // Expect tone when trailing token is a final OR already completes a valid syllable
+        if let Some(sym) = self.tokens[n - 1].primary_symbol() {
+            if is_final(sym) {
+                return true;
+            }
+        }
+        !self.syl_spans_ending[n].is_empty()
+    }
+
     fn format_raw_tail(&self, from_pos: usize) -> String {
         let mut out = String::new();
         for &tok in &self.tokens[from_pos..] {
             match tok {
-                InputToken::ExactSymbol(sid) => {
+                InputToken::ExactSymbol(sid) | InputToken::Spatial41 { primary: sid, .. } => {
                     if let Some(ch) = sym_to_char(sid) {
                         out.push(ch);
                     }
@@ -2437,6 +2808,7 @@ impl DecoderEngine {
         };
         let dimming_mask = self.compute_dimming_mask();
         let valid_tones_mask = self.compute_valid_tones_mask();
+        let expecting_tone = self.compute_expecting_tone();
 
         if n == 0 {
             return DecodeSnapshot {
@@ -2446,6 +2818,7 @@ impl DecoderEngine {
                 dimming_mask,
                 valid_tones_mask,
                 active_tone: 0,
+                expecting_tone: false,
                 token_count: 0,
                 head_syllables: Vec::new(),
                 segments: Vec::new(),
@@ -2535,6 +2908,7 @@ impl DecoderEngine {
                 dimming_mask,
                 valid_tones_mask,
                 active_tone,
+                expecting_tone,
                 token_count: n,
                 head_syllables,
                 segments,
@@ -2842,6 +3216,7 @@ impl DecoderEngine {
             dimming_mask,
             valid_tones_mask,
             active_tone,
+            expecting_tone,
             token_count: n,
             head_syllables,
             segments,

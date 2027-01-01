@@ -47,6 +47,8 @@ data class ImeSettings(
     val latencyDiagnosticsEnabled: Boolean = true,
     /** Input history recording (user-requested). Default on; private fields never recorded. */
     val inputHistoryEnabled: Boolean = true,
+    /** Phase 3A: 41-key vertical swipe down/up for direct digits & English letters (default on). */
+    val swipeEnglishDigitsEnabled: Boolean = true,
     /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
     val maintenanceRevision: Long = 0L,
 )
@@ -85,6 +87,7 @@ class ImePreferences(context: Context) {
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
             latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
             inputHistoryEnabled = prefs.getBoolean(KEY_INPUT_HISTORY, true),
+            swipeEnglishDigitsEnabled = prefs.getBoolean(KEY_SWIPE_ENG_DIGITS, true),
             maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
         )
     }
@@ -161,6 +164,11 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(inputHistoryEnabled = enabled)
     }
 
+    fun setSwipeEnglishDigitsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SWIPE_ENG_DIGITS, enabled).apply()
+        _settings.value = _settings.value.copy(swipeEnglishDigitsEnabled = enabled)
+    }
+
     fun bumpMaintenanceRevision() {
         val next = prefs.getLong(KEY_MAINT_REV, 0L) + 1L
         prefs.edit().putLong(KEY_MAINT_REV, next).apply()
@@ -182,6 +190,7 @@ class ImePreferences(context: Context) {
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         private const val KEY_INPUT_HISTORY = "input_history_enabled"
+        private const val KEY_SWIPE_ENG_DIGITS = "swipe_english_digits_enabled"
         private const val KEY_MAINT_REV = "maintenance_revision"
     }
 }

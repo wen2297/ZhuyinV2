@@ -21,6 +21,7 @@ import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.prefs.ImePreferences
 import com.zhuyinv2.ime.prefs.TouchCalibrator
+import com.zhuyinv2.ime.ui.PalmTouchTracker
 import com.zhuyinv2.ime.ui.ZhuyinKeyboardRoot
 import com.zhuyinv2.ime.ui.ZhuyinV2Theme
 import kotlinx.coroutines.CoroutineScope
@@ -49,6 +50,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val navBarBottomPx = mutableIntStateOf(0)
     private val touchCalibrator = TouchCalibrator()
+    private val leftContextMirror = LeftContextMirror()
+    private val palmTouchTracker = PalmTouchTracker()
 
     private var rootComposeView: ComposeView? = null
     private var lastMaintenanceRevision: Long = -1L
@@ -65,7 +68,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private val editorCommitSink = object : EditorCommitSink {
         override fun commitText(text: CharSequence): Boolean {
             val ok = SafeInputConnection.commitText(currentInputConnection, text)
-            if (ok) recordCommittedSegment(text.toString())
+            if (ok) {
+                leftContextMirror.onCommitted(text, System.currentTimeMillis(), isCandidateCommit = true)
+                recordCommittedSegment(text.toString())
+            }
             return ok
         }
 
@@ -81,7 +87,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                 committed = committed,
                 remainingComposing = remainingComposing,
             )
-            if (ok) recordCommittedSegment(committed.toString())
+            if (ok) {
+                leftContextMirror.onCommitted(committed, System.currentTimeMillis(), isCandidateCommit = true)
+                recordCommittedSegment(committed.toString())
+            }
             return ok
         }
 
@@ -89,7 +98,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             SafeInputConnection.finishComposing(currentInputConnection)
 
         override fun onAfterCommit() {
-            refreshLeftContextIfAllowed()
+            pushMirroredLeftContextIfAllowed()
         }
     }
 
@@ -128,6 +137,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         configureEdgeToEdgeWindow(win)
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     override fun onCreateInputView(): View {
         val imeWindow = window?.window
         configureEdgeToEdgeWindow(imeWindow)
@@ -135,6 +145,12 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
         val composeView = ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+
+            // Non-consuming observer for raw MotionEvent palm signals (touchMajor & FLAG_CANCELED).
+            setOnTouchListener { _, event ->
+                palmTouchTracker.observe(event)
+                false
+            }
 
             // Single authoritative source for bottom navigation bar + display cutout insets
             // on Android 15–17 / HyperOS 4 Edge-to-Edge IME windows.
@@ -166,6 +182,8 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         keyboardHeightDp = settings.keyboardHeight.gridHeightDp,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
+                        swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
+                        palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
                         candidateBarStateFlow = coordinator.candidateBarState,
                         keycapVisualStateFlow = coordinator.keycapVisualState,
@@ -178,6 +196,11 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         },
                         onExactSymbol = { symId ->
                             coordinator.pushExactSymbol(symId) { updated ->
+                                syncComposingOnMain(updated)
+                            }
+                        },
+                        onSpatial41Key = { symIds, logProbsMilli, count ->
+                            coordinator.pushSpatial41(symIds, logProbsMilli, count) { updated ->
                                 syncComposingOnMain(updated)
                             }
                         },
@@ -252,7 +275,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 if (pendingRawHistory.isNotEmpty()) {
                                     pendingRawHistory.deleteCharAt(pendingRawHistory.length - 1)
                                 }
-                                refreshLeftContextIfAllowed()
+                                if (leftContextMirror.onDeletedBackward(1, System.currentTimeMillis())) {
+                                    coordinator.revertRecentCommit()
+                                }
+                                pushMirroredLeftContextIfAllowed()
                             }
                         },
                         onBackspaceSwipeClear = {
@@ -263,7 +289,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 SafeInputConnection.deleteWordBackwardWhenNotComposing(
                                     currentInputConnection
                                 )
-                                refreshLeftContextIfAllowed()
+                                if (leftContextMirror.onDeletedBackward(4, System.currentTimeMillis())) {
+                                    coordinator.revertRecentCommit()
+                                }
+                                pushMirroredLeftContextIfAllowed()
                             }
                         },
                         onClearComposing = {
@@ -282,7 +311,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onCursorMove = { delta ->
                             if (coordinator.snapshot.value.tokenCount == 0) {
                                 SafeInputConnection.moveCursor(currentInputConnection, delta)
-                                refreshLeftContextIfAllowed()
+                                leftContextMirror.onCursorMoved(delta)
                             }
                         },
                         onEnter = {
@@ -295,7 +324,12 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                     currentInputConnection,
                                     currentInputEditorInfo,
                                 )
-                                refreshLeftContextIfAllowed()
+                                leftContextMirror.onCommitted(
+                                    "\n",
+                                    System.currentTimeMillis(),
+                                    isCandidateCommit = false,
+                                )
+                                pushMirroredLeftContextIfAllowed()
                             }
                         },
                         onCommitRawSymbol = { rawText ->
@@ -320,8 +354,14 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 SafeInputConnection.clearComposing(currentInputConnection)
                                 coordinator.clear()
                             }
-                            SafeInputConnection.commitText(currentInputConnection, text)
-                            refreshLeftContextIfAllowed()
+                            if (SafeInputConnection.commitText(currentInputConnection, text)) {
+                                leftContextMirror.onCommitted(
+                                    text,
+                                    System.currentTimeMillis(),
+                                    isCandidateCommit = false,
+                                )
+                                pushMirroredLeftContextIfAllowed()
+                            }
                         },
                     )
                 }
@@ -329,6 +369,19 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
         rootComposeView = composeView
         return composeView
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        if (!::coordinator.isInitialized) return
+        val isPrivate = SafeInputConnection.isPrivateEditor(attribute)
+        coordinator.setPrivateMode(isPrivate)
+        if (isPrivate) {
+            leftContextMirror.clear()
+            coordinator.setLeftContext("")
+        } else {
+            seedLeftContextMirror(attribute)
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -368,10 +421,42 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         coordinator.clear()
 
         if (!isPrivate) {
-            val left = SafeInputConnection.readLeftContext(currentInputConnection, 62)
-            coordinator.setLeftContext(left)
+            seedLeftContextMirror(info)
         } else {
+            leftContextMirror.clear()
             coordinator.setLeftContext("")
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        super.onUpdateSelection(
+            oldSelStart,
+            oldSelEnd,
+            newSelStart,
+            newSelEnd,
+            candidatesStart,
+            candidatesEnd,
+        )
+        if (!::coordinator.isInitialized || coordinator.privateMode.value) return
+        if (leftContextMirror.shouldResyncOnSelection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)) {
+            val ic = currentInputConnection ?: return
+            // Asynchronous out-of-band resync off the main UI frame when user manually jumped cursor.
+            maintenanceScope.launch {
+                val before = SafeInputConnection.readLeftContext(ic, LeftContextMirror.MAX_CONTEXT_CHARS)
+                mainHandler.post {
+                    if (!coordinator.privateMode.value) {
+                        leftContextMirror.applyAsyncResync(before, newSelStart, newSelEnd)
+                        coordinator.setLeftContext(leftContextMirror.currentContext())
+                    }
+                }
+            }
         }
     }
 
@@ -407,8 +492,45 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     private fun commitDirectRaw(text: String) {
         if (SafeInputConnection.commitText(currentInputConnection, text)) {
+            leftContextMirror.onCommitted(text, System.currentTimeMillis(), isCandidateCommit = false)
             recordRawTyped(text)
-            refreshLeftContextIfAllowed()
+            pushMirroredLeftContextIfAllowed()
+        }
+    }
+
+    /**
+     * Zero-IPC initial seeding using `EditorInfoCompat.getInitialTextBeforeCursor`.
+     * Only falls back to an off-frame async read when legacy editors omit initial text.
+     */
+    private fun seedLeftContextMirror(info: EditorInfo?) {
+        val selStart = info?.initialSelStart ?: -1
+        val selEnd = info?.initialSelEnd ?: -1
+        val initial = SafeInputConnection.readInitialLeftContext(
+            info,
+            LeftContextMirror.MAX_CONTEXT_CHARS,
+        )
+        if (initial != null) {
+            leftContextMirror.resetFromInitial(initial, selStart, selEnd)
+            coordinator.setLeftContext(leftContextMirror.currentContext())
+        } else {
+            leftContextMirror.resetFromInitial(null, selStart, selEnd)
+            val ic = currentInputConnection
+            if (ic != null) {
+                maintenanceScope.launch {
+                    val before = SafeInputConnection.readLeftContext(
+                        ic,
+                        LeftContextMirror.MAX_CONTEXT_CHARS,
+                    )
+                    mainHandler.post {
+                        if (!coordinator.privateMode.value) {
+                            leftContextMirror.applyAsyncResync(before, selStart, selEnd)
+                            coordinator.setLeftContext(leftContextMirror.currentContext())
+                        }
+                    }
+                }
+            } else {
+                coordinator.setLeftContext("")
+            }
         }
     }
 
@@ -478,10 +600,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
     }
 
-    private fun refreshLeftContextIfAllowed() {
+    /** Zero-IPC left-context update pushed from our local shadow mirror to the Rust core. */
+    private fun pushMirroredLeftContextIfAllowed() {
         if (!coordinator.privateMode.value) {
-            val left = SafeInputConnection.readLeftContext(currentInputConnection, 62)
-            coordinator.setLeftContext(left)
+            coordinator.setLeftContext(leftContextMirror.currentContext())
         }
     }
 

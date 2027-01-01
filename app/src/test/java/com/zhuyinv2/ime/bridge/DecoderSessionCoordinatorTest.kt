@@ -23,6 +23,8 @@ internal class FakeDecoderBackend : DecoderBackend {
     var activeTokenCount: Int = 0
     var snapshotDecodeCount: Int = 0
     var mutateOnlyCount: Int = 0
+    val spatial41Log = mutableListOf<String>()
+    var revertCount: Int = 0
     var remainingAfterPartialCommit: DecodeSnapshot? = null
 
     override fun initFromFd(fd: Int, offset: Long, length: Long, layoutId: Int): Boolean = true
@@ -50,6 +52,36 @@ internal class FakeDecoderBackend : DecoderBackend {
             1 -> { callLog.add("exact:$arg:mutate"); activeTokenCount += 1 }
             4 -> activeTokenCount = (activeTokenCount - 1).coerceAtLeast(0)
         }
+    }
+
+    override fun mutateSpatial41Only(symIds: IntArray, logProbsMilli: IntArray, count: Int) {
+        mutateOnlyCount++
+        activeTokenCount += 1
+        spatial41Log.add("mutate:${symIds.take(count).joinToString(",")}")
+    }
+
+    override fun pushSpatial41(
+        symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot {
+        snapshotDecodeCount++
+        activeTokenCount += 1
+        spatial41Log.add("decode:${symIds.take(count).joinToString(",")}")
+        return DecodeSnapshot(
+            sessionId = sessionId,
+            layoutId = KeyboardLayout.DAQIAN_41.id,
+            composingReading = "spatial-$count",
+            expectingTone = true,
+            tokenCount = activeTokenCount,
+        )
+    }
+
+    override fun revertRecentCommit(): Boolean {
+        revertCount++
+        return true
     }
 
     override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot {
@@ -382,5 +414,39 @@ class DecoderSessionCoordinatorTest {
 
         val bits = BopomofoSymbols.keyDimBits(mask, "ㄧㄨㄩ")
         assertEquals(0b101, bits)
+    }
+
+    @Test
+    fun phase3aSpatial41BurstCoalescingExpectingToneAndRevertDispatch() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+
+        // Two rapid 41-key spatial taps coalesce: first mutates only, second decodes once
+        coordinator.pushSpatial41(intArrayOf(33, 32), intArrayOf(0, -180), 2)
+        coordinator.pushSpatial41(intArrayOf(28, 32), intArrayOf(0, -160), 2)
+        advanceUntilIdle()
+
+        assertEquals(listOf("mutate:33,32", "decode:28,32"), fake.spatial41Log)
+        assertTrue(coordinator.keycapVisualState.value.expectingTone)
+
+        // ExpectingTone parses from Rust JSON snapshot
+        val json = """{"sessionId":7,"layout":3,"reading":"ㄐㄧㄢ","expectingTone":true,"tokenCount":3}"""
+        val parsed = DecodeSnapshot.fromUtf8Json(json.toByteArray(Charsets.UTF_8))
+        assertNotNull(parsed)
+        assertTrue(parsed!!.expectingTone)
+        assertTrue(parsed.toKeycapVisualState().expectingTone)
+
+        // Revert dispatch works in normal mode and is blocked in private mode
+        coordinator.revertRecentCommit()
+        advanceUntilIdle()
+        assertEquals(1, fake.revertCount)
+
+        coordinator.setPrivateMode(true)
+        coordinator.revertRecentCommit()
+        advanceUntilIdle()
+        assertEquals(1, fake.revertCount)
+
+        coordinator.close()
     }
 }

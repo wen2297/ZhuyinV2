@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Exponential logical-clock decay rate (half-life ≈ 154 commits).
 const DECAY_LAMBDA: f64 = 0.0045;
@@ -18,6 +19,41 @@ const PRUNE_STRENGTH_FLOOR: f32 = 0.08;
 const MAX_PERSONAL_BIGRAM_BOOST: i32 = 1800;
 /// Maximum stored personal bigram pairs before weakest-entry eviction.
 const MAX_PERSONAL_BIGRAMS: usize = 8192;
+/// Undo rollback window in milliseconds: deleting a freshly committed phrase within
+/// 3 seconds automatically reverts its positive learning transaction.
+pub const REVERT_WINDOW_MS: u64 = 3000;
+
+/// High-ambiguity trailing particles (嗎/吧/啊/呢/喔/嘛/啦/咧/耶/喲):
+/// require 2 explicit selections before entering positive personal memory
+/// so accidental mis-taps on sentence-ending particles never pollute rankings.
+pub fn is_ambiguous_ending_word(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(last) = trimmed.chars().last() else {
+        return false;
+    };
+    matches!(
+        last,
+        '嗎' | '吧' | '啊' | '呢' | '喔' | '嘛' | '啦' | '咧' | '耶' | '喲'
+    )
+}
+
+pub(crate) fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+struct CommitTransaction {
+    text: String,
+    timestamp_ms: u64,
+    prev_entry: Option<PersonalEntry>,
+    prev_pending_count: Option<u8>,
+    bigram_key: Option<(String, String)>,
+    prev_bigram: Option<PersonalBigram>,
+    prev_clock: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct PersonalBigram {
@@ -37,6 +73,7 @@ pub struct PersonalEntry {
 }
 
 /// Pure-Rust in-memory personal lexicon with logical-clock LRU decay,
+/// anti-pollution (3s undo rollback + 2-commit high-ambiguity particle gate),
 /// active forget/exclusion list, and zero-dependency UTF-8 JSON export/import.
 /// Hot-path calls are strictly in-memory; disk flush happens asynchronously on `onFinishInputView`.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +82,10 @@ pub struct PersonalLexicon {
     entries: HashMap<String, PersonalEntry>,
     /// prev -> (next -> entry); nested so hot-path lookup borrows &str, no allocation.
     bigrams: HashMap<String, HashMap<String, PersonalBigram>>,
+    /// High-ambiguity ending words observed once (requires 2nd explicit selection to write memory).
+    ambiguous_pending: HashMap<String, u8>,
+    /// Most recent commit transaction eligible for 3-second backspace rollback.
+    last_transaction: Option<CommitTransaction>,
     excluded: HashSet<String>,
     dirty: bool,
 }
@@ -84,21 +125,80 @@ impl PersonalLexicon {
         self.dirty = true;
     }
 
-    /// Record a committed phrase into the in-memory personal lexicon (no-op for empty strings).
+    /// Record a committed phrase into the in-memory personal lexicon using current wall clock.
     pub fn record_commit(&mut self, text: &str) {
+        self.record_commit_at(text, current_time_ms());
+    }
+
+    /// Record a committed phrase at an explicit timestamp (ms), capturing a reversible
+    /// transaction for 3-second backspace undo and enforcing the 2-commit threshold on
+    /// high-ambiguity ending particles (嗎/吧/啊/呢/喔...).
+    pub fn record_commit_at(&mut self, text: &str, now_ms: u64) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
+        let prev_clock = self.logical_clock;
         self.logical_clock = self.logical_clock.saturating_add(1);
         let now = self.logical_clock;
 
         if self.excluded.contains(trimmed) {
+            self.last_transaction = None;
             return;
         }
 
         let char_len = trimmed.chars().count();
         if char_len > 12 {
+            self.last_transaction = None;
+            return;
+        }
+
+        let prev_entry = self.entries.get(trimmed).cloned();
+        let prev_pending_count = self.ambiguous_pending.get(trimmed).copied();
+
+        // Anti-pollution gate: high-ambiguity ending particles require 2 explicit selections
+        // before entering positive personal memory.
+        if is_ambiguous_ending_word(trimmed) && prev_entry.is_none() {
+            let seen = prev_pending_count.unwrap_or(0);
+            if seen < 1 {
+                self.ambiguous_pending.insert(trimmed.to_string(), 1);
+                if self.ambiguous_pending.len() > 256 {
+                    self.ambiguous_pending.clear();
+                    self.ambiguous_pending.insert(trimmed.to_string(), 1);
+                }
+                self.last_transaction = Some(CommitTransaction {
+                    text: trimmed.to_string(),
+                    timestamp_ms: now_ms,
+                    prev_entry: None,
+                    prev_pending_count,
+                    bigram_key: None,
+                    prev_bigram: None,
+                    prev_clock,
+                });
+                return;
+            }
+            // Second explicit commit: graduate into positive memory!
+            self.ambiguous_pending.remove(trimmed);
+            let increment = if char_len >= 2 { 1.6f32 } else { 0.9f32 };
+            self.entries.insert(
+                trimmed.to_string(),
+                PersonalEntry {
+                    text: trimmed.to_string(),
+                    count: 2,
+                    last_tick: now,
+                    strength: increment,
+                },
+            );
+            self.dirty = true;
+            self.last_transaction = Some(CommitTransaction {
+                text: trimmed.to_string(),
+                timestamp_ms: now_ms,
+                prev_entry: None,
+                prev_pending_count,
+                bigram_key: None,
+                prev_bigram: None,
+                prev_clock,
+            });
             return;
         }
 
@@ -119,6 +219,16 @@ impl PersonalLexicon {
         entry.last_tick = now;
         self.dirty = true;
 
+        self.last_transaction = Some(CommitTransaction {
+            text: trimmed.to_string(),
+            timestamp_ms: now_ms,
+            prev_entry,
+            prev_pending_count,
+            bigram_key: None,
+            prev_bigram: None,
+            prev_clock,
+        });
+
         if self.entries.len() > MAX_PERSONAL_ENTRIES {
             self.prune_weakest(MAX_PERSONAL_ENTRIES - 128);
         }
@@ -138,6 +248,16 @@ impl PersonalLexicon {
         if self.excluded.contains(prev) || self.excluded.contains(next) {
             return;
         }
+        // Do not learn a positive bigram targeting an ambiguous particle that has
+        // not yet cleared the 2-commit anti-pollution threshold.
+        if is_ambiguous_ending_word(next) && !self.entries.contains_key(next) {
+            return;
+        }
+        let prev_bigram = self
+            .bigrams
+            .get(prev)
+            .and_then(|m| m.get(next))
+            .cloned();
         let now = self.logical_clock;
         let entry = self
             .bigrams
@@ -157,9 +277,60 @@ impl PersonalLexicon {
         entry.count = entry.count.saturating_add(1);
         entry.last_tick = now;
         self.dirty = true;
+        if let Some(tx) = self.last_transaction.as_mut() {
+            if tx.text == next && tx.bigram_key.is_none() {
+                tx.bigram_key = Some((prev.to_string(), next.to_string()));
+                tx.prev_bigram = prev_bigram;
+            }
+        }
         if self.bigram_count() > MAX_PERSONAL_BIGRAMS {
             self.prune_weakest_bigrams(MAX_PERSONAL_BIGRAMS - 256);
         }
+    }
+
+    /// 3-second mis-commit undo rollback (`RevertRecentTransaction`):
+    /// if the user deletes a freshly committed word within `window_ms` (default 3000 ms),
+    /// atomically reverts its unigram, bigram, pending-particle, and logical-clock updates.
+    pub fn revert_recent_commit(&mut self, now_ms: u64, window_ms: u64) -> Option<String> {
+        let tx = self.last_transaction.take()?;
+        if now_ms.saturating_sub(tx.timestamp_ms) > window_ms {
+            return None;
+        }
+        match tx.prev_entry {
+            Some(prev) => {
+                self.entries.insert(tx.text.clone(), prev);
+            }
+            None => {
+                self.entries.remove(&tx.text);
+            }
+        }
+        match tx.prev_pending_count {
+            Some(cnt) => {
+                self.ambiguous_pending.insert(tx.text.clone(), cnt);
+            }
+            None => {
+                self.ambiguous_pending.remove(&tx.text);
+            }
+        }
+        if let Some((b_prev, b_next)) = tx.bigram_key {
+            match tx.prev_bigram {
+                Some(orig) => {
+                    self.bigrams
+                        .entry(b_prev)
+                        .or_default()
+                        .insert(b_next, orig);
+                }
+                None => {
+                    if let Some(m) = self.bigrams.get_mut(&b_prev) {
+                        m.remove(&b_next);
+                    }
+                    self.bigrams.retain(|_, m| !m.is_empty());
+                }
+            }
+        }
+        self.logical_clock = tx.prev_clock;
+        self.dirty = true;
+        Some(tx.text)
     }
 
     /// Decayed milli-log10 boost for a learned prev -> next transition.
@@ -196,6 +367,15 @@ impl PersonalLexicon {
             return false;
         }
         self.entries.remove(trimmed);
+        self.ambiguous_pending.remove(trimmed);
+        if self
+            .last_transaction
+            .as_ref()
+            .map(|tx| tx.text == trimmed)
+            .unwrap_or(false)
+        {
+            self.last_transaction = None;
+        }
         // Forgetting a word also forgets every learned transition touching it.
         self.bigrams.remove(trimmed);
         for m in self.bigrams.values_mut() {

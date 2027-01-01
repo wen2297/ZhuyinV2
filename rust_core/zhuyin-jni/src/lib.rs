@@ -1,9 +1,9 @@
-use jni::objects::{JByteArray, JClass};
+use jni::objects::{JByteArray, JClass, JIntArray};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
-use zhuyin_core::{snapshot_to_json, DecoderEngine, LayoutId, StaticLexicon};
+use zhuyin_core::{snapshot_to_json, DecoderEngine, LayoutId, SpatialChoice, StaticLexicon};
 
 struct NativeHandle {
     engine: DecoderEngine,
@@ -509,4 +509,106 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeMu
             _ => {}
         }
     }));
+}
+
+fn read_spatial_choices<'local>(
+    env: &JNIEnv<'local>,
+    sym_ids: &JIntArray<'local>,
+    log_probs: &JIntArray<'local>,
+    count: jint,
+) -> Vec<SpatialChoice> {
+    let n = (count.clamp(0, 4)) as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut syms = vec![0i32; n];
+    let mut probs = vec![0i32; n];
+    if env.get_int_array_region(sym_ids, 0, &mut syms).is_err()
+        || env.get_int_array_region(log_probs, 0, &mut probs).is_err()
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if (0..37).contains(&syms[i]) {
+            out.push(SpatialChoice {
+                sym_id: syms[i] as u8,
+                log_prob_milli: probs[i].clamp(i16::MIN as i32, 0) as i16,
+            });
+        }
+    }
+    out
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePushSpatial41<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    sym_ids: JIntArray<'local>,
+    log_probs: JIntArray<'local>,
+    count: jint,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let choices = read_spatial_choices(&env, &sym_ids, &log_probs, count);
+        if !choices.is_empty() {
+            h.engine.push_spatial_41(&choices);
+        }
+        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
+        to_utf8_byte_array(&env, &json)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeMutateSpatial41Only<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    sym_ids: JIntArray<'local>,
+    log_probs: JIntArray<'local>,
+    count: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let choices = read_spatial_choices(&env, &sym_ids, &log_probs, count);
+        if !choices.is_empty() {
+            h.engine.push_spatial_41(&choices);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeRevertRecentCommit<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return JNI_FALSE;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        if h.engine.revert_recent_commit() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
 }

@@ -1,7 +1,7 @@
-use crate::decoder::{DecoderEngine, MAX_BEAM_NODES};
+use crate::decoder::{DecoderEngine, SpatialChoice, MAX_BEAM_NODES};
 use crate::layout::{compute_collision_metrics, LayoutId, LayoutMap};
 use crate::lexicon::StaticLexicon;
-use crate::personal_lexicon::PersonalLexicon;
+use crate::personal_lexicon::{is_ambiguous_ending_word, PersonalLexicon};
 use crate::phonology::{char_to_sym, PhonologyTable, ALL_SYMBOLS_MASK};
 use crate::snapshot_to_json;
 use crate::syllables_data::{SYLLABLES, SYLLABLE_COUNT};
@@ -1022,3 +1022,205 @@ fn test_personal_bigram_commit_chain_private_and_left_context() {
     assert_eq!(top5.first().map(|s| s.as_str()), Some("他"));
     assert!(!top5.iter().any(|t| t == "台北" || t == "淘寶"));
 }
+
+/// Phase 3A: 41-key Spatial x LM joint decoding breaks the hard character wall
+/// for right-side final column edge slips (ㄚㄛㄜㄝ / ㄞㄟㄠㄡ / ㄢㄣㄤㄥ),
+/// while strictly preserving 25% SUC center hits, deliberate 41-key initial
+/// abbreviations, and `expecting_tone` state for invisible tone hitbox expansion.
+#[test]
+fn test_phase3a_41_key_spatial_lm_suc_and_abbreviations() {
+    let lex = load_real_lexicon();
+
+    let sym = |c: char| char_to_sym(c).expect("valid zhuyin char");
+
+    // 1. Right-side final column slip: typing 簡單 (ㄐㄧㄢ ㄉㄢ) where the
+    //    first ㄢ slips onto physical neighbor ㄣ (primary) with ㄢ as spatial
+    //    neighbor (log_prob_milli = -180). Joint Spatial x LM must rescue 簡單!
+    let mut engine = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    engine.push_exact_symbol(sym('ㄐ'));
+    engine.push_exact_symbol(sym('ㄧ'));
+    // Slip: primary ㄣ (0), neighbor ㄢ (-180), neighbor ㄞ (-420)
+    engine.push_spatial_41(&[
+        SpatialChoice {
+            sym_id: sym('ㄣ'),
+            log_prob_milli: 0,
+        },
+        SpatialChoice {
+            sym_id: sym('ㄢ'),
+            log_prob_milli: -180,
+        },
+        SpatialChoice {
+            sym_id: sym('ㄞ'),
+            log_prob_milli: -420,
+        },
+    ]);
+    assert!(
+        engine.snapshot(1, 10).expecting_tone,
+        "after typing a final, expecting_tone must be true for downward tone expansion"
+    );
+    engine.push_exact_symbol(sym('ㄉ'));
+    engine.push_exact_symbol(sym('ㄢ'));
+    let snap = engine.snapshot(2, 16);
+    assert!(snap.expecting_tone);
+    assert_eq!(
+        snap.candidates.first().map(|c| c.text.as_str()),
+        Some("簡單"),
+        "Spatial x LM must rescue right-side final column slip ㄐㄧ[ㄣ/ㄢ]ㄉㄢ -> 簡單, got {:?}",
+        snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. Right-side horizontal neighbor slip: 台北 (ㄊㄞ ㄅㄟ) where ㄞ slips
+    //    onto horizontal neighbor ㄢ (primary) with ㄞ (-160). Must rescue 台北!
+    engine.clear();
+    engine.push_exact_symbol(sym('ㄊ'));
+    engine.push_spatial_41(&[
+        SpatialChoice {
+            sym_id: sym('ㄢ'),
+            log_prob_milli: 0,
+        },
+        SpatialChoice {
+            sym_id: sym('ㄞ'),
+            log_prob_milli: -160,
+        },
+    ]);
+    engine.push_exact_symbol(sym('ㄅ'));
+    engine.push_exact_symbol(sym('ㄟ'));
+    let taipei_snap = engine.snapshot(3, 16);
+    assert_eq!(
+        taipei_snap.candidates.first().map(|c| c.text.as_str()),
+        Some("台北"),
+        "Spatial x LM must rescue ㄊ[ㄢ/ㄞ]ㄅㄟ -> 台北, got {:?}",
+        taipei_snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 3. 25% SUC center anchor protection: when the frontend detects a 25% SUC
+    //    center hit, it sends only the exact symbol (single choice / ExactSymbol).
+    //    The LM must NEVER hijack ㄊㄢㄅㄟ into 台北!
+    engine.clear();
+    for ch in ['ㄊ', 'ㄢ', 'ㄅ', 'ㄟ'] {
+        engine.push_spatial_41(&[SpatialChoice {
+            sym_id: sym(ch),
+            log_prob_milli: 0,
+        }]);
+    }
+    let suc_snap = engine.snapshot(4, 16);
+    assert_ne!(
+        suc_snap.candidates.first().map(|c| c.text.as_str()),
+        Some("台北"),
+        "25% SUC exact hit must never be hijacked by LM into neighbor key"
+    );
+
+    // 4. Deliberate 41-key initial abbreviations (ㄋㄏ -> 你好, ㄅㄓㄉ -> 不知道)
+    //    must remain intact even if keys are slightly off-center (Spatial41).
+    engine.clear();
+    engine.push_spatial_41(&[
+        SpatialChoice {
+            sym_id: sym('ㄋ'),
+            log_prob_milli: 0,
+        },
+        SpatialChoice {
+            sym_id: sym('ㄌ'),
+            log_prob_milli: -260,
+        },
+    ]);
+    assert!(
+        !engine.snapshot(5, 10).expecting_tone,
+        "after bare initial ㄋ, expecting_tone must be false"
+    );
+    engine.push_spatial_41(&[
+        SpatialChoice {
+            sym_id: sym('ㄏ'),
+            log_prob_milli: 0,
+        },
+        SpatialChoice {
+            sym_id: sym('ㄒ'),
+            log_prob_milli: -260,
+        },
+    ]);
+    let abbr_snap = engine.snapshot(6, 16);
+    assert!(
+        abbr_snap.candidates.iter().take(3).any(|c| c.text == "你好"),
+        "41-key abbreviation ㄋㄏ -> 你好 must not be broken by spatial neighbors, got {:?}",
+        abbr_snap.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 5. Tone clears expecting_tone.
+    engine.clear();
+    engine.push_exact_symbol(sym('ㄊ'));
+    engine.push_exact_symbol(sym('ㄞ'));
+    assert!(engine.snapshot(7, 8).expecting_tone);
+    engine.push_tone(2);
+    assert!(!engine.snapshot(8, 8).expecting_tone);
+}
+
+/// Phase 3A: Personal learning anti-pollution guards:
+/// - 3-second backspace rollback (`revert_recent_commit_at`) cleanly undoes
+///   both the unigram count and the learned prev->curr bigram transition.
+/// - Reverts after >3 seconds are ignored so intentional edits stay learned.
+/// - High-ambiguity trailing particles (嗎/吧/啊/呢/喔) require 2 explicit
+///   selections before entering positive personal memory.
+/// - Left context converges to at most 6 CJK characters.
+#[test]
+fn test_phase3a_personal_anti_pollution_and_context_window() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+
+    // 1. Commit "優化" at t=10_000, then "介面" at t=11_000 -> learns both unigram & bigram.
+    engine.commit_candidate_at("優化", 0, 10_000);
+    engine.set_left_context("優化");
+    engine.commit_candidate_at("介面", 0, 11_000);
+    assert!(engine.personal_lexicon().effective_boost("介面") > 0);
+    assert!(engine.personal_lexicon().bigram_boost("優化", "介面") > 0);
+
+    // Backspace rollback within 3 seconds (t=12_500 -> delta=1_500ms <= 3_000ms)
+    assert!(
+        engine.revert_recent_commit_at(12_500),
+        "revert within 3 seconds must succeed"
+    );
+    assert_eq!(
+        engine.personal_lexicon().effective_boost("介面"),
+        0,
+        "reverted fresh word must be removed from positive personal memory"
+    );
+    assert_eq!(
+        engine.personal_lexicon().bigram_boost("優化", "介面"),
+        0,
+        "reverted bigram transition must be rolled back"
+    );
+    // Double revert must be a no-op
+    assert!(!engine.revert_recent_commit_at(12_600));
+    // Earlier non-reverted commit "優化" must stay intact
+    assert!(engine.personal_lexicon().effective_boost("優化") > 0);
+
+    // 2. Rollback after >3 seconds must fail and preserve learning
+    engine.commit_candidate_at("演算法", 0, 20_000);
+    assert!(engine.personal_lexicon().effective_boost("演算法") > 0);
+    assert!(
+        !engine.revert_recent_commit_at(23_500),
+        "revert after 3.5 seconds must NOT roll back learning"
+    );
+    assert!(engine.personal_lexicon().effective_boost("演算法") > 0);
+
+    // 3. High-ambiguity trailing particles require 2 explicit commits
+    for word in ["嗎", "好吧", "對啊", "順暢度呢", "是喔"] {
+        assert!(is_ambiguous_ending_word(word));
+        engine.commit_candidate_at(word, 0, 30_000);
+        assert_eq!(
+            engine.personal_lexicon().effective_boost(word),
+            0,
+            "first selection of high-ambiguity trailing word '{word}' must NOT enter positive memory"
+        );
+        // Second explicit commit graduates it
+        engine.commit_candidate_at(word, 0, 35_000);
+        assert!(
+            engine.personal_lexicon().effective_boost(word) > 0,
+            "second selection of '{word}' must graduate into positive memory"
+        );
+    }
+
+    // 4. Adaptive left-context window converges to 6 chars (keeping the tail)
+    engine.set_left_context("今天晚上我們一起去台北車站吃晚餐");
+    assert_eq!(engine.left_context().chars().count(), 6);
+    assert_eq!(engine.left_context(), "台北車站吃晚餐".chars().skip(1).collect::<String>());
+}
+

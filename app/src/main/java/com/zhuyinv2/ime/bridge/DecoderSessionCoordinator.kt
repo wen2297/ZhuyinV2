@@ -60,8 +60,7 @@ class DecoderSessionCoordinator(
     private sealed interface QueuedOp {
         class Speculative(
             val sid: Long,
-            val op: Int,
-            val arg: Int,
+            val mutate: () -> Unit,
             val stage: LatencyRecorder.Stage,
             val decode: (Long) -> DecodeSnapshot?,
             val onResult: ((DecodeSnapshot) -> Unit)?,
@@ -102,7 +101,7 @@ class DecoderSessionCoordinator(
                         val group = batch as List<QueuedOp.Speculative>
                         val t0 = System.nanoTime()
                         for (i in 0 until group.size - 1) {
-                            backend.mutateOnly(group[i].op, group[i].arg)
+                            group[i].mutate()
                         }
                         val last = group.last()
                         val snap = last.decode(last.sid)
@@ -121,7 +120,17 @@ class DecoderSessionCoordinator(
         onResult: ((DecodeSnapshot) -> Unit)?,
     ) {
         val sid = latestSessionId.incrementAndGet()
-        submit(QueuedOp.Speculative(sid, op, arg, stage, decode, onResult))
+        submit(QueuedOp.Speculative(sid, { backend.mutateOnly(op, arg) }, stage, decode, onResult))
+    }
+
+    private fun submitCustomSpeculative(
+        mutate: () -> Unit,
+        stage: LatencyRecorder.Stage,
+        decode: (Long) -> DecodeSnapshot?,
+        onResult: ((DecodeSnapshot) -> Unit)?,
+    ) {
+        val sid = latestSessionId.incrementAndGet()
+        submit(QueuedOp.Speculative(sid, mutate, stage, decode, onResult))
     }
 
     private val _isInitialized = MutableStateFlow(false)
@@ -218,6 +227,44 @@ class DecoderSessionCoordinator(
     fun pushExactSymbol(symId: Int, onResult: ((DecodeSnapshot) -> Unit)? = null) {
         submitSpeculative(1, symId, LatencyRecorder.Stage.KEY_DECODE,
             { sid -> backend.pushExactSymbol(symId, sid, topK) }, onResult)
+    }
+
+    /**
+     * Phase 3A: Push a 41-key non-SUC spatial touch distribution (center + up to 3 physical
+     * neighbors with normalized 2D Gaussian log-probabilities in milli-log10) into the Rust
+     * weighted syllable lattice. Coalesces cleanly during fast Multi-Touch Rollover bursts.
+     */
+    fun pushSpatial41(
+        symIds: IntArray,
+        logProbsMilli: IntArray,
+        count: Int,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        if (count <= 0 || symIds.isEmpty()) return
+        if (count == 1) {
+            pushExactSymbol(symIds[0], onResult)
+            return
+        }
+        val symCopy = symIds.copyOf(count)
+        val probCopy = logProbsMilli.copyOf(count)
+        submitCustomSpeculative(
+            mutate = { backend.mutateSpatial41Only(symCopy, probCopy, count) },
+            stage = LatencyRecorder.Stage.KEY_DECODE,
+            decode = { sid -> backend.pushSpatial41(symCopy, probCopy, count, sid, topK) },
+            onResult = onResult,
+        )
+    }
+
+    /**
+     * Phase 3A anti-pollution guard: rolls back the most recent personal-lexicon learning
+     * transaction if the user backspaced it within 3 seconds of committing.
+     */
+    fun revertRecentCommit(onResult: ((Boolean) -> Unit)? = null) {
+        if (_privateMode.value) return
+        submit(QueuedOp.Action {
+            val reverted = if (backend.isReady) backend.revertRecentCommit() else false
+            onResult?.invoke(reverted)
+        })
     }
 
     fun cycleTone(onResult: ((DecodeSnapshot) -> Unit)? = null) {

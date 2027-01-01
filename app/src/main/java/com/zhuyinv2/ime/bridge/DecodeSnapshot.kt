@@ -279,6 +279,7 @@ data class KeycapVisualState(
     val validTonesMask: Int = 0x1F,
     val activeTone: Int = 0,
     val hasTokens: Boolean = false,
+    val expectingTone: Boolean = false,
     val headSyllables: List<HeadSyllableOption> = emptyList(),
 ) {
     companion object {
@@ -294,6 +295,7 @@ data class DecodeSnapshot(
     val dimmingMask: Long = BopomofoSymbols.ALL_MASK,
     val validTonesMask: Int = 0x1F,
     val activeTone: Int = 0,
+    val expectingTone: Boolean = false,
     val tokenCount: Int = 0,
     val segments: List<ComposingSegment> = emptyList(),
     val focusStart: Int = -1,
@@ -318,6 +320,7 @@ data class DecodeSnapshot(
         validTonesMask = validTonesMask,
         activeTone = activeTone,
         hasTokens = tokenCount > 0,
+        expectingTone = expectingTone,
         headSyllables = headSyllables,
     )
 
@@ -394,6 +397,7 @@ data class DecodeSnapshot(
                     dimmingMask = json.optLong("dimmingMask", BopomofoSymbols.ALL_MASK),
                     validTonesMask = json.optInt("validTonesMask", 0x1F),
                     activeTone = json.optInt("activeTone", 0),
+                    expectingTone = json.optBoolean("expectingTone", false),
                     tokenCount = json.optInt("tokenCount", 0),
                     segments = segments,
                     focusStart = json.optInt("focusStart", -1),

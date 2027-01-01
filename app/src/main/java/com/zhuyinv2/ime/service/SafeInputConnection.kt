@@ -4,6 +4,7 @@ import android.text.InputType
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import androidx.core.view.inputmethod.EditorInfoCompat
 
 /**
  * Safe, batch-edited InputConnection wrapper for ZhuyinV2.
@@ -41,10 +42,21 @@ object SafeInputConnection {
     }
 
     /**
-     * Reads up to `maxChars` (default 62) preceding the cursor for cross-sentence Bigram
-     * and 64-char recurrence boost. Never called in private mode.
+     * Phase 3A zero-IPC initial left-context read from EditorInfo (no Binder round-trip).
+     * Returns null when the editor did not supply initial surrounding text.
      */
-    fun readLeftContext(ic: InputConnection?, maxChars: Int = 62): String {
+    fun readInitialLeftContext(editorInfo: EditorInfo?, maxChars: Int = 6): String? {
+        if (editorInfo == null || maxChars <= 0) return null
+        return runCatching {
+            EditorInfoCompat.getInitialTextBeforeCursor(editorInfo, maxChars, 0)?.toString()
+        }.getOrNull()
+    }
+
+    /**
+     * Fallback / out-of-band resync reader for up to `maxChars` preceding the cursor.
+     * Never called on the per-keystroke hot path or in private mode.
+     */
+    fun readLeftContext(ic: InputConnection?, maxChars: Int = 6): String {
         if (ic == null || maxChars <= 0) return ""
         return runCatching {
             ic.getTextBeforeCursor(maxChars, 0)?.toString().orEmpty()

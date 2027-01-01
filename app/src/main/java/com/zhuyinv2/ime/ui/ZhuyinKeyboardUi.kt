@@ -163,6 +163,8 @@ fun ZhuyinKeyboardRoot(
     keyboardHeightDp: Int,
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
+    swipeEnglishDigitsEnabled: Boolean = true,
+    palmTouchTracker: PalmTouchTracker? = null,
     touchCalibrator: TouchCalibrator,
     candidateBarStateFlow: StateFlow<CandidateBarState>,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
@@ -170,6 +172,9 @@ fun ZhuyinKeyboardRoot(
     navBarBottomPx: Int,
     onFuzzyKey: (Char) -> Unit,
     onExactSymbol: (Int) -> Unit,
+    onSpatial41Key: (IntArray, IntArray, Int) -> Unit = { symIds, _, count ->
+        if (count > 0 && symIds.isNotEmpty()) onExactSymbol(symIds[0])
+    },
     onPushTone: (Int) -> Unit,
     onCycleTone: () -> Unit,
     onLockHeadSyllable: (Int, Int) -> Unit,
@@ -204,6 +209,7 @@ fun ZhuyinKeyboardRoot(
     var panelMode by remember { mutableStateOf(KeyboardPanelMode.ZHUYIN) }
     var pendingForgetCandidate by remember { mutableStateOf<String?>(null) }
     var cursorDragging by remember { mutableStateOf(false) }
+    val rolloverController = remember(layout, panelMode) { MultiTouchRolloverController() }
 
     val triggerHaptic: () -> Unit = remember(hostView, hapticEnabled) {
         {
@@ -381,6 +387,9 @@ fun ZhuyinKeyboardRoot(
                     Daqian41KeyboardHost(
                         gridHeight = gridHeight,
                         insetFraction = insetFraction,
+                        swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                        rolloverController = rolloverController,
+                        palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
                         isPrivateMode = isPrivateMode,
                         keycapVisualStateFlow = keycapVisualStateFlow,
@@ -389,6 +398,10 @@ fun ZhuyinKeyboardRoot(
                         onExactSymbol = { symId ->
                             pendingForgetCandidate = null
                             onExactSymbol(symId)
+                        },
+                        onSpatial41Key = { symIds, logProbsMilli, count ->
+                            pendingForgetCandidate = null
+                            onSpatial41Key(symIds, logProbsMilli, count)
                         },
                         onPushTone = { toneId ->
                             pendingForgetCandidate = null
@@ -424,6 +437,8 @@ fun ZhuyinKeyboardRoot(
                         layout = layout,
                         gridHeight = gridHeight,
                         insetFraction = insetFraction,
+                        rolloverController = rolloverController,
+                        palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
                         keycapVisualStateFlow = keycapVisualStateFlow,
                         isPrivateMode = isPrivateMode,
@@ -700,6 +715,8 @@ private fun NineGridKeyboardHost(
     layout: KeyboardLayout,
     gridHeight: Dp,
     insetFraction: Float,
+    rolloverController: MultiTouchRolloverController,
+    palmTouchTracker: PalmTouchTracker?,
     touchCalibrator: TouchCalibrator,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     isPrivateMode: Boolean,
@@ -796,6 +813,8 @@ private fun NineGridKeyboardHost(
                             keyDimBits = dimBits,
                             insetFraction = insetFraction,
                             bucket = bucket,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
                             touchCalibrator = touchCalibrator,
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
@@ -842,6 +861,8 @@ private fun NineGridKeyboardHost(
                             keyDimBits = dimBits,
                             insetFraction = insetFraction,
                             bucket = bucket,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
                             touchCalibrator = touchCalibrator,
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
@@ -890,6 +911,8 @@ private fun NineGridKeyboardHost(
                             keyDimBits = dimBits,
                             insetFraction = insetFraction,
                             bucket = bucket,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
                             touchCalibrator = touchCalibrator,
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
@@ -945,6 +968,8 @@ private fun NineGridKeyboardHost(
                                 keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, k0.symbols),
                                 insetFraction = insetFraction,
                                 bucket = touchCalibrator.bucketForGridCell(3, 0),
+                                rolloverController = rolloverController,
+                                palmTouchTracker = palmTouchTracker,
                                 touchCalibrator = touchCalibrator,
                                 isPrivateMode = isPrivateMode,
                                 disabled = cursorDragging,
@@ -960,6 +985,8 @@ private fun NineGridKeyboardHost(
                                 keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, kv.symbols),
                                 insetFraction = insetFraction,
                                 bucket = touchCalibrator.bucketForGridCell(3, 1),
+                                rolloverController = rolloverController,
+                                palmTouchTracker = palmTouchTracker,
                                 touchCalibrator = touchCalibrator,
                                 isPrivateMode = isPrivateMode,
                                 disabled = cursorDragging,
@@ -994,6 +1021,8 @@ private fun NineGridKeyboardHost(
                                 keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, k0.symbols),
                                 insetFraction = insetFraction,
                                 bucket = touchCalibrator.bucketForGridCell(3, 0),
+                                rolloverController = rolloverController,
+                                palmTouchTracker = palmTouchTracker,
                                 touchCalibrator = touchCalibrator,
                                 isPrivateMode = isPrivateMode,
                                 disabled = cursorDragging,
@@ -1164,12 +1193,16 @@ private fun LingxiHeadSyllableSidebar(
 private fun Daqian41KeyboardHost(
     gridHeight: Dp,
     insetFraction: Float,
+    swipeEnglishDigitsEnabled: Boolean,
+    rolloverController: MultiTouchRolloverController,
+    palmTouchTracker: PalmTouchTracker?,
     touchCalibrator: TouchCalibrator,
     isPrivateMode: Boolean,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     cursorDragging: Boolean,
     triggerHaptic: () -> Unit,
     onExactSymbol: (Int) -> Unit,
+    onSpatial41Key: (IntArray, IntArray, Int) -> Unit,
     onPushTone: (Int) -> Unit,
     onBackspace: () -> Unit,
     onBackspaceSwipeClear: () -> Unit,
@@ -1188,6 +1221,30 @@ private fun Daqian41KeyboardHost(
     // Same total height as nine-grid/panels so toggling never jumps.
     val fullHeight = gridHeight
 
+    val dispatchPhoneticTap: (Int, Int, Int, Float, Float, Float, Float) -> Unit =
+        { rowIdx, colIdx, bucket, stableX, stableY, keyW, keyH ->
+            when (
+                val res = Daqian41SpatialModel.resolvePhoneticTouch(
+                    row = rowIdx,
+                    col = colIdx,
+                    rawX = stableX,
+                    rawY = stableY,
+                    keyWidth = keyW,
+                    keyHeight = keyH,
+                    dimmingMask = visual.dimmingMask,
+                    validTonesMask = visual.validTonesMask,
+                    expectingTone = visual.expectingTone,
+                    touchCalibrator = touchCalibrator,
+                    bucket = bucket,
+                )
+            ) {
+                is Spatial41Resolution.ExactSuc -> onExactSymbol(res.symId)
+                is Spatial41Resolution.RedirectTone -> onPushTone(res.toneId)
+                is Spatial41Resolution.SpatialDistribution ->
+                    onSpatial41Key(res.symIds, res.logProbsMilli, res.count)
+            }
+        }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1195,7 +1252,9 @@ private fun Daqian41KeyboardHost(
             .padding(horizontal = 4.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(vGap),
     ) {
-        // Row 1 (11 keys): ㄅ ㄉ ˇ ˋ ㄓ ˊ ˙ ㄚ ㄞ ㄢ ㄦ (tone keys have downward anti-mis-touch guard)
+        // Row 1 (11 keys): ㄅ ㄉ ˇ ˋ ㄓ ˊ ˙ ㄚ ㄞ ㄢ ㄦ
+        // Tone keys guard downward when expectingTone == false, and invisibly expand downward
+        // when expectingTone == true (after typing a final) without changing visible keycaps.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1203,6 +1262,9 @@ private fun Daqian41KeyboardHost(
             horizontalArrangement = Arrangement.spacedBy(hGap),
         ) {
             Daqian41Layout.ROW_1.forEachIndexed { colIdx, key ->
+                val bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11)
+                val swipeDown = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeDownText(0, colIdx) else null
+                val swipeUp = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeUpText(0, colIdx) else null
                 when (key) {
                     is Daqian41Key.Bopomofo -> {
                         val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, key.symbol)
@@ -1210,37 +1272,54 @@ private fun Daqian41KeyboardHost(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
+                            keyId = "41_0_$colIdx",
                             label = key.label,
+                            cornerHint = swipeDown,
                             isToneKey = false,
                             isLegal = isLegal,
                             guardDownward = false,
+                            expandDownward = false,
                             insetFraction = insetFraction,
-                            bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11),
+                            bucket = bucket,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
                             touchCalibrator = touchCalibrator,
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
-                            onTap = { onExactSymbol(key.symId) },
+                            onTapAt = { sx, sy, w, h ->
+                                dispatchPhoneticTap(0, colIdx, bucket, sx, sy, w, h)
+                            },
+                            onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
+                            onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
                         )
                     }
                     is Daqian41Key.Tone -> {
                         val isLegal = !visual.hasTokens ||
                             (visual.validTonesMask and (1 shl (key.toneId - 1))) != 0
+                        val expandToneDown = visual.expectingTone && isLegal
                         Daqian41KeyCap(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
+                            keyId = "41_0_$colIdx",
                             label = key.label,
+                            cornerHint = swipeDown,
                             isToneKey = true,
                             isLegal = isLegal,
-                            guardDownward = key.guardDownward,
+                            guardDownward = key.guardDownward && !expandToneDown,
+                            expandDownward = expandToneDown,
                             insetFraction = insetFraction,
-                            bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11),
+                            bucket = bucket,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
                             touchCalibrator = touchCalibrator,
                             isPrivateMode = isPrivateMode,
                             disabled = cursorDragging,
                             onTouchDownHaptic = triggerHaptic,
-                            onTap = { onPushTone(key.toneId) },
+                            onTapAt = { _, _, _, _ -> onPushTone(key.toneId) },
+                            onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
+                            onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
                         )
                     }
                 }
@@ -1256,22 +1335,34 @@ private fun Daqian41KeyboardHost(
         ) {
             Daqian41Layout.ROW_2.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
+                val bucket = touchCalibrator.bucketForCellFraction(1, 4, colIdx, 10)
                 val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
+                val swipeDown = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeDownText(1, colIdx) else null
+                val swipeUp = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeUpText(1, colIdx) else null
                 Daqian41KeyCap(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
+                    keyId = "41_1_$colIdx",
                     label = b.label,
+                    cornerHint = swipeDown,
                     isToneKey = false,
                     isLegal = isLegal,
                     guardDownward = false,
+                    expandDownward = false,
                     insetFraction = insetFraction,
-                    bucket = touchCalibrator.bucketForCellFraction(1, 4, colIdx, 10),
+                    bucket = bucket,
+                    rolloverController = rolloverController,
+                    palmTouchTracker = palmTouchTracker,
                     touchCalibrator = touchCalibrator,
                     isPrivateMode = isPrivateMode,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
-                    onTap = { onExactSymbol(b.symId) },
+                    onTapAt = { sx, sy, w, h ->
+                        dispatchPhoneticTap(1, colIdx, bucket, sx, sy, w, h)
+                    },
+                    onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
+                    onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
                 )
             }
         }
@@ -1285,22 +1376,34 @@ private fun Daqian41KeyboardHost(
         ) {
             Daqian41Layout.ROW_3.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
+                val bucket = touchCalibrator.bucketForCellFraction(2, 4, colIdx, 10)
                 val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
+                val swipeDown = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeDownText(2, colIdx) else null
+                val swipeUp = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeUpText(2, colIdx) else null
                 Daqian41KeyCap(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
+                    keyId = "41_2_$colIdx",
                     label = b.label,
+                    cornerHint = swipeDown,
                     isToneKey = false,
                     isLegal = isLegal,
                     guardDownward = false,
+                    expandDownward = false,
                     insetFraction = insetFraction,
-                    bucket = touchCalibrator.bucketForCellFraction(2, 4, colIdx, 10),
+                    bucket = bucket,
+                    rolloverController = rolloverController,
+                    palmTouchTracker = palmTouchTracker,
                     touchCalibrator = touchCalibrator,
                     isPrivateMode = isPrivateMode,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
-                    onTap = { onExactSymbol(b.symId) },
+                    onTapAt = { sx, sy, w, h ->
+                        dispatchPhoneticTap(2, colIdx, bucket, sx, sy, w, h)
+                    },
+                    onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
+                    onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
                 )
             }
         }
@@ -1314,22 +1417,34 @@ private fun Daqian41KeyboardHost(
         ) {
             Daqian41Layout.ROW_4.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
+                val bucket = touchCalibrator.bucketForCellFraction(3, 4, colIdx, 10)
                 val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
+                val swipeDown = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeDownText(3, colIdx) else null
+                val swipeUp = if (swipeEnglishDigitsEnabled) Daqian41SwipeMap.swipeUpText(3, colIdx) else null
                 Daqian41KeyCap(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
+                    keyId = "41_3_$colIdx",
                     label = b.label,
+                    cornerHint = swipeDown,
                     isToneKey = false,
                     isLegal = isLegal,
                     guardDownward = false,
+                    expandDownward = false,
                     insetFraction = insetFraction,
-                    bucket = touchCalibrator.bucketForCellFraction(3, 4, colIdx, 10),
+                    bucket = bucket,
+                    rolloverController = rolloverController,
+                    palmTouchTracker = palmTouchTracker,
                     touchCalibrator = touchCalibrator,
                     isPrivateMode = isPrivateMode,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
-                    onTap = { onExactSymbol(b.symId) },
+                    onTapAt = { sx, sy, w, h ->
+                        dispatchPhoneticTap(3, colIdx, bucket, sx, sy, w, h)
+                    },
+                    onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
+                    onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
                 )
             }
             BackspaceActionKeyCap(
@@ -1439,17 +1554,24 @@ private fun Daqian41KeyboardHost(
 @Composable
 private fun Daqian41KeyCap(
     modifier: Modifier,
+    keyId: String,
     label: String,
+    cornerHint: String?,
     isToneKey: Boolean,
     isLegal: Boolean,
     guardDownward: Boolean,
+    expandDownward: Boolean,
     insetFraction: Float,
     bucket: Int,
+    rolloverController: MultiTouchRolloverController,
+    palmTouchTracker: PalmTouchTracker?,
     touchCalibrator: TouchCalibrator,
     isPrivateMode: Boolean,
     disabled: Boolean,
     onTouchDownHaptic: () -> Unit,
-    onTap: () -> Unit,
+    onTapAt: (stableX: Float, stableY: Float, keyW: Float, keyH: Float) -> Unit,
+    onSwipeDown: (() -> Unit)?,
+    onSwipeUp: (() -> Unit)?,
 ) {
     val palette = LocalKeyboardPalette.current
     var pressed by remember { mutableStateOf(false) }
@@ -1465,19 +1587,39 @@ private fun Daqian41KeyCap(
                 }
             )
             .antiSlipInsetGesture(
+                keyId = keyId,
                 insetFraction = insetFraction,
                 bucket = bucket,
                 touchCalibrator = touchCalibrator,
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
                 guardDownward = guardDownward,
+                expandDownward = expandDownward,
+                rolloverController = rolloverController,
+                palmTouchTracker = palmTouchTracker,
+                rolloverEligible = true,
                 onPressedChange = { pressed = it },
                 onTouchDownHaptic = onTouchDownHaptic,
-                onTap = onTap,
+                onTapAt = onTapAt,
                 onLongPress = null,
+                onSwipeDown = onSwipeDown,
+                onSwipeUp = onSwipeUp,
             ),
         contentAlignment = Alignment.Center,
     ) {
+        if (cornerHint != null) {
+            Text(
+                text = cornerHint,
+                color = palette.textSecondary.copy(alpha = 0.55f),
+                fontSize = 8.5.sp,
+                lineHeight = 9.sp,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 1.dp, end = 2.5.dp),
+            )
+        }
         Text(
             text = label,
             color = when {
@@ -2455,6 +2597,8 @@ private fun NineGridKeyCap(
     keyDimBits: Int,
     insetFraction: Float,
     bucket: Int,
+    rolloverController: MultiTouchRolloverController,
+    palmTouchTracker: PalmTouchTracker?,
     touchCalibrator: TouchCalibrator,
     isPrivateMode: Boolean,
     disabled: Boolean,
@@ -2470,12 +2614,16 @@ private fun NineGridKeyCap(
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) palette.keySurfacePressed else palette.keySurface)
             .antiSlipInsetGesture(
+                keyId = "9g_${keySpec.keyByte}",
                 insetFraction = insetFraction,
-                bucket = -1,
-                touchCalibrator = null,
-                isPrivateMode = true,
+                bucket = bucket,
+                touchCalibrator = touchCalibrator,
+                isPrivateMode = isPrivateMode,
                 disabled = disabled,
                 guardDownward = false,
+                rolloverController = rolloverController,
+                palmTouchTracker = palmTouchTracker,
+                rolloverEligible = true,
                 onPressedChange = { pressed = it },
                 onTouchDownHaptic = onTouchDownHaptic,
                 onTap = onTap,
@@ -2928,12 +3076,15 @@ private fun Modifier.candidateTapOrLongPressGesture(
 }
 
 /**
- * Custom zero-allocation pointer gesture modifier combining:
- * 1. Instant `ACTION_DOWN` (`PointerEventPass.Initial`) haptic + pressed state.
- * 2. 4-bucket unordered Gaussian spatial touch offset compensation (`TouchCalibrator.adjustX/Y`).
- * 3. Invisible hitbox inset (`insetFraction`, 0.0–0.20) + optional Row 1 tone downward guard.
- * 4. Lift-off anti-slip hysteresis (+28% outer release margin, tightened to +8% bottom if guarded).
- * 5. Stable `pointerInput` keys using `rememberUpdatedState` so typing NEVER restarts coroutines.
+ * Custom zero-allocation pointer gesture modifier (Phase 3A) combining:
+ * 1. Instant `ACTION_DOWN` (`PointerEventPass.Initial`) linear haptic + pressed state.
+ * 2. Palm rejection (abnormal contact major axis & Android 12+/13+ system `FLAG_CANCELED`).
+ * 3. True Multi-Touch Rollover keyed by persistent `PointerId` (second finger down immediately
+ *    early-commits first finger with frozen stable contact coordinates — zero double-fire).
+ * 4. 4-bucket unordered Gaussian spatial touch offset compensation (`TouchCalibrator.adjustX/Y`).
+ * 5. Invisible hitbox inset + dynamic Row 1 tone downward guard/expansion (`expectingTone`).
+ * 6. Lift-off anti-slip hysteresis + dual displacement/velocity vertical swipe English/digits.
+ * 7. Stable `pointerInput` keys using `rememberUpdatedState` so typing NEVER restarts coroutines.
  */
 private fun Modifier.antiSlipInsetGesture(
     insetFraction: Float,
@@ -2944,15 +3095,30 @@ private fun Modifier.antiSlipInsetGesture(
     guardDownward: Boolean,
     onPressedChange: (Boolean) -> Unit,
     onTouchDownHaptic: () -> Unit,
-    onTap: () -> Unit,
-    onLongPress: (() -> Unit)?,
+    onTap: () -> Unit = {},
+    onLongPress: (() -> Unit)? = null,
+    keyId: String = "",
+    expandDownward: Boolean = false,
+    rolloverController: MultiTouchRolloverController? = null,
+    palmTouchTracker: PalmTouchTracker? = null,
+    rolloverEligible: Boolean = false,
+    onTapAt: ((stableX: Float, stableY: Float, keyW: Float, keyH: Float) -> Unit)? = null,
+    onSwipeDown: (() -> Unit)? = null,
+    onSwipeUp: (() -> Unit)? = null,
 ): Modifier = composed {
+    val densityPx = LocalDensity.current.density.coerceAtLeast(1f)
+    val maxThumbMajorPx = PalmTouchTracker.MAX_THUMB_MAJOR_DP * densityPx
     val curPressed by rememberUpdatedState(onPressedChange)
     val curHaptic by rememberUpdatedState(onTouchDownHaptic)
     val curTap by rememberUpdatedState(onTap)
+    val curTapAt by rememberUpdatedState(onTapAt)
     val curLongPress by rememberUpdatedState(onLongPress)
+    val curSwipeDown by rememberUpdatedState(onSwipeDown)
+    val curSwipeUp by rememberUpdatedState(onSwipeUp)
+    val curGuardDownward by rememberUpdatedState(guardDownward)
+    val curExpandDownward by rememberUpdatedState(expandDownward)
 
-    pointerInput(insetFraction, bucket, isPrivateMode, disabled, guardDownward) {
+    pointerInput(insetFraction, bucket, isPrivateMode, disabled, rolloverController, rolloverEligible) {
         awaitEachGesture {
             val down = awaitFirstDown(
                 requireUnconsumed = false,
@@ -2961,9 +3127,15 @@ private fun Modifier.antiSlipInsetGesture(
             if (disabled) return@awaitEachGesture
             val w = size.width.toFloat().coerceAtLeast(1f)
             val h = size.height.toFloat().coerceAtLeast(1f)
+            val guardDown = curGuardDownward
+            val expandDown = curExpandDownward
             val insetX = w * insetFraction
             val topInsetY = h * insetFraction
-            val bottomInsetY = h * if (guardDownward) maxOf(insetFraction, 0.14f) else insetFraction
+            val bottomInsetY = when {
+                expandDown -> 0f
+                guardDown -> h * maxOf(insetFraction, 0.14f)
+                else -> h * insetFraction
+            }
 
             val rawX = down.position.x
             val rawY = down.position.y
@@ -2983,15 +3155,59 @@ private fun Modifier.antiSlipInsetGesture(
                 return@awaitEachGesture
             }
 
+            val pointerId = down.id.value
             val downTime = down.uptimeMillis
+            val downMajorPx = palmTouchTracker?.touchMajorAt(downTime) ?: 0f
+
+            fun commitKeyAt(stableX: Float, stableY: Float) {
+                if (touchCalibrator != null && bucket >= 0) {
+                    val dxNorm = (stableX - w * 0.5f) / w
+                    val dyNorm = (stableY - h * 0.5f) / h
+                    touchCalibrator.recordTap(bucket, dxNorm, dyNorm, isPrivateMode)
+                }
+                val tapAt = curTapAt
+                if (tapAt != null) {
+                    tapAt(stableX, stableY, w, h)
+                } else {
+                    curTap()
+                }
+            }
+
+            // Register contact with Multi-Touch Rollover & Palm Rejection controller.
+            // If a prior finger is still held on another phonetic key, it is early-committed now!
+            if (rolloverController != null) {
+                val accepted = rolloverController.onPointerDown(
+                    pointerId = pointerId,
+                    keyId = keyId,
+                    x = rawX,
+                    y = rawY,
+                    timeMs = downTime,
+                    touchMajorPx = downMajorPx,
+                    maxMajorPx = maxThumbMajorPx,
+                    rolloverEligible = rolloverEligible,
+                    onEarlyCommit = { sx, sy -> commitKeyAt(sx, sy) },
+                    onReleaseVisual = { curPressed(false) },
+                )
+                if (!accepted) {
+                    return@awaitEachGesture
+                }
+            } else if (downMajorPx > maxThumbMajorPx) {
+                return@awaitEachGesture
+            }
+
             var longPressTriggered = false
+            var swipeTriggered = false
             // Immediate ACTION_DOWN feedback — never waits for finger lift or Rust JNI!
             curPressed(true)
             curHaptic()
 
             val slipMarginX = w * 0.28f
             val slipTopY = h * 0.28f
-            val slipBottomY = if (guardDownward) h * 0.08f else h * 0.28f
+            val slipBottomY = when {
+                expandDown -> h * 0.34f
+                guardDown -> h * 0.08f
+                else -> h * 0.28f
+            }
             var withinHysteresis = true
             var lastX = rawX
             var lastY = rawY
@@ -2999,7 +3215,8 @@ private fun Modifier.antiSlipInsetGesture(
             try {
                 while (true) {
                     val lp = curLongPress
-                    val event = if (lp != null && !longPressTriggered) {
+                    val alreadyEarly = rolloverController?.isCommittedEarly(pointerId) == true
+                    val event = if (lp != null && !longPressTriggered && !swipeTriggered && !alreadyEarly) {
                         val elapsed = (currentEvent.changes.firstOrNull()?.uptimeMillis ?: downTime) - downTime
                         val remaining = (320L - elapsed).coerceAtLeast(1L)
                         withTimeoutOrNull(remaining) {
@@ -3011,8 +3228,14 @@ private fun Modifier.antiSlipInsetGesture(
 
                     if (event == null) {
                         val moved = hypot((lastX - rawX).toDouble(), (lastY - rawY).toDouble())
-                        if (lp != null && !longPressTriggered && moved < 24.0) {
+                        if (lp != null &&
+                            !longPressTriggered &&
+                            !swipeTriggered &&
+                            rolloverController?.isCommittedEarly(pointerId) != true &&
+                            moved < 24.0
+                        ) {
                             longPressTriggered = true
+                            rolloverController?.markGestureConsumed(pointerId)
                             curHaptic()
                             lp()
                             break
@@ -3025,24 +3248,67 @@ private fun Modifier.antiSlipInsetGesture(
                     val curY = change.position.y
                     lastX = curX
                     lastY = curY
+                    rolloverController?.onPointerMove(pointerId, curX, curY, change.uptimeMillis)
+
                     withinHysteresis = curX >= -slipMarginX &&
                         curX <= w + slipMarginX &&
                         curY >= -slipTopY &&
                         curY <= h + slipBottomY
 
-                    if (!change.pressed) {
-                        if (!longPressTriggered && withinHysteresis) {
-                            if (touchCalibrator != null && bucket >= 0) {
-                                val dxNorm = (rawX - w * 0.5f) / w
-                                val dyNorm = (rawY - h * 0.5f) / h
-                                touchCalibrator.recordTap(bucket, dxNorm, dyNorm, isPrivateMode)
+                    // 41-key vertical swipe English / Digits with dual displacement + velocity gate
+                    val swDown = curSwipeDown
+                    val swUp = curSwipeUp
+                    if ((swDown != null || swUp != null) &&
+                        !longPressTriggered &&
+                        !swipeTriggered &&
+                        rolloverController?.isCommittedEarly(pointerId) != true
+                    ) {
+                        val dxDp = (curX - rawX) / densityPx
+                        val dyDp = (curY - rawY) / densityPx
+                        val elapsedMs = (change.uptimeMillis - downTime).coerceAtLeast(1L)
+                        when (SwipeGestureGate.evaluate(dxDp, dyDp, elapsedMs)) {
+                            VerticalSwipeDirection.DOWN -> if (swDown != null) {
+                                swipeTriggered = true
+                                rolloverController?.markGestureConsumed(pointerId)
+                                change.consume()
+                                curHaptic()
+                                swDown()
+                                break
                             }
-                            curTap()
+                            VerticalSwipeDirection.UP -> if (swUp != null) {
+                                swipeTriggered = true
+                                rolloverController?.markGestureConsumed(pointerId)
+                                change.consume()
+                                curHaptic()
+                                swUp()
+                                break
+                            }
+                            VerticalSwipeDirection.NONE -> Unit
+                        }
+                    }
+
+                    if (!change.pressed) {
+                        val palmCanceled = palmTouchTracker?.wasCanceledAt(change.uptimeMillis) == true
+                        if (rolloverController != null) {
+                            val result = rolloverController.onPointerUp(
+                                pointerId = pointerId,
+                                cancelledByPalm = palmCanceled,
+                                withinHysteresis = withinHysteresis,
+                            )
+                            if (result.resolution == PointerResolution.COMMIT_NOW &&
+                                !longPressTriggered &&
+                                !swipeTriggered
+                            ) {
+                                commitKeyAt(result.stableX, result.stableY)
+                            }
+                        } else if (!longPressTriggered && !swipeTriggered && !palmCanceled && withinHysteresis) {
+                            commitKeyAt(rawX, rawY)
                         }
                         break
                     }
                 }
             } finally {
+                rolloverController?.onPointerCancel(pointerId)
                 curPressed(false)
             }
         }

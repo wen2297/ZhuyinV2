@@ -51,7 +51,6 @@ class CandidateCommitController(
         // Commit text synchronously on Main Thread so short taps ALWAYS deliver text immediately,
         // never blocked or dropped by an async JNI round-trip or stale session ID.
         sink.commitText(candidate.text)
-        sink.onAfterCommit()
 
         // Advance Rust decoder buffer & personal lexicon on single-thread dispatcher.
         // If partial prefix was selected, restore remaining composing preview cleanly.
@@ -75,7 +74,6 @@ class CandidateCommitController(
                 committed = top.text + rawSymbol,
                 remainingComposing = "",
             )
-            sink.onAfterCommit()
             coordinator.commitCandidate(top) { remaining ->
                 runOnMain {
                     if (remaining.tokenCount > 0) {

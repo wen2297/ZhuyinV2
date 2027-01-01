@@ -143,6 +143,7 @@ class MainActivity : ComponentActivity() {
                         keyboardHeight = settings.keyboardHeight,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
+                        swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
                         latencyDiagnosticsEnabled = settings.latencyDiagnosticsEnabled,
                         inputHistoryEnabled = settings.inputHistoryEnabled,
                         historyCount = historyCount,
@@ -163,6 +164,7 @@ class MainActivity : ComponentActivity() {
                         onSelectHeight = { preferences.setKeyboardHeight(it) },
                         onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
                         onToggleHaptic = { preferences.setHapticEnabled(it) },
+                        onToggleSwipeEnglishDigits = { preferences.setSwipeEnglishDigitsEnabled(it) },
                         onToggleLatencyDiagnostics = { preferences.setLatencyDiagnosticsEnabled(it) },
                         onToggleInputHistory = { preferences.setInputHistoryEnabled(it) },
                         onClearInputHistory = {
@@ -286,6 +288,7 @@ private fun SettingsScreen(
     keyboardHeight: KeyboardHeightPreset,
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
+    swipeEnglishDigitsEnabled: Boolean,
     latencyDiagnosticsEnabled: Boolean,
     inputHistoryEnabled: Boolean,
     historyCount: Int,
@@ -301,6 +304,7 @@ private fun SettingsScreen(
     onSelectHeight: (KeyboardHeightPreset) -> Unit,
     onChangeExtraBottom: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
+    onToggleSwipeEnglishDigits: (Boolean) -> Unit,
     onToggleLatencyDiagnostics: (Boolean) -> Unit,
     onToggleInputHistory: (Boolean) -> Unit,
     onClearInputHistory: () -> Unit,
@@ -497,6 +501,28 @@ private fun SettingsScreen(
                     Switch(
                         checked = hapticEnabled,
                         onCheckedChange = onToggleHaptic,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "41 鍵上下滑直出英數",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "首排下滑數字 1–0、按鍵下滑小寫英文、上滑大寫／符號（雙門檻防連打誤觸）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = swipeEnglishDigitsEnabled,
+                        onCheckedChange = onToggleSwipeEnglishDigits,
                     )
                 }
             }

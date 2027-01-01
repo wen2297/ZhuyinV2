@@ -66,10 +66,11 @@ jobs:
           python3 scripts/build_lexicon.py
           ls -lh app/src/main/assets/zhuyin_v2_lexicon.bin
 
-      - name: Run Rust unit tests, 64 golden tests (9-grid + 41-key), and hard latency gate
+      - name: Run Rust unit tests, golden tests, latency gate, and 4-genre benchmark gate
         run: |
           cargo test --manifest-path rust_core/Cargo.toml -- --nocapture
           cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark_hard_budget -- --nocapture
+          python3 eval/run_all.py --baseline eval/baseline.json --check
 
       - name: Build arm64-v8a native library (libzhuyin_v2_core.so)
         working-directory: rust_core/zhuyin-jni
@@ -168,7 +169,7 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 2.5.1 (Crash Hotfix)
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 3A (Flagship Fluidity & 41-Key 5-Layer Anti-Mistouch)
 
           - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
           - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
@@ -176,12 +177,12 @@ jobs:
           - **Zero-Internet Verified**: \`aapt2 dump permissions\` 通過，無 \`INTERNET\` 權限
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
-          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 150,502 組台灣同音碰撞 Bigram）
-          - **本次關鍵修復**:
-            1. 修復 Rust (\`sid\`/\`end\`) 與 Kotlin (\`id\`/\`endToken\`) 的 JSON 鍵名不一致，根除左側「首音節鎖定欄」因重複 key \`"0_1"\` 觸發 Compose \`LazyColumn\` \`IllegalArgumentException\` 閃退。
-            2. 左側欄改用 \`itemsIndexed\` 唯一鍵並於解析層去重，防堵任何重複 key。
-            3. 新增純本機離線閃退診斷卡片（\`filesDir/last_crash.txt\`，僅存例外類別與堆疊，嚴禁記錄輸入文字，零聯網）。
-            4. 強化 \`TouchCalibrator\` 邊界/NaN 保護與 ProGuard 規則。
+          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 chewing_v4 台灣同音碰撞 Bigram）
+          - **Phase 3A 旗艦升級亮點**:
+            1. **雙拇指多點滾動連打（Multi-Touch Rollover）＋ 掌觸過濾**：以持久化 \`PointerId\` 追蹤多指，第二指落下即刻 Early Commit 前鍵並凍結穩定接觸座標，攔截異常大面積掌觸與系統 \`FLAG_CANCELED\` 鬼鍵。
+            2. **零額外 IPC 左上下文鏡像（\`LeftContextMirror\`）**：優先讀取 \`EditorInfoCompat.getInitialTextBeforeCursor\`，打字與送字全程本機鏡像維護（收斂至 6 字元最佳視窗），僅於游標突變時背景非同步重同步。
+            3. **41 鍵音韻動態隱形熱區（25% SUC）＋ 空間 × 語言聯合解碼**：嚴守視覺—觸控分離鐵律；25% 中心錨點鎖定禁止劫持、嚴格物理鄰居鍵過濾，邊緣偏移送入 Rust 加權音節格（\`log P_SM + λ log P_LM\`）正面瓦解右側韻母欄水平碰撞。
+            4. **個人學習防污染 ＋ 可開關 41 鍵上下滑直出英數**：新增 3 秒退格撤銷回滾、高歧義結尾詞（嗎／吧／啊／呢／喔）雙次記憶門檻，以及設定頁可切換之雙門檻上下滑直出英數手勢。
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -189,10 +190,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (Phase 2.5.1)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 3A)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (Phase 2.5.1)" \
+              --title "ZhuyinV2 Latest (Phase 3A)" \
               --notes "$NOTES" \
               --latest
           fi
