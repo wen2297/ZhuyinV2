@@ -61,6 +61,7 @@ import com.zhuyinv2.ime.bridge.HeadSyllableOption
 import com.zhuyinv2.ime.bridge.KeySpec
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.KeycapVisualState
+import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withTimeoutOrNull
@@ -124,6 +125,18 @@ internal object KeyboardLayoutInvariants {
     /** Tone key bottom row: 5 labels at 10sp with 0.5dp spacing (fits the
      *  narrower 0.68-weight right column: ~52dp <= 53.2dp at 360dp). */
     fun toneRowWidthDp(): Float = 5 * 10f + 4 * 0.5f
+
+    /**
+     * Bottom-row slot order (user request 2027-01-01): space/選字 sits in the
+     * middle, swapped with the ㄖㄥㄩ key. 2-extra layouts (大千/HTC 11):
+     * [ㄈㄌㄝ, 空白/選字, ㄖㄥㄩ] + Enter. Symbol groups unchanged, only the
+     * two keys trade places; widths identical so geometry never jumps.
+     */
+    fun bottomRowSlots(extraBottomKeyCount: Int): List<String> = when (extraBottomKeyCount) {
+        2 -> listOf("extra0", "space", "extra1")
+        1 -> listOf("extra0", "space")
+        else -> listOf("space")
+    }
 
     fun symbolFontSizeSp(symbolCount: Int): Float = when {
         symbolCount >= 5 -> 13.5f
@@ -279,7 +292,9 @@ fun ZhuyinKeyboardRoot(
         )
 
         // 3. Isolated Keyboard Body
-        val gridHeight = keyboardHeightDp.coerceIn(210, 310).dp
+        val gridHeight = keyboardHeightDp.coerceIn(
+            KeyboardHeightPreset.MIN_CUSTOM_DP, KeyboardHeightPreset.MAX_CUSTOM_DP
+        ).dp
         val insetFraction = (hitboxInsetPercent.coerceIn(0, 20)) / 100f
 
         when (panelMode) {
@@ -947,7 +962,7 @@ private fun NineGridKeyboardHost(
                 )
             }
 
-            // Row 4: Strictly aligned 4-column bottom row + Spacebar cursor-drag + Enter (↵ / 送出)
+            // Row 4: [ㄈㄌㄝ, 空白/選字 (middle, swapped with ㄖㄥㄩ), ㄖㄥㄩ] + Enter (↵ / 送出)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -981,23 +996,6 @@ private fun NineGridKeyboardHost(
                                 onTap = { onFuzzyKey(k0.keyByte) },
                                 onLongPress = { onLongPressKey(k0) },
                             )
-                            NineGridKeyCap(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight(),
-                                keySpec = kv,
-                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, kv.symbols),
-                                insetFraction = insetFraction,
-                                bucket = touchCalibrator.bucketForGridCell(3, 1),
-                                rolloverController = rolloverController,
-                                palmTouchTracker = palmTouchTracker,
-                                touchCalibrator = touchCalibrator,
-                                isPrivateMode = isPrivateMode,
-                                disabled = cursorDragging,
-                                onTouchDownHaptic = triggerHaptic,
-                                onTap = { onFuzzyKey(kv.keyByte) },
-                                onLongPress = { onLongPressKey(kv) },
-                            )
                             SpaceCursorKeyCap(
                                 modifier = Modifier
                                     .weight(1f)
@@ -1013,6 +1011,23 @@ private fun NineGridKeyboardHost(
                                 onCursorDragStateChange = onCursorDragStateChange,
                                 onCursorMove = onCursorMove,
                                 onTap = onCommitPrimaryOrSpace,
+                            )
+                            NineGridKeyCap(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                                keySpec = kv,
+                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, kv.symbols),
+                                insetFraction = insetFraction,
+                                bucket = touchCalibrator.bucketForGridCell(3, 2),
+                                rolloverController = rolloverController,
+                                palmTouchTracker = palmTouchTracker,
+                                touchCalibrator = touchCalibrator,
+                                isPrivateMode = isPrivateMode,
+                                disabled = cursorDragging,
+                                onTouchDownHaptic = triggerHaptic,
+                                onTap = { onFuzzyKey(kv.keyByte) },
+                                onLongPress = { onLongPressKey(kv) },
                             )
                         }
                         1 -> {

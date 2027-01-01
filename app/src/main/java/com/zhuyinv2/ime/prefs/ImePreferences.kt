@@ -25,6 +25,9 @@ enum class KeyboardHeightPreset(val id: Int, val label: String, val gridHeightDp
     TALL(2, "加高", 310);
 
     companion object {
+        /** Custom slider range (user request 2027-01-01: not only 3 presets). */
+        const val MIN_CUSTOM_DP = 200
+        const val MAX_CUSTOM_DP = 340
         fun fromId(id: Int): KeyboardHeightPreset =
             entries.firstOrNull { it.id == id } ?: STANDARD
     }
@@ -39,6 +42,8 @@ data class ImeSettings(
     val hitboxInsetPercent: Int = 5,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val keyboardHeight: KeyboardHeightPreset = KeyboardHeightPreset.STANDARD,
+    /** Custom grid height in dp (200..340); null = use preset. Old prefs have no key -> preset. */
+    val customKeyboardHeightDp: Int? = null,
     /** Extra full-screen bottom margin micro-adjust in dp (0..24, default 0). */
     val extraBottomMarginDp: Int = 0,
     /** Native linear motor haptic feedback on key tap. */
@@ -51,7 +56,12 @@ data class ImeSettings(
     val swipeEnglishDigitsEnabled: Boolean = true,
     /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
     val maintenanceRevision: Long = 0L,
-)
+) {
+    /** Effective grid height: custom slider value wins over preset. */
+    val keyboardHeightDp: Int
+        get() = (customKeyboardHeightDp ?: keyboardHeight.gridHeightDp)
+            .coerceIn(KeyboardHeightPreset.MIN_CUSTOM_DP, KeyboardHeightPreset.MAX_CUSTOM_DP)
+}
 
 class ImePreferences(context: Context) {
     private val prefs: SharedPreferences =
@@ -83,6 +93,8 @@ class ImePreferences(context: Context) {
             keyboardHeight = KeyboardHeightPreset.fromId(
                 prefs.getInt(KEY_HEIGHT_PRESET, KeyboardHeightPreset.STANDARD.id)
             ),
+            customKeyboardHeightDp = prefs.getInt(KEY_CUSTOM_HEIGHT_DP, -1)
+                .takeIf { it in KeyboardHeightPreset.MIN_CUSTOM_DP..KeyboardHeightPreset.MAX_CUSTOM_DP },
             extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
             latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
@@ -137,8 +149,16 @@ class ImePreferences(context: Context) {
     }
 
     fun setKeyboardHeight(preset: KeyboardHeightPreset) {
-        prefs.edit().putInt(KEY_HEIGHT_PRESET, preset.id).apply()
-        _settings.value = _settings.value.copy(keyboardHeight = preset)
+        prefs.edit().putInt(KEY_HEIGHT_PRESET, preset.id).remove(KEY_CUSTOM_HEIGHT_DP).apply()
+        _settings.value = _settings.value.copy(keyboardHeight = preset, customKeyboardHeightDp = null)
+    }
+
+    fun setCustomKeyboardHeightDp(dp: Int) {
+        val clamped = dp.coerceIn(
+            KeyboardHeightPreset.MIN_CUSTOM_DP, KeyboardHeightPreset.MAX_CUSTOM_DP
+        )
+        prefs.edit().putInt(KEY_CUSTOM_HEIGHT_DP, clamped).apply()
+        _settings.value = _settings.value.copy(customKeyboardHeightDp = clamped)
     }
 
     fun setExtraBottomMarginDp(dp: Int) {
@@ -186,6 +206,7 @@ class ImePreferences(context: Context) {
         private const val KEY_HITBOX_INSET = "hitbox_inset_pct"
         private const val KEY_THEME = "theme_mode"
         private const val KEY_HEIGHT_PRESET = "keyboard_height_preset"
+        private const val KEY_CUSTOM_HEIGHT_DP = "keyboard_custom_height_dp"
         private const val KEY_EXTRA_BOTTOM_DP = "extra_bottom_dp"
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"

@@ -141,6 +141,7 @@ class MainActivity : ComponentActivity() {
                         hitboxInsetPercent = settings.hitboxInsetPercent,
                         themeMode = settings.themeMode,
                         keyboardHeight = settings.keyboardHeight,
+                        customKeyboardHeightDp = settings.customKeyboardHeightDp,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
@@ -162,6 +163,7 @@ class MainActivity : ComponentActivity() {
                         onChangeHitboxInset = { preferences.setHitboxInsetPercent(it) },
                         onSelectTheme = { preferences.setThemeMode(it) },
                         onSelectHeight = { preferences.setKeyboardHeight(it) },
+                        onChangeCustomHeight = { preferences.setCustomKeyboardHeightDp(it) },
                         onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
                         onToggleHaptic = { preferences.setHapticEnabled(it) },
                         onToggleSwipeEnglishDigits = { preferences.setSwipeEnglishDigitsEnabled(it) },
@@ -286,6 +288,7 @@ private fun SettingsScreen(
     hitboxInsetPercent: Int,
     themeMode: ThemeMode,
     keyboardHeight: KeyboardHeightPreset,
+    customKeyboardHeightDp: Int?,
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
     swipeEnglishDigitsEnabled: Boolean,
@@ -302,6 +305,7 @@ private fun SettingsScreen(
     onChangeHitboxInset: (Int) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onSelectHeight: (KeyboardHeightPreset) -> Unit,
+    onChangeCustomHeight: (Int) -> Unit,
     onChangeExtraBottom: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
     onToggleSwipeEnglishDigits: (Boolean) -> Unit,
@@ -453,12 +457,35 @@ private fun SettingsScreen(
                 ) {
                     KeyboardHeightPreset.entries.forEach { preset ->
                         FilterChip(
-                            selected = keyboardHeight == preset,
+                            selected = customKeyboardHeightDp == null && keyboardHeight == preset,
                             onClick = { onSelectHeight(preset) },
-                            label = { Text(preset.label) },
+                            label = { Text("${preset.label} ${preset.gridHeightDp}") },
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "自訂鍵盤高度",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "${customKeyboardHeightDp ?: keyboardHeight.gridHeightDp} dp",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Slider(
+                    value = (customKeyboardHeightDp ?: keyboardHeight.gridHeightDp).toFloat(),
+                    onValueChange = { onChangeCustomHeight(it.roundToInt()) },
+                    valueRange = KeyboardHeightPreset.MIN_CUSTOM_DP.toFloat()..
+                        KeyboardHeightPreset.MAX_CUSTOM_DP.toFloat(),
+                    steps = (KeyboardHeightPreset.MAX_CUSTOM_DP -
+                        KeyboardHeightPreset.MIN_CUSTOM_DP) / 2 - 1,
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -70,6 +70,17 @@ class KeyboardLayoutInvariantsTest {
     }
 
     @Test
+    fun `space key sits in middle swapped with last extra key`() {
+        // User request 2027-01-01: 空白/選字 in the middle, ㄖㄥㄩ trades places.
+        assertEquals(
+            listOf("extra0", "space", "extra1"),
+            KeyboardLayoutInvariants.bottomRowSlots(2),
+        )
+        assertEquals(listOf("extra0", "space"), KeyboardLayoutInvariants.bottomRowSlots(1))
+        assertEquals(listOf("space"), KeyboardLayoutInvariants.bottomRowSlots(0))
+    }
+
+    @Test
     fun `top strip height is constant with and without candidates`() {
         assertEquals(
             KeyboardLayoutInvariants.topStripHeightDp(hasCandidates = false),

@@ -179,7 +179,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                     ZhuyinKeyboardRoot(
                         layout = settings.layout,
                         hitboxInsetPercent = settings.hitboxInsetPercent,
-                        keyboardHeightDp = settings.keyboardHeight.gridHeightDp,
+                        keyboardHeightDp = settings.keyboardHeightDp,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
