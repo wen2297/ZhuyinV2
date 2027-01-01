@@ -121,6 +121,17 @@ TAIWAN_MODERN_PHRASES = [
     ("行動支付", "ㄒㄧㄥˊ ㄉㄨㄥˋ ㄓ ㄈㄨˋ", 9000),
     ("發票", "ㄈㄚ ㄆㄧㄠˋ", 12000),
     ("捷運", "ㄐㄧㄝˊ ㄩㄣˋ", 16500),
+    # Modern daily-life vocabulary: phrase.occ (old corpus) badly undercounts
+    # these (市場 5579, 水果 507, 搭捷運/買水果 absent), so everyday paths
+    # lose to rare long phrases / homophones on unigram mass alone.
+    ("市場", "ㄕˋ ㄔㄤˇ", 18000),
+    ("菜市場", "ㄘㄞˋ ㄕˋ ㄔㄤˇ", 13500),
+    ("夜市", "ㄧㄝˋ ㄕˋ", 14000),
+    ("超市", "ㄔㄠ ㄕˋ", 13500),
+    ("水果", "ㄕㄨㄟˇ ㄍㄨㄛˇ", 14000),
+    ("搭捷運", "ㄉㄚ ㄐㄧㄝˊ ㄩㄣˋ", 12500),
+    ("搭車", "ㄉㄚ ㄔㄜ", 11500),
+    ("買菜", "ㄇㄞˇ ㄘㄞˋ", 11000),
     ("高鐵", "ㄍㄠ ㄊㄧㄝˇ", 15500),
     ("台鐵", "ㄊㄞˊ ㄊㄧㄝˇ", 11500),
     ("外送", "ㄨㄞˋ ㄙㄨㄥˋ", 11500),
@@ -464,6 +475,25 @@ def build_curated_taiwan_bigrams() -> dict[tuple[str, str], int]:
     ]
     for p, n, b in daily_flows:
         add(p, n, b)
+
+    # 8. Modern daily motion / verb-object transitions. Real-corpus bonuses
+    # for these are weak or missing after the global cap (去->市場 and
+    # 下午->搭 absent, 想->去 only 507), so 我想去市場 lost to the rare
+    # 4-char name 香取慎吾 and 我下午搭捷運 to 下午大捷運 on unigram mass.
+    # Curated values stay on the existing scale (<=2250); no rare-word
+    # demotion is applied anywhere.
+    add_many(["我", "你", "他", "她", "我們", "你們", "他們"], ["想"], 1750)
+    add_many(["想"], ["去"], 2250)
+    add_many(["想"], ["買", "吃", "喝", "看", "睡", "回家"], 1950)
+    add_many(["去"], ["市場", "菜市場"], 2250)
+    add_many(["去"], ["買"], 2150)
+    add_many(["去"], ["超市", "夜市", "超商", "車站", "學校", "公司", "醫院"], 1950)
+    add_many(["下午"], ["搭"], 2250)
+    add_many(["早上", "中午", "晚上", "今天", "明天", "現在"], ["搭"], 1750)
+    add_many(["搭"], ["捷運"], 2150)
+    add_many(["搭"], ["車", "高鐵", "台鐵", "公車", "計程車"], 1950)
+    add_many(["買"], ["水果", "菜"], 2150)
+    add_many(["買"], ["東西", "便當", "早餐", "晚餐", "咖啡"], 1850)
 
     return pairs
 

@@ -405,6 +405,9 @@ impl PersonalLexicon {
     /// Compute decayed milli-log10 boost for `text` at the current logical clock.
     #[inline]
     pub fn effective_boost(&self, text: &str) -> i32 {
+        if self.entries.is_empty() {
+            return 0;
+        }
         let Some(entry) = self.entries.get(text) else {
             return 0;
         };

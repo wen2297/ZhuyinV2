@@ -864,6 +864,12 @@ fn test_real_corpus_bigram_regressions() {
     for (readings, expected) in [
         ("ㄨㄛˇ ㄒㄧㄤˇ ㄏㄜ ㄎㄚ ㄈㄟ", "我想喝咖啡"),
         ("ㄋㄧˇ ㄇㄣ˙ ㄐㄧㄣ ㄊㄧㄢ ㄏㄜ ㄎㄚ ㄈㄟ", "你們今天喝咖啡"),
+        // Modern-frequency batch: curated daily transitions + modern unigram
+        // boosts (no rare-long-word demotion). Previously top1 was
+        // 我香取慎吾 / 我下午大捷運 / 我去賣水果.
+        ("ㄨㄛˇ ㄒㄧㄤˇ ㄑㄩˋ ㄕˋ ㄔㄤˇ", "我想去市場"),
+        ("ㄨㄛˇ ㄒㄧㄚˋ ㄨˇ ㄉㄚ ㄐㄧㄝˊ ㄩㄣˋ", "我下午搭捷運"),
+        ("ㄨㄛˇ ㄑㄩˋ ㄇㄞˇ ㄕㄨㄟˇ ㄍㄨㄛˇ", "我去買水果"),
     ] {
         engine.clear();
         feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, readings, false, &[]);

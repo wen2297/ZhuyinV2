@@ -11,6 +11,53 @@ use crate::syllables_data::SYLLABLES;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// FxHash (rustc-hash algorithm): fast non-cryptographic hasher for internal
+/// hot-path maps keyed by short word strings. SipHash dominated several
+/// per-keystroke maps; keys here are never attacker-controlled.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) { self.add(n as u64); }
+    #[inline]
+    fn write_u16(&mut self, n: u16) { self.add(n as u64); }
+    #[inline]
+    fn write_u32(&mut self, n: u32) { self.add(n as u64); }
+    #[inline]
+    fn write_u64(&mut self, n: u64) { self.add(n); }
+    #[inline]
+    fn write_usize(&mut self, n: usize) { self.add(n as u64); }
+}
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<T> = HashSet<T, FxBuildHasher>;
+
 /// Tightened hard upper bound for incremental Beam Search states per step (spec: <= 170).
 pub const MAX_BEAM_NODES: usize = 96;
 /// Maximum syllables in a single lexicon phrase lookup.
@@ -231,8 +278,10 @@ struct TriePrefixState {
 struct DagPhraseEdge {
     start: u16,
     end: u16,
-    text: String,
-    reading: String,
+    // Arc<str>: edges are cloned into beam nodes (<=10 expansions each) and
+    // Yen paths; refcount clones replace two heap allocations per clone.
+    text: Arc<str>,
+    reading: Arc<str>,
     base_step_score: i32,
     raw_entry_score: i16,
     last_syllable_id: u16,
@@ -245,11 +294,61 @@ struct BeamNode {
     score: i32,
     prev_pos: u16,
     prev_beam_idx: u16,
-    phrase_text: String,
-    reading: String,
+    phrase_text: Arc<str>,
+    reading: Arc<str>,
     last_syllable_id: u16,
     locked: bool,
     surface_hash: u64,
+}
+
+/// Lightweight head-candidate for snapshot Tier 2/3 bucketing: borrows the
+/// lexicon text and defers `String` allocation (text + reading) until the
+/// candidate is actually emitted. Bucketing previously materialized a full
+/// `Candidate` (two heap strings) for every matching entry on every
+/// keystroke, which dominated snapshot latency.
+#[derive(Clone, Copy)]
+struct HeadCandidate<'a> {
+    text: &'a str,
+    syl_ids: [u16; MAX_PHRASE_SYLLABLES],
+    syl_len: u8,
+    tones_packed: u32,
+    consumed_tokens: usize,
+    score: i32,
+}
+
+impl HeadCandidate<'_> {
+    fn materialize(&self, total_tokens: usize) -> Candidate {
+        Candidate {
+            text: self.text.to_string(),
+            reading: DecoderEngine::format_phrase_reading(
+                &self.syl_ids[..self.syl_len as usize],
+                self.tones_packed,
+            ),
+            consumed_tokens: self.consumed_tokens,
+            score: self.score,
+            is_full_sentence: self.consumed_tokens == total_tokens,
+            is_correction: false,
+        }
+    }
+}
+
+/// Yen candidate-path edge reference: into `dag_edges_to`, or into a small
+/// synthetic side table for beam segments cut by the dedup cap.
+#[derive(Clone, Copy)]
+enum PathEdge {
+    Dag(usize, usize), // (end_pos, edge_idx)
+    Synthetic(usize),  // index into synthetics
+}
+
+/// Yen spur-DP node (module-level so the DP scratch buffer can be reused
+/// across spur positions within one snapshot).
+#[derive(Clone, Copy)]
+struct SpurNode<'a> {
+    score: i32,
+    prev_pos: u16,
+    prev_idx: u8,
+    edge_idx: u16,
+    last_word: &'a str,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -355,8 +454,8 @@ impl DecoderEngine {
             score: 0,
             prev_pos: 0,
             prev_beam_idx: 0,
-            phrase_text: String::new(),
-            reading: String::new(),
+            phrase_text: Arc::from(""),
+            reading: Arc::from(""),
             last_syllable_id: u16::MAX,
             locked: false,
             surface_hash: 0xcbf29ce484222325,
@@ -1745,8 +1844,8 @@ impl DecoderEngine {
                 let locked_edge = DagPhraseEdge {
                     start: start as u16,
                     end: end_pos as u16,
-                    text: lock.text.clone(),
-                    reading: lock.reading.clone(),
+                    text: Arc::from(lock.text.as_str()),
+                    reading: Arc::from(lock.reading.as_str()),
                     base_step_score: 0,
                     raw_entry_score: 0,
                     last_syllable_id: u16::MAX,
@@ -1906,7 +2005,7 @@ impl DecoderEngine {
         new_dag_edges.sort_unstable_by(|a, b| b.base_step_score.cmp(&a.base_step_score));
         let mut dedup_edges: Vec<DagPhraseEdge> =
             Vec::with_capacity(new_dag_edges.len().min(MAX_DAG_EDGES_PER_POS));
-        let mut seen_edge_keys: HashSet<(u16, String)> = HashSet::new();
+        let mut seen_edge_keys: FxHashSet<(u16, Arc<str>)> = FxHashSet::default();
         for e in new_dag_edges {
             if seen_edge_keys.insert((e.start, e.text.clone())) {
                 dedup_edges.push(e);
@@ -1919,13 +2018,13 @@ impl DecoderEngine {
         candidates_beam.sort_unstable_by(|a, b| b.score.cmp(&a.score));
         let mut pruned_beam: Vec<BeamNode> =
             Vec::with_capacity(candidates_beam.len().min(MAX_BEAM_NODES));
-        let mut seen_hashes: HashSet<u64> = HashSet::with_capacity(MAX_BEAM_NODES);
+        let mut seen_hashes: FxHashSet<u64> = FxHashSet::default();
         // Diversity cap: at most 2 paths per last word. Without it the beam
         // (and the top-10 prev expansion) fills with variants of the same
         // last word, and a path ending in a lower-unigram word that a
         // strong bigram would rescue (搭->捷運, 喝->咖啡) is pruned before
         // the bigram ever gets applied.
-        let mut per_last_word: HashMap<String, usize> = HashMap::new();
+        let mut per_last_word: FxHashMap<Arc<str>, usize> = FxHashMap::default();
         for node in candidates_beam {
             if !seen_hashes.insert(node.surface_hash) {
                 continue;
@@ -1991,10 +2090,10 @@ impl DecoderEngine {
             let edge = DagPhraseEdge {
                 start: phrase_start as u16,
                 end: end_pos as u16,
-                text: entry.text.to_string(),
-                reading: Self::format_phrase_reading(
-                    &syl_ids[..syl_len as usize],
-                    entry.tones_packed,
+                text: Arc::from(entry.text),
+                reading: Arc::from(
+                    Self::format_phrase_reading(&syl_ids[..syl_len as usize], entry.tones_packed)
+                        .as_str(),
                 ),
                 base_step_score,
                 raw_entry_score: entry.score,
@@ -2019,13 +2118,15 @@ impl DecoderEngine {
         // 搭 never reaches the 捷運 edge where its bigram bonus applies.
         let mut prev_indices: Vec<usize> = Vec::with_capacity(10);
         {
-            let mut per_last_word: HashMap<&str, usize> = HashMap::new();
+            // At most 10 distinct last words: linear scan beats a HashMap
+            // allocation per emitted edge.
+            let mut seen_last_words: Vec<&str> = Vec::with_capacity(10);
             for (idx, node) in self.beam[start].iter().take(40).enumerate() {
-                let count = per_last_word.entry(node.phrase_text.as_str()).or_insert(0);
-                if *count >= 1 {
+                let last = &*node.phrase_text;
+                if seen_last_words.contains(&last) {
                     continue;
                 }
-                *count += 1;
+                seen_last_words.push(last);
                 prev_indices.push(idx);
                 if prev_indices.len() >= 10 {
                     break;
@@ -2063,8 +2164,8 @@ impl DecoderEngine {
                 break;
             };
             segs.push(ComposingSegment {
-                text: node.phrase_text.clone(),
-                reading: node.reading.clone(),
+                text: node.phrase_text.to_string(),
+                reading: node.reading.to_string(),
                 start_token: node.prev_pos as usize,
                 end_token: pos,
                 locked: node.locked,
@@ -2077,91 +2178,138 @@ impl DecoderEngine {
     }
 
     /// Bounded Yen's K-Shortest Path (K <= 8) with zero-copy spur search.
+    fn path_edge<'a>(&'a self, synthetics: &'a [DagPhraseEdge], pe: PathEdge) -> &'a DagPhraseEdge {
+        match pe {
+            PathEdge::Dag(end_pos, idx) => &self.dag_edges_to[end_pos][idx],
+            PathEdge::Synthetic(idx) => &synthetics[idx],
+        }
+    }
+
     fn extract_yen_k_shortest_paths(&self, k_target: usize) -> Vec<Candidate> {
+        // Paths are stored as references into `dag_edges_to` (plus a small
+        // synthetic-edge side table for beam segments whose edge was cut by
+        // the per-position dedup cap) instead of cloning every edge's two
+        // heap strings per candidate path. Bigram bonuses are memoized for
+        // the whole extraction: spur DPs revisit the same (prev, next)
+        // pairs many times and each uncached lookup is up to four binary
+        // searches over the 300k-entry corpus table. This was ~95% of
+        // snapshot latency at long composing lengths.
         let n = self.tokens.len();
         if n == 0 || self.beam[n].is_empty() {
             return Vec::new();
         }
         let k_capped = k_target.min(8);
 
-        let mut accepted: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::with_capacity(k_capped);
+        let mut synthetics: Vec<DagPhraseEdge> = Vec::new();
+
+        let mut accepted: Vec<(i32, Vec<PathEdge>)> = Vec::with_capacity(k_capped);
         let mut accepted_texts: HashSet<String> = HashSet::with_capacity(k_capped * 2);
 
         let top_segs = self.reconstruct_segments(n, 0);
-        let mut top_edges: Vec<DagPhraseEdge> = Vec::with_capacity(top_segs.len());
+        let mut top_edges: Vec<PathEdge> = Vec::with_capacity(top_segs.len());
         for seg in &top_segs {
-            if let Some(e) = self.dag_edges_to[seg.end_token]
+            if let Some(idx) = self.dag_edges_to[seg.end_token]
                 .iter()
-                .find(|e| e.start as usize == seg.start_token && e.text == seg.text)
+                .position(|e| e.start as usize == seg.start_token && &*e.text == seg.text.as_str())
             {
-                top_edges.push(e.clone());
+                top_edges.push(PathEdge::Dag(seg.end_token, idx));
             } else {
-                top_edges.push(DagPhraseEdge {
+                synthetics.push(DagPhraseEdge {
                     start: seg.start_token as u16,
                     end: seg.end_token as u16,
-                    text: seg.text.clone(),
-                    reading: seg.reading.clone(),
+                    text: Arc::from(seg.text.as_str()),
+                    reading: Arc::from(seg.reading.as_str()),
                     base_step_score: 0,
                     raw_entry_score: 0,
                     last_syllable_id: u16::MAX,
                     locked: seg.locked,
                     tone_mismatch: false,
                 });
+                top_edges.push(PathEdge::Synthetic(synthetics.len() - 1));
             }
         }
-        let top_text: String = top_edges.iter().map(|e| e.text.as_str()).collect();
+        let top_text: String = top_edges
+            .iter()
+            .map(|&pe| &*self.path_edge(&synthetics, pe).text)
+            .collect();
         accepted_texts.insert(top_text);
         accepted.push((self.beam[n][0].score, top_edges));
 
-        let mut pool_b: Vec<(i32, Vec<DagPhraseEdge>)> = Vec::new();
+        let mut pool_b: Vec<(i32, Vec<PathEdge>)> = Vec::new();
         let mut pool_b_texts: HashSet<String> = HashSet::new();
+        let mut bigram_cache: FxHashMap<(&str, &str), i32> = FxHashMap::default();
+        let mut left_cache: FxHashMap<&str, i32> = FxHashMap::default();
+        let mut spur_dp: Vec<Vec<SpurNode<'_>>> = Vec::new();
 
         for k in 1..k_capped {
-            let prev_edges = &accepted[k - 1].1;
+            // Clone the (Copy) edge refs so `accepted` can grow below.
+            let prev_edges: Vec<PathEdge> = accepted[k - 1].1.clone();
             let mut root_score = 0i32;
             // Bound spur expansion to at most the last 6 segments for O(1) bounded long-sentence latency
             let spur_window_start = prev_edges.len().saturating_sub(6);
 
             for spur_idx in 0..prev_edges.len() {
-                let spur_pos = prev_edges[spur_idx].start as usize;
+                let spur_edge = self.path_edge(&synthetics, prev_edges[spur_idx]);
+                let spur_pos = spur_edge.start as usize;
                 let root_slice = &prev_edges[..spur_idx];
-                let root_last_word = root_slice.last().map(|e| e.text.as_str()).unwrap_or("");
+                let root_last_word = root_slice
+                    .last()
+                    .map(|&pe| &*self.path_edge(&synthetics, pe).text)
+                    .unwrap_or("");
 
                 if spur_idx >= spur_window_start {
-                    let mut forbidden: HashSet<(u16, u16, &str)> = HashSet::new();
+                    let mut forbidden: Vec<(u16, u16, &str)> = Vec::new();
                     for (_, path) in &accepted {
                         if path.len() > spur_idx
-                            && path[..spur_idx]
-                                .iter()
-                                .zip(root_slice.iter())
-                                .all(|(a, b)| {
-                                    a.start == b.start && a.end == b.end && a.text == b.text
-                                })
+                            && path[..spur_idx].iter().zip(root_slice.iter()).all(|(&a, &b)| {
+                                let ea = self.path_edge(&synthetics, a);
+                                let eb = self.path_edge(&synthetics, b);
+                                ea.start == eb.start && ea.end == eb.end && ea.text == eb.text
+                            })
                         {
-                            let fe = &path[spur_idx];
-                            forbidden.insert((fe.start, fe.end, fe.text.as_str()));
+                            let fe = self.path_edge(&synthetics, path[spur_idx]);
+                            forbidden.push((fe.start, fe.end, &*fe.text));
                         }
                     }
 
-                    if let Some((spur_score, spur_edges)) =
-                        self.best_path_from_spur(spur_pos, root_last_word, &forbidden)
-                    {
+                    if let Some((spur_score, spur_edges)) = self.best_path_from_spur(
+                        spur_pos,
+                        root_last_word,
+                        &forbidden,
+                        &mut bigram_cache,
+                        &mut left_cache,
+                        &mut spur_dp,
+                    ) {
                         let total_score = root_score + spur_score;
-                        let mut combined = Vec::with_capacity(root_slice.len() + spur_edges.len());
+                        let mut combined =
+                            Vec::with_capacity(root_slice.len() + spur_edges.len());
                         combined.extend_from_slice(root_slice);
-                        combined.extend(spur_edges);
-                        let surf: String = combined.iter().map(|e| e.text.as_str()).collect();
+                        combined.extend(
+                            spur_edges
+                                .into_iter()
+                                .map(|(end_pos, idx)| PathEdge::Dag(end_pos, idx)),
+                        );
+                        let surf: String = combined
+                            .iter()
+                            .map(|&pe| &*self.path_edge(&synthetics, pe).text)
+                            .collect();
                         if !accepted_texts.contains(&surf) && pool_b_texts.insert(surf) {
                             pool_b.push((total_score, combined));
                         }
                     }
                 }
 
-                let cur_e = &prev_edges[spur_idx];
+                let cur_e = self.path_edge(&synthetics, prev_edges[spur_idx]);
                 let bg = if spur_pos == 0 {
-                    self.compute_left_context_bigram(&cur_e.text)
+                    *left_cache
+                        .entry(&*cur_e.text)
+                        .or_insert_with(|| self.compute_left_context_bigram(&cur_e.text))
                 } else {
-                    self.compute_bigram_bonus(root_last_word, &cur_e.text)
+                    *bigram_cache
+                        .entry((root_last_word, &*cur_e.text))
+                        .or_insert_with(|| {
+                            self.compute_bigram_bonus(root_last_word, &cur_e.text)
+                        })
                 };
                 root_score += cur_e.base_step_score + bg;
             }
@@ -2176,7 +2324,11 @@ impl DecoderEngine {
                 }
             }
             let best = pool_b.swap_remove(best_i);
-            let surf: String = best.1.iter().map(|e| e.text.as_str()).collect();
+            let surf: String = best
+                .1
+                .iter()
+                .map(|&pe| &*self.path_edge(&synthetics, pe).text)
+                .collect();
             accepted_texts.insert(surf);
             accepted.push(best);
         }
@@ -2184,10 +2336,13 @@ impl DecoderEngine {
         accepted
             .into_iter()
             .map(|(score, edges)| {
-                let text: String = edges.iter().map(|e| e.text.as_str()).collect();
+                let text: String = edges
+                    .iter()
+                    .map(|&pe| &*self.path_edge(&synthetics, pe).text)
+                    .collect();
                 let reading = edges
                     .iter()
-                    .map(|e| e.reading.as_str())
+                    .map(|&pe| &*self.path_edge(&synthetics, pe).reading)
                     .filter(|r| !r.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -2207,19 +2362,18 @@ impl DecoderEngine {
         &'a self,
         spur_pos: usize,
         root_last_word: &'a str,
-        forbidden: &HashSet<(u16, u16, &str)>,
-    ) -> Option<(i32, Vec<DagPhraseEdge>)> {
+        forbidden: &[(u16, u16, &str)],
+        bigram_cache: &mut FxHashMap<(&'a str, &'a str), i32>,
+        left_cache: &mut FxHashMap<&'a str, i32>,
+        dp: &mut Vec<Vec<SpurNode<'a>>>,
+    ) -> Option<(i32, Vec<(usize, usize)>)> {
         let n = self.tokens.len();
-        #[derive(Clone, Copy)]
-        struct SpurNode<'b> {
-            score: i32,
-            prev_pos: u16,
-            prev_idx: u8,
-            edge_idx: u16,
-            last_word: &'b str,
+        if dp.len() < n + 1 {
+            dp.resize_with(n + 1, Vec::new);
         }
-
-        let mut dp: Vec<Vec<SpurNode<'a>>> = vec![Vec::new(); n + 1];
+        for slot in dp.iter_mut() {
+            slot.clear();
+        }
         dp[spur_pos].push(SpurNode {
             score: 0,
             prev_pos: spur_pos as u16,
@@ -2238,22 +2392,31 @@ impl DecoderEngine {
                 if st < spur_pos || dp[st].is_empty() {
                     continue;
                 }
-                if st == spur_pos && forbidden.contains(&(edge.start, edge.end, edge.text.as_str()))
+                if st == spur_pos
+                    && forbidden
+                        .iter()
+                        .any(|&(fs, fe, ft)| fs == edge.start && fe == edge.end && ft == &*edge.text)
                 {
                     continue;
                 }
                 for (p_idx, pnode) in dp[st].iter().enumerate() {
                     let bg = if st == 0 {
-                        self.compute_left_context_bigram(&edge.text)
+                        *left_cache
+                            .entry(&*edge.text)
+                            .or_insert_with(|| self.compute_left_context_bigram(&edge.text))
                     } else {
-                        self.compute_bigram_bonus(pnode.last_word, &edge.text)
+                        *bigram_cache
+                            .entry((pnode.last_word, &*edge.text))
+                            .or_insert_with(|| {
+                                self.compute_bigram_bonus(pnode.last_word, &edge.text)
+                            })
                     };
                     cands.push(SpurNode {
                         score: pnode.score + edge.base_step_score + bg,
                         prev_pos: st as u16,
                         prev_idx: p_idx as u8,
                         edge_idx: e_idx as u16,
-                        last_word: edge.text.as_str(),
+                        last_word: &*edge.text,
                     });
                 }
             }
@@ -2275,12 +2438,12 @@ impl DecoderEngine {
 
         let best_end = dp[n].first()?;
         let best_score = best_end.score;
-        let mut path: Vec<DagPhraseEdge> = Vec::new();
+        let mut path: Vec<(usize, usize)> = Vec::new();
         let mut cur_pos = n;
         let mut cur_idx = 0usize;
         while cur_pos > spur_pos {
             let node = dp[cur_pos][cur_idx];
-            path.push(self.dag_edges_to[cur_pos][node.edge_idx as usize].clone());
+            path.push((cur_pos, node.edge_idx as usize));
             cur_idx = node.prev_idx as usize;
             cur_pos = node.prev_pos as usize;
         }
@@ -3010,10 +3173,12 @@ impl DecoderEngine {
             }
         }
 
-        // Tier 2 & Tier 3: Head candidates in strict 4 / 3 / 2 round-robin -> 1-char -> demoted
+        // Tier 2 & Tier 3: Head candidates in strict 4 / 3 / 2 round-robin -> 1-char -> demoted.
+        // Buckets hold allocation-free HeadCandidates (index = char len capped
+        // at 5); text/reading strings are materialized only on emission.
         if candidates.len() < limit {
-            let mut buckets: HashMap<usize, Vec<Candidate>> = HashMap::new();
-            let mut demoted: Vec<Candidate> = Vec::new();
+            let mut buckets: [Vec<HeadCandidate<'_>>; 6] = Default::default();
+            let mut demoted: Vec<HeadCandidate<'_>> = Vec::new();
             let mut tmp_entries: Vec<LexiconEntry<'_>> = Vec::new();
 
             for end_p in (1..=n).rev() {
@@ -3029,10 +3194,6 @@ impl DecoderEngine {
                         if !self.private_mode && self.personal.is_excluded(entry.text) {
                             continue;
                         }
-                        let reading = Self::format_phrase_reading(
-                            &st.syl_ids[..st.syl_len as usize],
-                            entry.tones_packed,
-                        );
                         let personal_boost = if !self.private_mode {
                             self.personal.effective_boost(entry.text)
                         } else {
@@ -3044,19 +3205,19 @@ impl DecoderEngine {
                             + personal_boost
                             + bg;
 
-                        let cand = Candidate {
-                            text: entry.text.to_string(),
-                            reading,
+                        let cand = HeadCandidate {
+                            text: entry.text,
+                            syl_ids: st.syl_ids,
+                            syl_len: st.syl_len,
+                            tones_packed: entry.tones_packed,
                             consumed_tokens: end_p,
                             score: sort_score,
-                            is_full_sentence: end_p == n,
-                            is_correction: false,
                         };
                         if st.tone_mismatch {
                             demoted.push(cand);
                         } else {
-                            let clen = entry.text.chars().count();
-                            buckets.entry(clen).or_default().push(cand);
+                            let clen = entry.text.chars().count().min(5);
+                            buckets[clen].push(cand);
                         }
                     }
                 }
@@ -3067,7 +3228,7 @@ impl DecoderEngine {
             // must outrank partial-consumption alternatives (e.g. ㄐㄧ singles
             // or 愛吃 consuming only 2 of 4 tokens), otherwise the phrase
             // buckets fill the whole list and common homophones like 鍵 vanish.
-            for list in buckets.values_mut() {
+            for list in buckets.iter_mut().skip(1) {
                 list.sort_unstable_by(|a, b| {
                     b.consumed_tokens
                         .cmp(&a.consumed_tokens)
@@ -3077,41 +3238,31 @@ impl DecoderEngine {
 
             // Reserve slots for single-char candidates so the expanded
             // 「單字」section is never starved by phrase buckets.
-            let singles_available = buckets
-                .get(&1)
-                .map(|b1| {
-                    b1.iter()
-                        .filter(|c| {
-                            !seen_texts.contains(&c.text)
-                                && !matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙")
-                        })
-                        .count()
+            let singles_available = buckets[1]
+                .iter()
+                .filter(|c| {
+                    !seen_texts.contains(c.text)
+                        && !matches!(c.text, "ˊ" | "ˇ" | "ˋ" | "˙")
                 })
-                .unwrap_or(0);
+                .count();
             let singles_reserve = singles_available.min((limit / 2).max(12));
             let phrase_cap = limit.saturating_sub(singles_reserve);
 
-            let mut deferred_long: Vec<Candidate> = Vec::new();
-            for (&len, list) in &buckets {
-                if len >= 5 {
-                    for c in list {
-                        if candidates.len() < phrase_cap
-                            && seen_texts.insert(c.text.clone())
-                        {
-                            candidates.push(c.clone());
-                        } else if !seen_texts.contains(&c.text) {
-                            deferred_long.push(c.clone());
-                        }
-                    }
+            let mut deferred_long: Vec<HeadCandidate<'_>> = Vec::new();
+            for c in &buckets[5] {
+                if candidates.len() < phrase_cap && seen_texts.insert(c.text.to_string()) {
+                    candidates.push(c.materialize(n));
+                } else if !seen_texts.contains(c.text) {
+                    deferred_long.push(*c);
                 }
             }
 
             let mut idx_4 = 0usize;
             let mut idx_3 = 0usize;
             let mut idx_2 = 0usize;
-            let b4 = buckets.get(&4).map(|v| v.as_slice()).unwrap_or(&[]);
-            let b3 = buckets.get(&3).map(|v| v.as_slice()).unwrap_or(&[]);
-            let b2 = buckets.get(&2).map(|v| v.as_slice()).unwrap_or(&[]);
+            let b4 = &buckets[4];
+            let b3 = &buckets[3];
+            let b2 = &buckets[2];
 
             // First pass: full-coverage phrases only. Partial-consumption
             // phrases (bucket tails) wait until after the singles reserve,
@@ -3125,15 +3276,15 @@ impl DecoderEngine {
                     if candidates.len() >= phrase_cap {
                         break;
                     }
-                    while *idx < bucket.len() && seen_texts.contains(&bucket[*idx].text) {
+                    while *idx < bucket.len() && seen_texts.contains(bucket[*idx].text) {
                         *idx += 1;
                     }
                     if *idx < bucket.len() && bucket[*idx].consumed_tokens == n {
                         let c = &bucket[*idx];
                         *idx += 1;
                         progressed = true;
-                        if seen_texts.insert(c.text.clone()) {
-                            candidates.push(c.clone());
+                        if seen_texts.insert(c.text.to_string()) {
+                            candidates.push(c.materialize(n));
                         }
                     }
                 }
@@ -3144,37 +3295,31 @@ impl DecoderEngine {
 
             // Reserved single-char slots (full-coverage homophones first).
             let mut singles_emitted = 0usize;
-            if let Some(b1) = buckets.get(&1) {
-                for c in b1 {
-                    if singles_emitted >= singles_reserve || candidates.len() >= limit {
-                        break;
-                    }
-                    let is_isolated_tone = matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙");
-                    if is_isolated_tone {
-                        demoted.push(c.clone());
-                        continue;
-                    }
-                    if seen_texts.insert(c.text.clone()) {
-                        candidates.push(c.clone());
-                        singles_emitted += 1;
-                    }
+            for c in &buckets[1] {
+                if singles_emitted >= singles_reserve || candidates.len() >= limit {
+                    break;
+                }
+                if matches!(c.text, "ˊ" | "ˇ" | "ˋ" | "˙") {
+                    demoted.push(*c);
+                    continue;
+                }
+                if seen_texts.insert(c.text.to_string()) {
+                    candidates.push(c.materialize(n));
+                    singles_emitted += 1;
                 }
             }
 
-            if let Some(b1) = buckets.get(&1) {
-                for c in b1 {
-                    if candidates.len() >= limit {
-                        break;
-                    }
-                    if matches!(c.text.as_str(), "ˊ" | "ˇ" | "ˋ" | "˙") {
-                        continue;
-                    }
-                    if seen_texts.insert(c.text.clone()) {
-                        candidates.push(c.clone());
-                    }
+            for c in &buckets[1] {
+                if candidates.len() >= limit {
+                    break;
+                }
+                if matches!(c.text, "ˊ" | "ˇ" | "ˋ" | "˙") {
+                    continue;
+                }
+                if seen_texts.insert(c.text.to_string()) {
+                    candidates.push(c.materialize(n));
                 }
             }
-
 
             // Remaining phrases (partial-consumption ones sit at bucket tails,
             // so they only fill leftover slots), then deferred long phrases,
@@ -3191,8 +3336,8 @@ impl DecoderEngine {
                         let c = &bucket[*idx];
                         *idx += 1;
                         progressed = true;
-                        if seen_texts.insert(c.text.clone()) {
-                            candidates.push(c.clone());
+                        if seen_texts.insert(c.text.to_string()) {
+                            candidates.push(c.materialize(n));
                         }
                     }
                 }
@@ -3204,8 +3349,8 @@ impl DecoderEngine {
                 if candidates.len() >= limit {
                     break;
                 }
-                if seen_texts.insert(c.text.clone()) {
-                    candidates.push(c);
+                if seen_texts.insert(c.text.to_string()) {
+                    candidates.push(c.materialize(n));
                 }
             }
             demoted.sort_unstable_by(|a, b| b.score.cmp(&a.score));
@@ -3213,8 +3358,8 @@ impl DecoderEngine {
                 if candidates.len() >= limit {
                     break;
                 }
-                if seen_texts.insert(c.text.clone()) {
-                    candidates.push(c);
+                if seen_texts.insert(c.text.to_string()) {
+                    candidates.push(c.materialize(n));
                 }
             }
         }
