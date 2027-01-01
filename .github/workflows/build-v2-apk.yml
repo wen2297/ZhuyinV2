@@ -68,7 +68,7 @@ jobs:
 
       - name: Run Rust unit tests, golden tests, latency gate, and 4-genre benchmark gate
         run: |
-          cargo test --manifest-path rust_core/Cargo.toml -- --nocapture
+          cargo test --manifest-path rust_core/Cargo.toml -- --skip test_keystroke_latency_benchmark_hard_budget --nocapture
           cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark_hard_budget -- --nocapture
           python3 eval/run_all.py --baseline eval/baseline.json --check
 
