@@ -12,6 +12,21 @@ const SINGLE_COMMIT_BOOST_CAP: i32 = 150;
 const MAX_PERSONAL_ENTRIES: usize = 4096;
 /// Prune entries whose decayed strength falls below this floor during persistence.
 const PRUNE_STRENGTH_FLOOR: f32 = 0.08;
+/// Maximum milli-log10 boost for a strongly learned personal bigram (prev -> next).
+/// Lower than the unigram cap: the next word already gets its unigram boost,
+/// the bigram only adds context-specific evidence on top.
+const MAX_PERSONAL_BIGRAM_BOOST: i32 = 1800;
+/// Maximum stored personal bigram pairs before weakest-entry eviction.
+const MAX_PERSONAL_BIGRAMS: usize = 8192;
+
+#[derive(Clone, Debug)]
+pub struct PersonalBigram {
+    pub prev: String,
+    pub next: String,
+    pub count: u32,
+    pub last_tick: u64,
+    pub strength: f32,
+}
 
 #[derive(Clone, Debug)]
 pub struct PersonalEntry {
@@ -28,6 +43,8 @@ pub struct PersonalEntry {
 pub struct PersonalLexicon {
     logical_clock: u64,
     entries: HashMap<String, PersonalEntry>,
+    /// prev -> (next -> entry); nested so hot-path lookup borrows &str, no allocation.
+    bigrams: HashMap<String, HashMap<String, PersonalBigram>>,
     excluded: HashSet<String>,
     dirty: bool,
 }
@@ -43,6 +60,10 @@ impl PersonalLexicon {
 
     pub fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn bigram_count(&self) -> usize {
+        self.bigrams.values().map(|m| m.len()).sum()
     }
 
     pub fn excluded_count(&self) -> usize {
@@ -103,6 +124,70 @@ impl PersonalLexicon {
         }
     }
 
+    /// Record a committed word-to-word transition (prev -> next).
+    /// Only all-CJK words are learned: punctuation, English and digits break
+    /// the chain in the decoder and are never stored as bigram endpoints.
+    /// Does not advance the logical clock; the paired `record_commit` for
+    /// `next` already ticked it.
+    pub fn record_bigram(&mut self, prev: &str, next: &str) {
+        let prev = prev.trim();
+        let next = next.trim();
+        if !is_learnable_word(prev) || !is_learnable_word(next) {
+            return;
+        }
+        if self.excluded.contains(prev) || self.excluded.contains(next) {
+            return;
+        }
+        let now = self.logical_clock;
+        let entry = self
+            .bigrams
+            .entry(prev.to_string())
+            .or_default()
+            .entry(next.to_string())
+            .or_insert_with(|| PersonalBigram {
+                prev: prev.to_string(),
+                next: next.to_string(),
+                count: 0,
+                last_tick: now,
+                strength: 0.0,
+            });
+        let dt = now.saturating_sub(entry.last_tick) as f64;
+        let decayed = (entry.strength as f64) * (-DECAY_LAMBDA * dt).exp();
+        entry.strength = ((decayed + 1.0).min(12.0)) as f32;
+        entry.count = entry.count.saturating_add(1);
+        entry.last_tick = now;
+        self.dirty = true;
+        if self.bigram_count() > MAX_PERSONAL_BIGRAMS {
+            self.prune_weakest_bigrams(MAX_PERSONAL_BIGRAMS - 256);
+        }
+    }
+
+    /// Decayed milli-log10 boost for a learned prev -> next transition.
+    /// Same gentle single-commit cap as unigrams: one observation (count
+    /// <= 1) can add at most SINGLE_COMMIT_BOOST_CAP and never hijack a
+    /// core common word; the full curve applies from the second time.
+    #[inline]
+    pub fn bigram_boost(&self, prev: &str, next: &str) -> i32 {
+        if self.bigrams.is_empty() || prev.is_empty() || next.is_empty() {
+            return 0;
+        }
+        let Some(entry) = self.bigrams.get(prev).and_then(|m| m.get(next)) else {
+            return 0;
+        };
+        let dt = self.logical_clock.saturating_sub(entry.last_tick) as f64;
+        let eff = (entry.strength as f64) * (-DECAY_LAMBDA * dt).exp();
+        if eff < PRUNE_STRENGTH_FLOOR as f64 {
+            return 0;
+        }
+        let boost = (eff.ln_1p() * 900.0).round() as i32;
+        let cap = if entry.count <= 1 {
+            SINGLE_COMMIT_BOOST_CAP
+        } else {
+            MAX_PERSONAL_BIGRAM_BOOST
+        };
+        boost.clamp(0, cap)
+    }
+
     /// Actively forget / exclude a word (long-press candidate -> forget).
     /// Removes from learned entries and adds to exclusion list so it won't resurface.
     pub fn forget_word(&mut self, text: &str) -> bool {
@@ -111,6 +196,12 @@ impl PersonalLexicon {
             return false;
         }
         self.entries.remove(trimmed);
+        // Forgetting a word also forgets every learned transition touching it.
+        self.bigrams.remove(trimmed);
+        for m in self.bigrams.values_mut() {
+            m.remove(trimmed);
+        }
+        self.bigrams.retain(|_, m| !m.is_empty());
         self.excluded.insert(trimmed.to_string());
         self.dirty = true;
         true
@@ -156,11 +247,39 @@ impl PersonalLexicon {
 
     pub fn prune_decayed(&mut self) {
         let now = self.logical_clock;
-        self.entries.retain(|_, e| {
-            let dt = now.saturating_sub(e.last_tick) as f64;
-            let eff = (e.strength as f64) * (-DECAY_LAMBDA * dt).exp();
-            eff >= PRUNE_STRENGTH_FLOOR as f64
-        });
+        let alive = |strength: f32, last_tick: u64| {
+            let dt = now.saturating_sub(last_tick) as f64;
+            (strength as f64) * (-DECAY_LAMBDA * dt).exp() >= PRUNE_STRENGTH_FLOOR as f64
+        };
+        self.entries.retain(|_, e| alive(e.strength, e.last_tick));
+        for m in self.bigrams.values_mut() {
+            m.retain(|_, b| alive(b.strength, b.last_tick));
+        }
+        self.bigrams.retain(|_, m| !m.is_empty());
+    }
+
+    fn prune_weakest_bigrams(&mut self, target_len: usize) {
+        let now = self.logical_clock;
+        let mut ranked: Vec<((String, String), f64)> = self
+            .bigrams
+            .values()
+            .flat_map(|m| m.values())
+            .map(|b| {
+                let dt = now.saturating_sub(b.last_tick) as f64;
+                (
+                    (b.prev.clone(), b.next.clone()),
+                    (b.strength as f64) * (-DECAY_LAMBDA * dt).exp(),
+                )
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let remove_count = ranked.len().saturating_sub(target_len);
+        for ((prev, next), _) in ranked.into_iter().take(remove_count) {
+            if let Some(m) = self.bigrams.get_mut(&prev) {
+                m.remove(&next);
+            }
+        }
+        self.bigrams.retain(|_, m| !m.is_empty());
     }
 
     fn prune_weakest(&mut self, target_len: usize) {
@@ -183,7 +302,7 @@ impl PersonalLexicon {
     /// Export full personal lexicon (learned entries + excluded words + clock) to UTF-8 JSON.
     pub fn export_json(&self) -> String {
         let mut out = String::with_capacity(256 + self.entries.len() * 64 + self.excluded.len() * 20);
-        out.push_str("{\"version\":1,\"clock\":");
+        out.push_str("{\"version\":2,\"clock\":");
         out.push_str(&self.logical_clock.to_string());
         out.push_str(",\"entries\":[");
 
@@ -208,6 +327,31 @@ impl PersonalLexicon {
             out.push('}');
         }
 
+        out.push_str("],\"bigrams\":[");
+        let mut sorted_bigrams: Vec<&PersonalBigram> =
+            self.bigrams.values().flat_map(|m| m.values()).collect();
+        sorted_bigrams.sort_unstable_by(|a, b| {
+            b.last_tick
+                .cmp(&a.last_tick)
+                .then_with(|| a.prev.cmp(&b.prev))
+                .then_with(|| a.next.cmp(&b.next))
+        });
+        for (i, b) in sorted_bigrams.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"prev\":");
+            push_json_escaped(&mut out, &b.prev);
+            out.push_str(",\"next\":");
+            push_json_escaped(&mut out, &b.next);
+            out.push_str(",\"count\":");
+            out.push_str(&b.count.to_string());
+            out.push_str(",\"lastTick\":");
+            out.push_str(&b.last_tick.to_string());
+            out.push_str(",\"strength\":");
+            out.push_str(&format!("{:.4}", b.strength));
+            out.push('}');
+        }
         out.push_str("],\"excluded\":[");
         let mut sorted_excl: Vec<&String> = self.excluded.iter().collect();
         sorted_excl.sort_unstable();
@@ -227,6 +371,7 @@ impl PersonalLexicon {
         let parsed = parse_personal_json(json)?;
         if replace {
             self.entries.clear();
+            self.bigrams.clear();
             self.excluded.clear();
             self.logical_clock = parsed.clock;
         } else {
@@ -237,6 +382,11 @@ impl PersonalLexicon {
         for w in parsed.excluded {
             if !w.is_empty() {
                 self.entries.remove(&w);
+                self.bigrams.remove(&w);
+                for m in self.bigrams.values_mut() {
+                    m.remove(&w);
+                }
+                self.bigrams.retain(|_, m| !m.is_empty());
                 self.excluded.insert(w);
                 imported += 1;
             }
@@ -257,8 +407,36 @@ impl PersonalLexicon {
             }
             imported += 1;
         }
+        for b in parsed.bigrams {
+            if !is_learnable_word(&b.prev)
+                || !is_learnable_word(&b.next)
+                || self.excluded.contains(&b.prev)
+                || self.excluded.contains(&b.next)
+            {
+                continue;
+            }
+            let slot = self
+                .bigrams
+                .entry(b.prev.clone())
+                .or_default()
+                .entry(b.next.clone())
+                .or_insert_with(|| PersonalBigram {
+                    prev: b.prev.clone(),
+                    next: b.next.clone(),
+                    count: 0,
+                    last_tick: 0,
+                    strength: 0.0,
+                });
+            slot.count = slot.count.max(b.count);
+            slot.last_tick = slot.last_tick.max(b.last_tick);
+            slot.strength = slot.strength.max(b.strength);
+            imported += 1;
+        }
         if self.entries.len() > MAX_PERSONAL_ENTRIES {
             self.prune_weakest(MAX_PERSONAL_ENTRIES);
+        }
+        if self.bigram_count() > MAX_PERSONAL_BIGRAMS {
+            self.prune_weakest_bigrams(MAX_PERSONAL_BIGRAMS);
         }
         self.dirty = true;
         Ok(imported)
@@ -284,7 +462,21 @@ fn push_json_escaped(out: &mut String, s: &str) {
 struct ParsedPersonalJson {
     clock: u64,
     entries: Vec<PersonalEntry>,
+    bigrams: Vec<PersonalBigram>,
     excluded: Vec<String>,
+}
+
+/// A word eligible for personal bigram learning: 1..=12 chars, all CJK.
+/// Punctuation / Latin / digits are chain breakers, never endpoints.
+pub(crate) fn is_learnable_word(text: &str) -> bool {
+    let mut n = 0usize;
+    for ch in text.chars() {
+        n += 1;
+        if n > 12 || !matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}') {
+            return false;
+        }
+    }
+    n >= 1
 }
 
 /// Minimal strict recursive-descent JSON reader for personal lexicon backups (zero external crates).
@@ -455,6 +647,7 @@ fn parse_personal_json(json: &str) -> Result<ParsedPersonalJson, String> {
     r.expect(b'{')?;
     let mut clock = 0u64;
     let mut entries = Vec::new();
+    let mut bigrams = Vec::new();
     let mut excluded = Vec::new();
 
     if r.peek() != Some(b'}') {
@@ -536,6 +729,77 @@ fn parse_personal_json(json: &str) -> Result<ParsedPersonalJson, String> {
                         r.pos += 1;
                     }
                 }
+                "bigrams" => {
+                    r.expect(b'[')?;
+                    if r.peek() != Some(b']') {
+                        loop {
+                            r.expect(b'{')?;
+                            let mut prev = String::new();
+                            let mut next = String::new();
+                            let mut count = 1u32;
+                            let mut last_tick = 0u64;
+                            let mut strength = 1.0f32;
+                            if r.peek() != Some(b'}') {
+                                loop {
+                                    let ek = r.parse_string()?;
+                                    r.expect(b':')?;
+                                    match ek.as_str() {
+                                        "prev" => prev = r.parse_string()?,
+                                        "next" => next = r.parse_string()?,
+                                        "count" => {
+                                            count = r
+                                                .parse_number_str()?
+                                                .parse::<u32>()
+                                                .unwrap_or(1);
+                                        }
+                                        "lastTick" => {
+                                            last_tick = r
+                                                .parse_number_str()?
+                                                .parse::<u64>()
+                                                .unwrap_or(0);
+                                        }
+                                        "strength" => {
+                                            strength = r
+                                                .parse_number_str()?
+                                                .parse::<f32>()
+                                                .unwrap_or(1.0);
+                                        }
+                                        _ => r.skip_value()?,
+                                    }
+                                    match r.peek() {
+                                        Some(b',') => r.pos += 1,
+                                        Some(b'}') => {
+                                            r.pos += 1;
+                                            break;
+                                        }
+                                        _ => return Err("malformed bigram object".to_string()),
+                                    }
+                                }
+                            } else {
+                                r.pos += 1;
+                            }
+                            if !prev.is_empty() && !next.is_empty() {
+                                bigrams.push(PersonalBigram {
+                                    prev,
+                                    next,
+                                    count,
+                                    last_tick,
+                                    strength,
+                                });
+                            }
+                            match r.peek() {
+                                Some(b',') => r.pos += 1,
+                                Some(b']') => {
+                                    r.pos += 1;
+                                    break;
+                                }
+                                _ => return Err("malformed bigrams array".to_string()),
+                            }
+                        }
+                    } else {
+                        r.pos += 1;
+                    }
+                }
                 "excluded" => {
                     r.expect(b'[')?;
                     if r.peek() != Some(b']') {
@@ -566,6 +830,7 @@ fn parse_personal_json(json: &str) -> Result<ParsedPersonalJson, String> {
     Ok(ParsedPersonalJson {
         clock,
         entries,
+        bigrams,
         excluded,
     })
 }

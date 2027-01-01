@@ -564,7 +564,7 @@ private fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "長按候選詞可主動遺忘排除。本機檔案完全離線儲存，可手動匯出／匯入 JSON 方便刷機保留習慣詞。",
+                    text = "個人學習包含習慣詞與詞和詞的連接（例如常打的搭配），只存在本機、不上傳、不備份，密碼／無痕欄位不學習。長按候選詞可主動遺忘排除（連接一併忘記）。可手動匯出／匯入 JSON 查看與保留，匯出內容包含學到的詞與連接。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

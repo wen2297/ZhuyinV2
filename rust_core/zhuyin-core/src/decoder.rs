@@ -1,6 +1,6 @@
 use crate::layout::{adjacent_symbols_41, LayoutId, LayoutMap};
 use crate::lexicon::{LexiconEntry, StaticLexicon};
-use crate::personal_lexicon::PersonalLexicon;
+use crate::personal_lexicon::{is_learnable_word, PersonalLexicon};
 use crate::phonology::{
     char_to_sym, is_final, is_initial, is_medial, sym_to_char, tone_to_char, PhonologyTable,
     ALL_SYMBOLS_MASK, INITIALS_MASK, NONE_SYM,
@@ -48,6 +48,10 @@ pub struct DecoderParams {
     pub trusted_dict_score_floor: i32,
     /// Bigram bonus scale in permille (1000 = as stored in the lexicon).
     pub bigram_scale_permille: i32,
+    /// Personal bigram (prev -> next) bonus scale in permille.
+    /// 0 disables personal-bigram scoring (learning still records);
+    /// used by the replay ablation to isolate its effect.
+    pub personal_bigram_scale_permille: i32,
 }
 
 impl Default for DecoderParams {
@@ -58,6 +62,7 @@ impl Default for DecoderParams {
             trusted_dict_hit_bonus: 720,
             trusted_dict_score_floor: -3600,
             bigram_scale_permille: 1000,
+            personal_bigram_scale_permille: 1000,
         }
     }
 }
@@ -254,6 +259,10 @@ pub struct DecoderEngine {
     /// Privacy flag: disables personal learning, forgetting, and context in password/no-learn fields.
     private_mode: bool,
     personal: PersonalLexicon,
+    /// Last committed word, for personal bigram (prev -> next) learning.
+    /// Cleared by private mode, punctuation/non-CJK commits, and by an
+    /// external left-context refresh that no longer ends with it.
+    last_committed_word: Option<String>,
     params: DecoderParams,
 }
 
@@ -275,6 +284,7 @@ impl DecoderEngine {
             focus_span: None,
             private_mode: false,
             personal: PersonalLexicon::new(),
+            last_committed_word: None,
             params: DecoderParams::default(),
         };
         engine.reset_memo_tables();
@@ -362,6 +372,7 @@ impl DecoderEngine {
         self.private_mode = enabled;
         if enabled {
             self.left_context.clear();
+            self.last_committed_word = None;
             self.update_left_context_tails();
         }
     }
@@ -384,6 +395,15 @@ impl DecoderEngine {
         } else {
             text.to_string()
         };
+        // Personal-bigram chain survives the post-commit left-context
+        // refresh (editor text still ends with the word just committed);
+        // any other external change (cursor move, punctuation, paste,
+        // English) breaks the chain so we never learn a false transition.
+        if let Some(last) = &self.last_committed_word {
+            if !trimmed.ends_with(last.as_str()) {
+                self.last_committed_word = None;
+            }
+        }
         if self.left_context != trimmed {
             self.left_context = trimmed;
             self.update_left_context_tails();
@@ -607,6 +627,14 @@ impl DecoderEngine {
     pub fn commit_candidate(&mut self, text: &str, consumed_tokens: usize) {
         if !self.private_mode && !text.is_empty() {
             self.personal.record_commit(text);
+            if let Some(prev) = self.last_committed_word.take() {
+                self.personal.record_bigram(&prev, text);
+            }
+            self.last_committed_word = if is_learnable_word(text) {
+                Some(text.to_string())
+            } else {
+                None
+            };
             let mut combined = self.left_context.clone();
             combined.push_str(text);
             let chars: Vec<char> = combined.chars().collect();
@@ -1162,6 +1190,41 @@ impl DecoderEngine {
     }
 
     fn compute_bigram_bonus_raw(&self, prev_word: &str, next_word: &str) -> i32 {
+        let corpus = self.corpus_bigram_bonus_raw(prev_word, next_word);
+        let personal = self.personal_bigram_bonus(prev_word, next_word);
+        (corpus + personal).min(3000)
+    }
+
+    /// Personal prev -> next boost with segmentation fallbacks mirroring
+    /// the corpus lookup (last char of prev / first char of next), so a
+    /// transition learned at commit granularity still fires when the DP
+    /// segments the same text differently. Max, never summed fallbacks.
+    fn personal_bigram_bonus(&self, prev_word: &str, next_word: &str) -> i32 {
+        if self.private_mode {
+            return 0;
+        }
+        let mut best = self.personal.bigram_boost(prev_word, next_word);
+        if let Some(last_ch) = prev_word.chars().last() {
+            let mut lbuf = [0u8; 4];
+            let last_s = last_ch.encode_utf8(&mut lbuf);
+            if last_s != prev_word {
+                best = best.max(self.personal.bigram_boost(last_s, next_word));
+            }
+            if let Some(first_ch) = next_word.chars().next() {
+                let mut fbuf = [0u8; 4];
+                let first_s = first_ch.encode_utf8(&mut fbuf);
+                if first_s != next_word {
+                    best = best.max(self.personal.bigram_boost(prev_word, first_s));
+                    if last_s != prev_word {
+                        best = best.max(self.personal.bigram_boost(last_s, first_s) / 2);
+                    }
+                }
+            }
+        }
+        best * self.params.personal_bigram_scale_permille / 1000
+    }
+
+    fn corpus_bigram_bonus_raw(&self, prev_word: &str, next_word: &str) -> i32 {
         if prev_word.is_empty() || next_word.is_empty() {
             return 0;
         }
@@ -1208,6 +1271,20 @@ impl DecoderEngine {
         if self.private_mode || self.left_context.is_empty() || next_word.is_empty() {
             return 0;
         }
+        let corpus = self.corpus_left_context_bigram_raw(next_word);
+        // Personal transitions keyed by any left-context tail (the word
+        // just committed is the longest matching tail in practice).
+        let mut personal = 0;
+        for len_idx in 0..4 {
+            let tail = self.left_context_tails[len_idx].as_str();
+            if !tail.is_empty() {
+                personal = personal.max(self.personal_bigram_bonus(tail, next_word));
+            }
+        }
+        (corpus + personal).min(3000)
+    }
+
+    fn corpus_left_context_bigram_raw(&self, next_word: &str) -> i32 {
         for len_idx in (0..4).rev() {
             let tail = self.left_context_tails[len_idx].as_str();
             if tail.is_empty() {

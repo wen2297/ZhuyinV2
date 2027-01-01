@@ -888,3 +888,137 @@ fn test_real_corpus_bigram_regressions() {
         );
     }
 }
+
+/// Personal bigram (prev -> next) learning: gentle count=1 cap, full curve
+/// from the second observation, forget/exclusion cascade, JSON v2 roundtrip
+/// with v1 backward compatibility, and punctuation never learned.
+#[test]
+fn test_personal_bigram_boost_cap_forget_and_json() {
+    let mut personal = PersonalLexicon::new();
+    personal.record_commit("我想");
+    personal.record_bigram("我想", "去");
+    let boost1 = personal.bigram_boost("我想", "去");
+    assert!(boost1 > 0 && boost1 <= 150, "count=1 cap, got {boost1}");
+
+    personal.record_commit("去");
+    personal.record_bigram("我想", "去");
+    let boost2 = personal.bigram_boost("我想", "去");
+    assert!(boost2 > 150 && boost2 <= 1800, "count>=2 curve, got {boost2}");
+    assert_eq!(personal.bigram_count(), 1);
+
+    // Punctuation / Latin endpoints are chain breakers, never learned.
+    personal.record_bigram("我想", "。");
+    personal.record_bigram("abc", "去");
+    assert_eq!(personal.bigram_count(), 1);
+    assert_eq!(personal.bigram_boost("我想", "。"), 0);
+
+    // Export v2 carries bigrams visibly; import restores them.
+    let exported = personal.export_json();
+    assert!(exported.contains("\"version\":2"));
+    assert!(exported.contains("\"bigrams\""));
+    let mut restored = PersonalLexicon::new();
+    restored.import_json(&exported, true).unwrap();
+    assert_eq!(restored.bigram_count(), 1);
+    assert!(restored.bigram_boost("我想", "去") > 150);
+
+    // v1 backups (no bigrams key) still import.
+    let v1 = "{\"version\":1,\"clock\":3,\"entries\":[{\"text\":\"再加\",\"count\":2,\"lastTick\":3,\"strength\":2.0}],\"excluded\":[]}";
+    let mut from_v1 = PersonalLexicon::new();
+    from_v1.import_json(v1, true).unwrap();
+    assert_eq!(from_v1.bigram_count(), 0);
+    assert!(from_v1.effective_boost("再加") > 150);
+
+    // Forgetting a word forgets every transition touching it.
+    assert!(restored.forget_word("去"));
+    assert_eq!(restored.bigram_count(), 0);
+    assert_eq!(restored.bigram_boost("我想", "去"), 0);
+    // Excluded words cannot be re-learned as endpoints.
+    restored.record_bigram("我想", "去");
+    assert_eq!(restored.bigram_count(), 0);
+}
+
+/// Decoder-level personal bigram: commit chain learns prev -> next, the
+/// post-commit left-context refresh keeps the chain, an external context
+/// change breaks it, private mode learns nothing, and a learned transition
+/// measurably raises the next word's candidate score.
+#[test]
+fn test_personal_bigram_commit_chain_private_and_left_context() {
+    let lex = load_real_lexicon();
+
+    // Baseline score for 去 after 我想 with no personal learning.
+    let mut base = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    base.set_left_context("我想");
+    feed_fuzzy_with_anchors(&mut base, LayoutId::Daqian11, "ㄑㄩˋ", true, &[]);
+    let base_score = base
+        .snapshot(1, 36)
+        .candidates
+        .iter()
+        .find(|c| c.text == "去")
+        .map(|c| c.score)
+        .expect("去 candidate");
+
+    // Learn 我想 -> 去 twice through the real commit chain, with the
+    // Kotlin-style left-context refresh after each commit.
+    let mut engine = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    for _ in 0..2 {
+        engine.set_left_context("");
+        engine.commit_candidate("我想", 0);
+        engine.set_left_context("我想");
+        engine.commit_candidate("去", 0);
+        engine.set_left_context("我想去");
+    }
+    assert!(engine.personal_lexicon().bigram_boost("我想", "去") > 150);
+
+    engine.clear();
+    engine.set_left_context("我想");
+    feed_fuzzy_with_anchors(&mut engine, LayoutId::Daqian11, "ㄑㄩˋ", true, &[]);
+    let learned_score = engine
+        .snapshot(1, 36)
+        .candidates
+        .iter()
+        .find(|c| c.text == "去")
+        .map(|c| c.score)
+        .expect("去 candidate");
+    assert!(
+        learned_score > base_score,
+        "personal bigram must raise score: {learned_score} vs {base_score}"
+    );
+
+    // External context change (punctuation) breaks the chain: no false
+    // transition is learned across it.
+    let mut broken = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    broken.commit_candidate("我想", 0);
+    broken.set_left_context("我想。");
+    broken.commit_candidate("去", 0);
+    assert_eq!(broken.personal_lexicon().bigram_count(), 0);
+
+    // Private mode: nothing learned, clock untouched.
+    let mut private = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    private.set_private_mode(true);
+    let clock_before = private.personal_lexicon().logical_clock();
+    private.commit_candidate("我想", 0);
+    private.commit_candidate("去", 0);
+    assert_eq!(private.personal_lexicon().bigram_count(), 0);
+    assert_eq!(private.personal_lexicon().entry_count(), 0);
+    assert_eq!(private.personal_lexicon().logical_clock(), clock_before);
+
+    // Count=1 cannot hijack a core word: one 我想 -> 台北 observation adds
+    // at most the gentle cap, and ㄊㄚ still ranks 他 first in nine-grid.
+    let mut once = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+    once.commit_candidate("他", 0);
+    once.set_left_context("他");
+    once.commit_candidate("台北", 0);
+    assert!(once.personal_lexicon().bigram_boost("他", "台北") <= 150);
+    once.clear();
+    once.set_left_context("");
+    feed_fuzzy_with_anchors(&mut once, LayoutId::Daqian11, "ㄊㄚ", false, &[]);
+    let top5: Vec<String> = once
+        .snapshot(1, 36)
+        .candidates
+        .iter()
+        .take(5)
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(top5.first().map(|s| s.as_str()), Some("他"));
+    assert!(!top5.iter().any(|t| t == "台北" || t == "淘寶"));
+}
