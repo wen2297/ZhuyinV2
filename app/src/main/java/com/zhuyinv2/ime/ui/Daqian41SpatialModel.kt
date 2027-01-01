@@ -126,6 +126,7 @@ object Daqian41SpatialModel {
     private const val SIGMA_X = 0.56f
     private const val SIGMA_Y = 0.62f
     private const val LN10 = 2.3025851f
+    private const val MAX_PHYSICAL_NEIGHBORS = 7
     private const val MAX_SPATIAL_CHOICES = 4
     private const val MAX_SPATIAL_PENALTY_MILLI = -820
     /** Gentle invisible phonological prior (+140 milli-log10) for legal continuations outside SUC. */
@@ -160,10 +161,10 @@ object Daqian41SpatialModel {
         allCells = cells
         cellLookup = grid
 
-        // Precompute strict immediate physical neighbor sets (3–7 neighbors per key).
+        // Precompute strict immediate physical neighbor sets (3–7 closest neighbors per key).
         val nbrMap = HashMap<Int, List<KeyCell>>(41)
         for (a in cells) {
-            val nbrs = ArrayList<KeyCell>(7)
+            val nbrs = ArrayList<Pair<Float, KeyCell>>(8)
             for (b in cells) {
                 if (a.row == b.row && a.col == b.col) continue
                 val rowDiff = abs(a.row - b.row)
@@ -172,10 +173,13 @@ object Daqian41SpatialModel {
                 val dx = abs(a.cx - b.cx)
                 val horizLimit = if (rowDiff == 0) maxW * 1.15f else maxW * 1.10f
                 if (dx <= horizLimit) {
-                    nbrs.add(b)
+                    val normDx = dx / maxW
+                    val distSq = normDx * normDx + (rowDiff * rowDiff).toFloat()
+                    nbrs.add(distSq to b)
                 }
             }
-            nbrMap[cellKey(a.row, a.col)] = nbrs
+            nbrs.sortBy { it.first }
+            nbrMap[cellKey(a.row, a.col)] = nbrs.take(MAX_PHYSICAL_NEIGHBORS).map { it.second }
         }
         neighborCells = nbrMap
     }
