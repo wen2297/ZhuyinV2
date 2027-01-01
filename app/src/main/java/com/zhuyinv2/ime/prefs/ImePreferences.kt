@@ -54,6 +54,10 @@ data class ImeSettings(
     val inputHistoryEnabled: Boolean = true,
     /** Phase 3A: 41-key vertical swipe down/up for direct digits & English letters (default on). */
     val swipeEnglishDigitsEnabled: Boolean = true,
+    /** Glide (swipe) typing across nine-grid / 41-key keys (default on). Path is never stored. */
+    val swipeTypingEnabled: Boolean = true,
+    /** Optional finger trail line while glide-typing on the 41-key layout (default on). */
+    val glideTrailEnabled: Boolean = true,
     /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
     val maintenanceRevision: Long = 0L,
 ) {
@@ -100,6 +104,8 @@ class ImePreferences(context: Context) {
             latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
             inputHistoryEnabled = prefs.getBoolean(KEY_INPUT_HISTORY, true),
             swipeEnglishDigitsEnabled = prefs.getBoolean(KEY_SWIPE_ENG_DIGITS, true),
+            swipeTypingEnabled = prefs.getBoolean(KEY_SWIPE_TYPING, true),
+            glideTrailEnabled = prefs.getBoolean(KEY_GLIDE_TRAIL, true),
             maintenanceRevision = prefs.getLong(KEY_MAINT_REV, 0L),
         )
     }
@@ -189,6 +195,16 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(swipeEnglishDigitsEnabled = enabled)
     }
 
+    fun setSwipeTypingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SWIPE_TYPING, enabled).apply()
+        _settings.value = _settings.value.copy(swipeTypingEnabled = enabled)
+    }
+
+    fun setGlideTrailEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GLIDE_TRAIL, enabled).apply()
+        _settings.value = _settings.value.copy(glideTrailEnabled = enabled)
+    }
+
     fun bumpMaintenanceRevision() {
         val next = prefs.getLong(KEY_MAINT_REV, 0L) + 1L
         prefs.edit().putLong(KEY_MAINT_REV, next).apply()
@@ -212,6 +228,8 @@ class ImePreferences(context: Context) {
         private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         private const val KEY_INPUT_HISTORY = "input_history_enabled"
         private const val KEY_SWIPE_ENG_DIGITS = "swipe_english_digits_enabled"
+        private const val KEY_SWIPE_TYPING = "swipe_typing_enabled"
+        private const val KEY_GLIDE_TRAIL = "glide_trail_enabled"
         private const val KEY_MAINT_REV = "maintenance_revision"
     }
 }

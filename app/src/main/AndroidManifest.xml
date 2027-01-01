@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- PRIVACY REDLINE: Strictly offline IME with zero network permissions. -->
+    <!-- PRIVACY REDLINE: Strictly offline IME with zero network permissions.
+         RECORD_AUDIO is used only by the on-device SpeechRecognizer after an
+         explicit microphone-button tap; no audio is recorded or stored, and
+         there is no cloud fallback (no INTERNET permission exists). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="false"

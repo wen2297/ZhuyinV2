@@ -1,6 +1,7 @@
 package com.zhuyinv2.ime.ui
 
 import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -40,7 +42,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -63,6 +70,7 @@ import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.KeycapVisualState
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.TouchCalibrator
+import com.zhuyinv2.ime.service.VoiceUiState
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -181,6 +189,10 @@ fun ZhuyinKeyboardRoot(
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
     swipeEnglishDigitsEnabled: Boolean = true,
+    swipeTypingEnabled: Boolean = true,
+    glideTrailEnabled: Boolean = true,
+    voiceUiState: VoiceUiState = VoiceUiState.Idle,
+    onMicTap: () -> Unit = {},
     palmTouchTracker: PalmTouchTracker? = null,
     touchCalibrator: TouchCalibrator,
     candidateBarStateFlow: StateFlow<CandidateBarState>,
@@ -196,6 +208,8 @@ fun ZhuyinKeyboardRoot(
         if (count > 0 && keyBytes.isNotEmpty()) onFuzzyKey(keyBytes[0].toChar())
     },
     onPushTone: (Int) -> Unit,
+    /** Glide-sequence tone: queued unconditionally (snapshot may lag the burst). */
+    onGlideTone: (Int) -> Unit = onPushTone,
     onCycleTone: () -> Unit,
     onLockHeadSyllable: (Int, Int) -> Unit,
     onToggle41KeyMode: () -> Unit,
@@ -285,6 +299,8 @@ fun ZhuyinKeyboardRoot(
                 onClearComposing()
             },
             onCommitRawSymbol = onCommitRawSymbol,
+            voiceUiState = voiceUiState,
+            onMicTap = onMicTap,
         )
 
         Box(
@@ -410,6 +426,8 @@ fun ZhuyinKeyboardRoot(
                         gridHeight = gridHeight,
                         insetFraction = insetFraction,
                         swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                        swipeTypingEnabled = swipeTypingEnabled,
+                        glideTrailEnabled = glideTrailEnabled,
                         rolloverController = rolloverController,
                         palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
@@ -428,6 +446,10 @@ fun ZhuyinKeyboardRoot(
                         onPushTone = { toneId ->
                             pendingForgetCandidate = null
                             onPushTone(toneId)
+                        },
+                        onGlideTone = { toneId ->
+                            pendingForgetCandidate = null
+                            onGlideTone(toneId)
                         },
                         onBackspace = {
                             pendingForgetCandidate = null
@@ -459,6 +481,7 @@ fun ZhuyinKeyboardRoot(
                         layout = layout,
                         gridHeight = gridHeight,
                         insetFraction = insetFraction,
+                        swipeTypingEnabled = swipeTypingEnabled,
                         rolloverController = rolloverController,
                         palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
@@ -552,6 +575,8 @@ private fun TopHeaderHost(
     onClearFocusSpan: () -> Unit,
     onClearComposing: () -> Unit,
     onCommitRawSymbol: (String) -> Unit,
+    voiceUiState: VoiceUiState = VoiceUiState.Idle,
+    onMicTap: () -> Unit = {},
 ) {
     val palette = LocalKeyboardPalette.current
     val barState by candidateBarStateFlow.collectAsState()
@@ -560,12 +585,41 @@ private fun TopHeaderHost(
     // Height is reserved permanently (blank strip when idle) so the keyboard
     // never grows/shrinks when composition starts or ends.
     if (!barState.isComposing) {
-        Spacer(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(KeyboardLayoutInvariants.composingBarHeightDp(false).dp)
-                .background(palette.stripBackground)
-        )
+        val voiceStatus = when (val vs = voiceUiState) {
+            is VoiceUiState.Listening ->
+                if (vs.partialText.isEmpty()) "🎙 聆聽中…（再按麥克風停止）" else "🎙 ${vs.partialText}"
+            is VoiceUiState.Message -> vs.text
+            VoiceUiState.Idle -> null
+        }
+        if (voiceStatus != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(KeyboardLayoutInvariants.composingBarHeightDp(false).dp)
+                    .background(palette.stripBackground)
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = voiceStatus,
+                    color = if (voiceUiState is VoiceUiState.Listening) {
+                        palette.keyPrimaryAccent
+                    } else {
+                        palette.textSecondary
+                    },
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(KeyboardLayoutInvariants.composingBarHeightDp(false).dp)
+                    .background(palette.stripBackground)
+            )
+        }
     }
     if (barState.isComposing) {
         SingleLineComposingBar(
@@ -682,6 +736,12 @@ private fun TopHeaderHost(
                     triggerHaptic()
                     onClearFocusSpan()
                 },
+                voiceUiState = voiceUiState,
+                isPrivateMode = isPrivateMode,
+                onMicTap = {
+                    triggerHaptic()
+                    onMicTap()
+                },
             )
         }
     }
@@ -742,6 +802,7 @@ private fun NineGridKeyboardHost(
     layout: KeyboardLayout,
     gridHeight: Dp,
     insetFraction: Float,
+    swipeTypingEnabled: Boolean = true,
     rolloverController: MultiTouchRolloverController,
     palmTouchTracker: PalmTouchTracker?,
     touchCalibrator: TouchCalibrator,
@@ -774,6 +835,8 @@ private fun NineGridKeyboardHost(
     val visual by keycapVisualStateFlow.collectAsState()
     val keyGap = KeyboardLayoutInvariants.KEY_GAP_DP.dp
     val showHeadSidebar = visual.hasTokens && visual.headSyllables.isNotEmpty()
+    // Live key bounds for glide typing; filled during layout only.
+    val glideRegistry = remember(layout) { GlideGeometryRegistry() }
 
     // Nine-grid spatial x LM: SUC center taps stay plain fuzzy keys; only
     // edge landings emit a neighbor-key distribution into Rust.
@@ -798,6 +861,35 @@ private fun NineGridKeyboardHost(
                     onSpatialKey(res.keyBytes, res.logProbsMilli, res.count)
             }
         }
+
+    // Glide release: dispatch the crossed keys in order, each as a centre
+    // tap of that key (exact fuzzy key, no spatial distribution). The
+    // coordinator queue preserves order; composing updates once per key.
+    val dispatchGlideSequence: (List<String>) -> Unit = { keyIds ->
+        for (keyId in keyIds) {
+            val byte = keyId.removePrefix("9g_").firstOrNull() ?: continue
+            val gridIdx = layout.gridKeys.indexOfFirst { it.keyByte == byte }
+            if (gridIdx >= 0) {
+                val row = gridIdx / 3
+                val col = gridIdx % 3
+                dispatchNineGridTap(
+                    layout.gridKeys[gridIdx], row, col,
+                    -1, // no calibration shift: centre must stay exact
+                    50f, 50f, 100f, 100f,
+                )
+            } else {
+                val extraIdx = layout.extraBottomKeys.indexOfFirst { it.keyByte == byte }
+                if (extraIdx >= 0) {
+                    val col = if (layout.extraBottomKeys.size == 2 && extraIdx == 1) 2 else 0
+                    dispatchNineGridTap(
+                        layout.extraBottomKeys[extraIdx], 3, col,
+                        -1,
+                        50f, 50f, 100f, 100f,
+                    )
+                }
+            }
+        }
+    }
 
     Row(
         modifier = Modifier
@@ -873,6 +965,9 @@ private fun NineGridKeyboardHost(
                             onTouchDownHaptic = triggerHaptic,
                             onTapAt = { sx, sy, w, h -> dispatchNineGridTap(spec, 0, colIdx, bucket, sx, sy, w, h) },
                             onLongPress = { onLongPressKey(spec) },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence,
                         )
                     }
                 }
@@ -921,6 +1016,9 @@ private fun NineGridKeyboardHost(
                             onTouchDownHaptic = triggerHaptic,
                             onTapAt = { sx, sy, w, h -> dispatchNineGridTap(spec, 1, colIdx - 3, bucket, sx, sy, w, h) },
                             onLongPress = { onLongPressKey(spec) },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence,
                         )
                     }
                 }
@@ -971,6 +1069,9 @@ private fun NineGridKeyboardHost(
                             onTouchDownHaptic = triggerHaptic,
                             onTapAt = { sx, sy, w, h -> dispatchNineGridTap(spec, 2, colIdx - 6, bucket, sx, sy, w, h) },
                             onLongPress = { onLongPressKey(spec) },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence,
                         )
                     }
                 }
@@ -1030,6 +1131,9 @@ private fun NineGridKeyboardHost(
                                     dispatchNineGridTap(k0, 3, 0, touchCalibrator.bucketForGridCell(3, 0), sx, sy, w, h)
                                 },
                                 onLongPress = { onLongPressKey(k0) },
+                                glideEnabled = swipeTypingEnabled,
+                                glideRegistry = glideRegistry,
+                                onGlideSequence = dispatchGlideSequence,
                             )
                             SpaceCursorKeyCap(
                                 modifier = Modifier
@@ -1065,6 +1169,9 @@ private fun NineGridKeyboardHost(
                                     dispatchNineGridTap(kv, 3, 2, touchCalibrator.bucketForGridCell(3, 2), sx, sy, w, h)
                                 },
                                 onLongPress = { onLongPressKey(kv) },
+                                glideEnabled = swipeTypingEnabled,
+                                glideRegistry = glideRegistry,
+                                onGlideSequence = dispatchGlideSequence,
                             )
                         }
                         1 -> {
@@ -1087,6 +1194,9 @@ private fun NineGridKeyboardHost(
                                     dispatchNineGridTap(k0, 3, 0, touchCalibrator.bucketForGridCell(3, 0), sx, sy, w, h)
                                 },
                                 onLongPress = { onLongPressKey(k0) },
+                                glideEnabled = swipeTypingEnabled,
+                                glideRegistry = glideRegistry,
+                                onGlideSequence = dispatchGlideSequence,
                             )
                             SpaceCursorKeyCap(
                                 modifier = Modifier
@@ -1252,6 +1362,8 @@ private fun Daqian41KeyboardHost(
     gridHeight: Dp,
     insetFraction: Float,
     swipeEnglishDigitsEnabled: Boolean,
+    swipeTypingEnabled: Boolean = true,
+    glideTrailEnabled: Boolean = true,
     rolloverController: MultiTouchRolloverController,
     palmTouchTracker: PalmTouchTracker?,
     touchCalibrator: TouchCalibrator,
@@ -1262,6 +1374,7 @@ private fun Daqian41KeyboardHost(
     onExactSymbol: (Int) -> Unit,
     onSpatial41Key: (IntArray, IntArray, Int) -> Unit,
     onPushTone: (Int) -> Unit,
+    onGlideTone: (Int) -> Unit = onPushTone,
     onBackspace: () -> Unit,
     onBackspaceSwipeClear: () -> Unit,
     onCursorDragStateChange: (Boolean) -> Unit,
@@ -1276,6 +1389,23 @@ private fun Daqian41KeyboardHost(
     val visual by keycapVisualStateFlow.collectAsState()
     val hGap = 3.dp
     val vGap = 5.dp
+    // Live key bounds for glide typing; filled during layout only.
+    val glideRegistry = remember { GlideGeometryRegistry() }
+    // Optional glide trail (41-key only). Points exist only while gliding
+    // and are dropped on release; never stored or uploaded.
+    var glideTrailPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    var glideHostOrigin by remember { mutableStateOf(Offset.Zero) }
+    val onGlideTrailPoint: (Float, Float, Boolean) -> Unit = { rootX, rootY, active ->
+        if (!active) {
+            if (glideTrailPoints.isNotEmpty()) glideTrailPoints = emptyList()
+        } else if (glideTrailEnabled) {
+            val pt = Offset(rootX - glideHostOrigin.x, rootY - glideHostOrigin.y)
+            val last = glideTrailPoints.lastOrNull()
+            if (last == null || (pt - last).getDistance() >= 18f) {
+                glideTrailPoints = glideTrailPoints + pt
+            }
+        }
+    }
     // Same total height as nine-grid/panels so toggling never jumps.
     val fullHeight = gridHeight
 
@@ -1303,10 +1433,36 @@ private fun Daqian41KeyboardHost(
             }
         }
 
-    Column(
+    // Glide release: crossed keys in order, each as a centre tap; tone keys
+    // go through the unconditional queued tone path.
+    val dispatchGlideSequence41: (List<String>) -> Unit = { keyIds ->
+        for (keyId in keyIds) {
+            val parts = keyId.removePrefix("41_").split("_")
+            val row = parts.getOrNull(0)?.toIntOrNull() ?: continue
+            val col = parts.getOrNull(1)?.toIntOrNull() ?: continue
+            val key = Daqian41Layout.ALL_ROWS.getOrNull(row)?.getOrNull(col) ?: continue
+            when (key) {
+                is Daqian41Key.Tone -> onGlideTone(key.toneId)
+                is Daqian41Key.Bopomofo -> dispatchPhoneticTap(
+                    row, col,
+                    -1, // no calibration shift: centre must stay exact
+                    50f, 50f, 100f, 100f,
+                )
+            }
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(fullHeight)
+            .onGloballyPositioned { coords ->
+                glideHostOrigin = coords.positionInRoot()
+            },
+    ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
             .padding(horizontal = 4.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(vGap),
     ) {
@@ -1350,6 +1506,10 @@ private fun Daqian41KeyboardHost(
                             },
                             onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
                             onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence41,
+                            onGlideTrailPoint = onGlideTrailPoint,
                         )
                     }
                     is Daqian41Key.Tone -> {
@@ -1378,6 +1538,10 @@ private fun Daqian41KeyboardHost(
                             onTapAt = { _, _, _, _ -> onPushTone(key.toneId) },
                             onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
                             onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence41,
+                            onGlideTrailPoint = onGlideTrailPoint,
                         )
                     }
                 }
@@ -1421,6 +1585,10 @@ private fun Daqian41KeyboardHost(
                     },
                     onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
                     onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence41,
+                            onGlideTrailPoint = onGlideTrailPoint,
                 )
             }
         }
@@ -1462,6 +1630,10 @@ private fun Daqian41KeyboardHost(
                     },
                     onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
                     onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence41,
+                            onGlideTrailPoint = onGlideTrailPoint,
                 )
             }
         }
@@ -1503,6 +1675,10 @@ private fun Daqian41KeyboardHost(
                     },
                     onSwipeDown = swipeDown?.let { text -> { onCommitRawSymbol(text) } },
                     onSwipeUp = swipeUp?.let { text -> { onCommitRawSymbol(text) } },
+                            glideEnabled = swipeTypingEnabled,
+                            glideRegistry = glideRegistry,
+                            onGlideSequence = dispatchGlideSequence41,
+                            onGlideTrailPoint = onGlideTrailPoint,
                 )
             }
             BackspaceActionKeyCap(
@@ -1607,6 +1783,20 @@ private fun Daqian41KeyboardHost(
             )
         }
     }
+        // Optional glide trail overlay: draws only while gliding, never
+        // intercepts touches, points are dropped on release.
+        if (glideTrailEnabled && glideTrailPoints.size >= 2) {
+            val trailColor = palette.keyPrimaryAccent.copy(alpha = 0.55f)
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val path = Path()
+                path.moveTo(glideTrailPoints[0].x, glideTrailPoints[0].y)
+                for (i in 1 until glideTrailPoints.size) {
+                    path.lineTo(glideTrailPoints[i].x, glideTrailPoints[i].y)
+                }
+                drawPath(path = path, color = trailColor, style = Stroke(width = 10f))
+            }
+        }
+    }
 }
 
 @Composable
@@ -1630,12 +1820,25 @@ private fun Daqian41KeyCap(
     onTapAt: (stableX: Float, stableY: Float, keyW: Float, keyH: Float) -> Unit,
     onSwipeDown: (() -> Unit)?,
     onSwipeUp: (() -> Unit)?,
+    glideEnabled: Boolean = false,
+    glideRegistry: GlideGeometryRegistry? = null,
+    onGlideSequence: ((List<String>) -> Unit)? = null,
+    onGlideTrailPoint: ((Float, Float, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
     var pressed by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
+            .onGloballyPositioned { coords ->
+                if (glideEnabled && glideRegistry != null) {
+                    val origin = coords.positionInRoot()
+                    glideRegistry.register(
+                        keyId, origin.x, origin.y,
+                        origin.x + coords.size.width, origin.y + coords.size.height,
+                    )
+                }
+            }
             .clip(RoundedCornerShape(7.dp))
             .background(
                 when {
@@ -1662,6 +1865,10 @@ private fun Daqian41KeyCap(
                 onLongPress = null,
                 onSwipeDown = onSwipeDown,
                 onSwipeUp = onSwipeUp,
+                glideEnabled = glideEnabled,
+                glideRegistry = glideRegistry,
+                onGlideSequence = onGlideSequence,
+                onGlideTrailPoint = onGlideTrailPoint,
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -1886,6 +2093,50 @@ private fun ToolbarTextButton(label: String, active: Boolean, onClick: () -> Uni
     }
 }
 
+/**
+ * Toolbar microphone: the ONLY way voice recognition ever starts.
+ * Fixed width in every strip state so the typing area never jumps.
+ * Private/password fields show it dimmed; tapping explains it is disabled.
+ */
+@Composable
+private fun MicToolbarButton(
+    voiceUiState: VoiceUiState,
+    isPrivateMode: Boolean,
+    onMicTap: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    val listening = voiceUiState is VoiceUiState.Listening
+    Box(
+        modifier = Modifier
+            .width(0.75.dp)
+            .height(20.dp)
+            .background(palette.hairlineDivider)
+    )
+    Box(
+        modifier = Modifier
+            .width(44.dp)
+            .fillMaxHeight()
+            .background(
+                if (listening) palette.keyPrimaryAccent.copy(alpha = 0.18f)
+                else Color.Transparent
+            )
+            .clickable(onClick = onMicTap),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (listening) "■" else "🎙",
+            color = when {
+                listening -> palette.keyPrimaryAccent
+                isPrivateMode -> palette.textDimmed
+                else -> palette.textPrimary
+            },
+            fontSize = if (listening) 14.sp else 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
 @Composable
 private fun CandidateStrip(
     candidates: List<CandidateItem>,
@@ -1903,6 +2154,9 @@ private fun CandidateStrip(
     onTogglePunctPad: () -> Unit,
     onTogglePanel: (KeyboardPanelMode) -> Unit,
     onExitFocusEdit: () -> Unit,
+    voiceUiState: VoiceUiState = VoiceUiState.Idle,
+    isPrivateMode: Boolean = false,
+    onMicTap: () -> Unit = {},
 ) {
     val palette = LocalKeyboardPalette.current
     val quickPuncts = remember { listOf("，", "。", "？", "！", "、", "：", "；", "…") }
@@ -1936,6 +2190,7 @@ private fun CandidateStrip(
                     .background(palette.hairlineDivider)
             )
             Spacer(modifier = Modifier.weight(1f))
+            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
         } else if (candidates.isEmpty()) {
             // Idle toolbar: one-tap 九宮格 ⇄ 41 鍵 toggle + 123 + 符 + quick punctuation
             Box(
@@ -2008,6 +2263,7 @@ private fun CandidateStrip(
                 active = panelMode == KeyboardPanelMode.CLIPBOARD_HISTORY,
                 onClick = { onTogglePanel(KeyboardPanelMode.CLIPBOARD_HISTORY) },
             )
+            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
             Box(
                 modifier = Modifier
                     .width(0.75.dp)
@@ -2097,6 +2353,7 @@ private fun CandidateStrip(
                     )
                 }
             }
+            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
             // Right-side expand toggle button 「⌄ / ⌃」
             Box(
                 modifier = Modifier
@@ -2688,16 +2945,29 @@ private fun NineGridKeyCap(
     onTouchDownHaptic: () -> Unit,
     onTapAt: (stableX: Float, stableY: Float, keyW: Float, keyH: Float) -> Unit,
     onLongPress: () -> Unit,
+    glideEnabled: Boolean = false,
+    glideRegistry: GlideGeometryRegistry? = null,
+    onGlideSequence: ((List<String>) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
     var pressed by remember { mutableStateOf(false) }
+    val glideKeyId = "9g_${keySpec.keyByte}"
 
     Box(
         modifier = modifier
+            .onGloballyPositioned { coords ->
+                if (glideEnabled && glideRegistry != null) {
+                    val origin = coords.positionInRoot()
+                    glideRegistry.register(
+                        glideKeyId, origin.x, origin.y,
+                        origin.x + coords.size.width, origin.y + coords.size.height,
+                    )
+                }
+            }
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) palette.keySurfacePressed else palette.keySurface)
             .antiSlipInsetGesture(
-                keyId = "9g_${keySpec.keyByte}",
+                keyId = glideKeyId,
                 insetFraction = insetFraction,
                 bucket = bucket,
                 touchCalibrator = touchCalibrator,
@@ -2711,6 +2981,9 @@ private fun NineGridKeyCap(
                 onTouchDownHaptic = onTouchDownHaptic,
                 onTapAt = onTapAt,
                 onLongPress = onLongPress,
+                glideEnabled = glideEnabled,
+                glideRegistry = glideRegistry,
+                onGlideSequence = onGlideSequence,
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -3188,6 +3461,10 @@ private fun Modifier.antiSlipInsetGesture(
     onTapAt: ((stableX: Float, stableY: Float, keyW: Float, keyH: Float) -> Unit)? = null,
     onSwipeDown: (() -> Unit)? = null,
     onSwipeUp: (() -> Unit)? = null,
+    glideEnabled: Boolean = false,
+    glideRegistry: GlideGeometryRegistry? = null,
+    onGlideSequence: ((List<String>) -> Unit)? = null,
+    onGlideTrailPoint: ((Float, Float, Boolean) -> Unit)? = null,
 ): Modifier = composed {
     val densityPx = LocalDensity.current.density.coerceAtLeast(1f)
     val maxThumbMajorPx = PalmTouchTracker.MAX_THUMB_MAJOR_DP * densityPx
@@ -3200,8 +3477,11 @@ private fun Modifier.antiSlipInsetGesture(
     val curSwipeUp by rememberUpdatedState(onSwipeUp)
     val curGuardDownward by rememberUpdatedState(guardDownward)
     val curExpandDownward by rememberUpdatedState(expandDownward)
+    val curGlideEnabled by rememberUpdatedState(glideEnabled)
+    val curGlideSequence by rememberUpdatedState(onGlideSequence)
+    val curGlideTrail by rememberUpdatedState(onGlideTrailPoint)
 
-    pointerInput(insetFraction, bucket, isPrivateMode, disabled, rolloverController, rolloverEligible) {
+    pointerInput(insetFraction, bucket, isPrivateMode, disabled, rolloverController, rolloverEligible, glideEnabled, glideRegistry) {
         awaitEachGesture {
             val down = awaitFirstDown(
                 requireUnconsumed = false,
@@ -3242,7 +3522,27 @@ private fun Modifier.antiSlipInsetGesture(
             val downTime = down.uptimeMillis
             val downMajorPx = palmTouchTracker?.touchMajorAt(downTime) ?: 0f
 
+            // Glide typing state: created lazily on real movement only, so
+            // plain taps pay nothing. Path lives only for this gesture.
+            var glideTracker: GlideTracker? = null
+            var glideDispatched = false
+            var pendingFlick = VerticalSwipeDirection.NONE
+
+            fun dispatchGlideIfActive(): Boolean {
+                val tracker = glideTracker ?: return false
+                if (!tracker.isGlide || glideDispatched) return false
+                glideDispatched = true
+                val seq = tracker.sequenceSnapshot()
+                tracker.clear()
+                curGlideTrail?.invoke(0f, 0f, false)
+                curGlideSequence?.invoke(seq)
+                return true
+            }
+
             fun commitKeyAt(stableX: Float, stableY: Float) {
+                // Rollover early-commit of a gliding finger dispatches the
+                // whole crossed sequence, preserving typing order.
+                if (dispatchGlideIfActive()) return
                 if (touchCalibrator != null && bucket >= 0) {
                     val dxNorm = (stableX - w * 0.5f) / w
                     val dyNorm = (stableY - h * 0.5f) / h
@@ -3312,10 +3612,13 @@ private fun Modifier.antiSlipInsetGesture(
                     if (event == null) {
                         val moved = hypot((lastX - rawX).toDouble(), (lastY - rawY).toDouble())
                         if (lp != null &&
-                            !longPressTriggered &&
                             !swipeTriggered &&
                             rolloverController?.isCommittedEarly(pointerId) != true &&
-                            moved < 24.0
+                            GlideGestureArbitrator.shouldFireLongPress(
+                                glideActivated = glideTracker?.isGlide == true,
+                                movedPx = moved,
+                                alreadyFired = longPressTriggered,
+                            )
                         ) {
                             longPressTriggered = true
                             rolloverController?.markGestureConsumed(pointerId)
@@ -3338,6 +3641,46 @@ private fun Modifier.antiSlipInsetGesture(
                         curY >= -slipTopY &&
                         curY <= h + slipBottomY
 
+                    // Glide typing: deep neighbour entry (35% of key size)
+                    // appends to the in-memory sequence; dispatch happens
+                    // on release / rollover early-commit, never mid-glide.
+                    if (curGlideEnabled && curGlideSequence != null &&
+                        glideRegistry != null && !longPressTriggered &&
+                        !swipeTriggered && change.pressed &&
+                        rolloverController?.isCommittedEarly(pointerId) != true
+                    ) {
+                        if (glideTracker == null &&
+                            hypot(
+                                (curX - rawX).toDouble(),
+                                (curY - rawY).toDouble(),
+                            ) > 12.0 * densityPx
+                        ) {
+                            val ownCell = glideRegistry.cell(keyId)
+                            if (ownCell != null) {
+                                glideTracker = GlideTracker(
+                                    cells = glideRegistry.snapshot(),
+                                    startKeyId = keyId,
+                                    startX = ownCell.left + rawX,
+                                    startY = ownCell.top + rawY,
+                                )
+                            }
+                        }
+                        val tracker = glideTracker
+                        val ownCell = glideRegistry.cell(keyId)
+                        if (tracker != null && ownCell != null) {
+                            val rootX = ownCell.left + curX
+                            val rootY = ownCell.top + curY
+                            if (tracker.onMove(rootX, rootY)) {
+                                // Glide wins over a pending short flick.
+                                pendingFlick = VerticalSwipeDirection.NONE
+                                curHaptic()
+                            }
+                            if (tracker.isGlide) {
+                                curGlideTrail?.invoke(rootX, rootY, true)
+                            }
+                        }
+                    }
+
                     // 41-key vertical swipe English / Digits with dual displacement + velocity gate
                     val swDown = curSwipeDown
                     val swUp = curSwipeUp
@@ -3349,30 +3692,67 @@ private fun Modifier.antiSlipInsetGesture(
                         val dxDp = (curX - rawX) / densityPx
                         val dyDp = (curY - rawY) / densityPx
                         val elapsedMs = (change.uptimeMillis - downTime).coerceAtLeast(1L)
-                        when (SwipeGestureGate.evaluate(dxDp, dyDp, elapsedMs)) {
-                            VerticalSwipeDirection.DOWN -> if (swDown != null) {
-                                swipeTriggered = true
-                                rolloverController?.markGestureConsumed(pointerId)
-                                change.consume()
-                                curHaptic()
-                                swDown()
-                                break
+                        val flickDir = SwipeGestureGate.evaluate(dxDp, dyDp, elapsedMs)
+                        if (flickDir != VerticalSwipeDirection.NONE &&
+                            curGlideEnabled && curGlideSequence != null &&
+                            glideTracker?.isGlide != true
+                        ) {
+                            // Hold the flick pending until release: a deep
+                            // neighbour entry turns this into a glide
+                            // instead (vertical row-crossing glides must not
+                            // be eaten as English/digit flicks).
+                            pendingFlick = flickDir
+                        } else {
+                            when (flickDir) {
+                                VerticalSwipeDirection.DOWN -> if (swDown != null) {
+                                    swipeTriggered = true
+                                    rolloverController?.markGestureConsumed(pointerId)
+                                    change.consume()
+                                    curHaptic()
+                                    swDown()
+                                    break
+                                }
+                                VerticalSwipeDirection.UP -> if (swUp != null) {
+                                    swipeTriggered = true
+                                    rolloverController?.markGestureConsumed(pointerId)
+                                    change.consume()
+                                    curHaptic()
+                                    swUp()
+                                    break
+                                }
+                                VerticalSwipeDirection.NONE -> Unit
                             }
-                            VerticalSwipeDirection.UP -> if (swUp != null) {
-                                swipeTriggered = true
-                                rolloverController?.markGestureConsumed(pointerId)
-                                change.consume()
-                                curHaptic()
-                                swUp()
-                                break
-                            }
-                            VerticalSwipeDirection.NONE -> Unit
                         }
                     }
 
                     if (!change.pressed) {
                         val palmCanceled = palmTouchTracker?.wasCanceledAt(change.uptimeMillis) == true
-                        if (rolloverController != null) {
+                        if (!palmCanceled && !longPressTriggered && !swipeTriggered &&
+                            rolloverController?.isCommittedEarly(pointerId) != true &&
+                            dispatchGlideIfActive()
+                        ) {
+                            // Glide sequence dispatched in order on release.
+                        } else if (!palmCanceled && !longPressTriggered && !swipeTriggered &&
+                            rolloverController?.isCommittedEarly(pointerId) != true &&
+                            pendingFlick != VerticalSwipeDirection.NONE
+                        ) {
+                            if (GlideGestureArbitrator.shouldFirePendingFlick(
+                                    glideActivated = glideTracker?.isGlide == true,
+                                    flickPending = true,
+                                    downTimeMs = downTime,
+                                    upTimeMs = change.uptimeMillis,
+                                )
+                            ) {
+                                curHaptic()
+                                if (pendingFlick == VerticalSwipeDirection.DOWN) {
+                                    curSwipeDown?.invoke()
+                                } else {
+                                    curSwipeUp?.invoke()
+                                }
+                            }
+                            // Expired pending flick: suppress the tap too —
+                            // the finger travelled, it was not a tap.
+                        } else if (rolloverController != null) {
                             val result = rolloverController.onPointerUp(
                                 pointerId = pointerId,
                                 cancelledByPalm = palmCanceled,
@@ -3391,6 +3771,9 @@ private fun Modifier.antiSlipInsetGesture(
                     }
                 }
             } finally {
+                glideTracker?.clear()
+                glideTracker = null
+                curGlideTrail?.invoke(0f, 0f, false)
                 rolloverController?.onPointerCancel(pointerId)
                 curPressed(false)
             }

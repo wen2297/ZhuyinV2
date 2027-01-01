@@ -3,7 +3,11 @@ package com.zhuyinv2.ime.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.speech.SpeechRecognizer
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -59,6 +63,7 @@ import com.zhuyinv2.ime.prefs.ThemeMode
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import com.zhuyinv2.ime.service.CrashLogStore
 import com.zhuyinv2.ime.service.InputHistoryStore
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -136,6 +141,23 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
+                    val micPermissionLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestPermission(),
+                    ) { granted ->
+                        statusMessage = if (granted) {
+                            "麥克風權限已開啟：工具列按 🎙 即可本機語音輸入"
+                        } else {
+                            "未開啟麥克風權限，本機語音維持停用"
+                        }
+                    }
+                    val hasMicPermission = ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val onDeviceVoiceAvailable =
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            runCatching {
+                                SpeechRecognizer.isOnDeviceRecognitionAvailable(this@MainActivity)
+                            }.getOrDefault(false)
                     SettingsScreen(
                         currentLayout = settings.layout,
                         hitboxInsetPercent = settings.hitboxInsetPercent,
@@ -145,6 +167,16 @@ class MainActivity : ComponentActivity() {
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
+                        swipeTypingEnabled = settings.swipeTypingEnabled,
+                        glideTrailEnabled = settings.glideTrailEnabled,
+                        voiceStatusText = when {
+                            !onDeviceVoiceAvailable ->
+                                "此裝置無本機語音辨識，語音已停用（不使用雲端）"
+                            hasMicPermission ->
+                                "已授權。只在按工具列 🎙 時啟動，辨識完即停，不保存錄音，密碼欄停用"
+                            else ->
+                                "尚未授權麥克風。只用本機辨識、不上雲、不保存錄音"
+                        },
                         latencyDiagnosticsEnabled = settings.latencyDiagnosticsEnabled,
                         inputHistoryEnabled = settings.inputHistoryEnabled,
                         historyCount = historyCount,
@@ -167,6 +199,11 @@ class MainActivity : ComponentActivity() {
                         onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
                         onToggleHaptic = { preferences.setHapticEnabled(it) },
                         onToggleSwipeEnglishDigits = { preferences.setSwipeEnglishDigitsEnabled(it) },
+                        onToggleSwipeTyping = { preferences.setSwipeTypingEnabled(it) },
+                        onToggleGlideTrail = { preferences.setGlideTrailEnabled(it) },
+                        onRequestMicPermission = {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
                         onToggleLatencyDiagnostics = { preferences.setLatencyDiagnosticsEnabled(it) },
                         onToggleInputHistory = { preferences.setInputHistoryEnabled(it) },
                         onClearInputHistory = {
@@ -292,6 +329,9 @@ private fun SettingsScreen(
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
     swipeEnglishDigitsEnabled: Boolean,
+    swipeTypingEnabled: Boolean,
+    glideTrailEnabled: Boolean,
+    voiceStatusText: String,
     latencyDiagnosticsEnabled: Boolean,
     inputHistoryEnabled: Boolean,
     historyCount: Int,
@@ -309,6 +349,9 @@ private fun SettingsScreen(
     onChangeExtraBottom: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
     onToggleSwipeEnglishDigits: (Boolean) -> Unit,
+    onToggleSwipeTyping: (Boolean) -> Unit,
+    onToggleGlideTrail: (Boolean) -> Unit,
+    onRequestMicPermission: () -> Unit,
     onToggleLatencyDiagnostics: (Boolean) -> Unit,
     onToggleInputHistory: (Boolean) -> Unit,
     onClearInputHistory: () -> Unit,
@@ -551,6 +594,71 @@ private fun SettingsScreen(
                         checked = swipeEnglishDigitsEnabled,
                         onCheckedChange = onToggleSwipeEnglishDigits,
                     )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "滑動輸入（九宮格＋41 鍵）",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "按住滑過相鄰鍵、放開依序輸入；深入鄰鍵 35% 才算滑到，點按／短滑／長按不受影響。路徑不記錄、不上傳",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = swipeTypingEnabled,
+                        onCheckedChange = onToggleSwipeTyping,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "41 鍵滑動軌跡線",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "滑動時顯示手指軌跡，放開即消失",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = glideTrailEnabled,
+                        onCheckedChange = onToggleGlideTrail,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "本機語音輸入",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = voiceStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedButton(onClick = onRequestMicPermission) {
+                        Text("授權麥克風")
+                    }
                 }
             }
         }

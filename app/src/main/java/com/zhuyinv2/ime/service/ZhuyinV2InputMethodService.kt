@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -54,6 +55,16 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private val palmTouchTracker = PalmTouchTracker()
 
     private var rootComposeView: ComposeView? = null
+
+    /** On-device-only voice; started solely by the toolbar mic tap. */
+    private val voiceUiState = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
+    private val voiceController: VoiceInputController by lazy {
+        VoiceInputController(
+            context = this,
+            onStateChange = { state -> voiceUiState.value = state },
+            onFinalText = { text -> commitVoiceText(text) },
+        )
+    }
     private var lastMaintenanceRevision: Long = -1L
     private lateinit var personalLexiconFile: File
     private lateinit var touchCalibrationFile: File
@@ -173,6 +184,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             setContent {
                 val settings by preferences.settings.collectAsState()
                 val isPrivate by coordinator.privateMode.collectAsState()
+                val voiceState by voiceUiState.collectAsState()
                 val bottomInsetPx by navBarBottomPx
 
                 ZhuyinV2Theme(themeMode = settings.themeMode) {
@@ -183,6 +195,14 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
+                        swipeTypingEnabled = settings.swipeTypingEnabled,
+                        glideTrailEnabled = settings.glideTrailEnabled,
+                        voiceUiState = voiceState,
+                        onMicTap = {
+                            voiceController.onMicTap(
+                                isPrivateField = coordinator.privateMode.value,
+                            )
+                        },
                         palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
                         candidateBarStateFlow = coordinator.candidateBarState,
@@ -223,6 +243,14 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                     else -> " "
                                 }
                                 commitDirectRaw(toneChar)
+                            }
+                        },
+                        onGlideTone = { toneId ->
+                            // Queued unconditionally: a glide burst's tone
+                            // must apply to the syllable just queued, even
+                            // if the snapshot has not caught up yet.
+                            coordinator.pushTone(toneId) { updated ->
+                                syncComposingOnMain(updated)
                             }
                         },
                         onCycleTone = {
@@ -389,6 +417,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         if (!::coordinator.isInitialized) return
         val isPrivate = SafeInputConnection.isPrivateEditor(attribute)
         coordinator.setPrivateMode(isPrivate)
+        if (isPrivate) voiceController.stop()
         if (isPrivate) {
             leftContextMirror.clear()
             coordinator.setLeftContext("")
@@ -475,6 +504,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        voiceController.stop()
         // Never auto-commit an unselected composition when the keyboard closes.
         SafeInputConnection.clearComposing(currentInputConnection)
         flushPendingRawHistory()
@@ -490,6 +520,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        voiceController.destroy()
         rootComposeView?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
         rootComposeView = null
         lifecycleOwner.onDestroy()
@@ -501,6 +532,20 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             coordinator.close()
         }
         super.onDestroy()
+    }
+
+    /**
+     * Final on-device voice result: commit any pending composition's top
+     * candidate first, then the recognised text as one segment. Never
+     * reached in private fields (mic is disabled there by the guard).
+     */
+    private fun commitVoiceText(text: String) {
+        if (coordinator.privateMode.value || text.isBlank()) return
+        if (coordinator.snapshot.value.tokenCount > 0) {
+            commitController.onCommitPrimaryAndRawSymbol(text)
+        } else {
+            commitDirectRaw(text)
+        }
     }
 
     private fun commitDirectRaw(text: String) {

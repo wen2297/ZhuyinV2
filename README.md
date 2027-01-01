@@ -4,6 +4,8 @@
 
 - **Package Name**：`com.zhuyinv2.ime`（與舊版 `com.zhuyin9grid.ime` 完全隔離並存）
 - **隱私紅線**：無 `INTERNET` 權限、`android:allowBackup="false"`、偵測密碼欄位或 `IME_FLAG_NO_PERSONALIZED_LEARNING` 自動啟用無痕模式
+- **滑動輸入**：九宮格＋41 鍵按住滑過相鄰鍵、放開依序輸入（深入鄰鍵 35% 才啟動，點按／短滑英數／長按選音不受影響；設定可關，41 鍵軌跡線可選）。路徑只存在單次手勢記憶體，不記錄、不上傳
+- **本機語音**：工具列 🎙 只在按下時啟動 Android on-device `SpeechRecognizer`（`EXTRA_PREFER_OFFLINE`），辨識完即停、不保存錄音、密碼欄停用；裝置無本機辨識就明講停用，絕不雲端 fallback。`RECORD_AUDIO` 權限需在設定頁按需授權
 - **授權**：MIT License（詞庫來自 MIT 授權之 [openvanilla/McBopomofo](https://github.com/openvanilla/McBopomofo)，真語料 bigram 來自 CC BY 4.0 之 libchewing-data chewing_v4，詳見 [`NOTICE.md`](NOTICE.md)）
 
 ## 四層架構
