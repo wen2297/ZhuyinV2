@@ -340,4 +340,48 @@ class CandidateCommitControllerTest {
         )
         assertEquals("金ㄊㄧㄢ", CandidateCommitController.previewForSnapshot(snap))
     }
+
+    @Test
+    fun guessPreviewShowsJoinedGuessAndDeleteToEmptyIsEmpty() {
+        // Gboard-style (41-key): editor shows joined segment guess while
+        // composing; backspace swaps the guess (preview only, no commit);
+        // deleting to empty yields "" so caller truly clears composing and
+        // never auto-commits the residue (2027-01-01 bug must not return).
+        val snap = DecodeSnapshot(
+            tokenCount = 5,
+            composingReading = "ㄒㄩㄢˇㄗˋ",
+            segments = listOf(ComposingSegment("選字", "ㄒㄩㄢˇ ㄗˋ", 0, 5, locked = false)),
+            candidates = listOf(CandidateItem("選字", "ㄒㄩㄢˇ ㄗˋ", 5, true)),
+        )
+        assertEquals("選字", CandidateCommitController.previewForSnapshot(snap, guessPreview = true))
+        // Raw mode unchanged (nine-grid feel locked).
+        assertEquals("ㄒㄩㄢˇㄗˋ", CandidateCommitController.previewForSnapshot(snap, guessPreview = false))
+        val afterDelete = snap.copy(
+            tokenCount = 3,
+            composingReading = "ㄒㄩˇ",
+            segments = listOf(ComposingSegment("許", "ㄒㄩˇ", 0, 3, locked = false)),
+            candidates = listOf(CandidateItem("許", "ㄒㄩˇ", 3, true)),
+        )
+        assertEquals("許", CandidateCommitController.previewForSnapshot(afterDelete, guessPreview = true))
+        assertEquals(
+            "",
+            CandidateCommitController.previewForSnapshot(
+                DecodeSnapshot(tokenCount = 0), guessPreview = true,
+            ),
+        )
+    }
+
+    @Test
+    fun guessPreviewKeepsLockedSegmentAndGuessesRest() {
+        val snap = DecodeSnapshot(
+            tokenCount = 6,
+            composingReading = "ㄐㄧㄣㄊㄧㄢ",
+            segments = listOf(
+                ComposingSegment("金", "ㄐㄧㄣ", 0, 3, locked = true),
+                ComposingSegment("天", "ㄊㄧㄢ", 3, 6, locked = false),
+            ),
+        )
+        assertEquals("金天", CandidateCommitController.previewForSnapshot(snap, guessPreview = true))
+        assertEquals("金ㄊㄧㄢ", CandidateCommitController.previewForSnapshot(snap, guessPreview = false))
+    }
 }

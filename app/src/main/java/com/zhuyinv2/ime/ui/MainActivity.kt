@@ -179,6 +179,8 @@ class MainActivity : ComponentActivity() {
                         keySoundEnabled = settings.keySoundEnabled,
                         oneHandedMode = settings.oneHandedMode,
                         keyPreviewEnabled = settings.keyPreviewEnabled,
+                        gboardComposingPreviewEnabled = settings.gboardComposingPreviewEnabled,
+                        keyDimmingEnabled = settings.keyDimmingEnabled,
                         nextWordPredictionEnabled = settings.nextWordPredictionEnabled,
                         smartInputTypeSwitchEnabled = settings.smartInputTypeSwitchEnabled,
                         englishNumberRowEnabled = settings.englishNumberRowEnabled,
@@ -221,6 +223,8 @@ class MainActivity : ComponentActivity() {
                         onToggleKeySound = { preferences.setKeySoundEnabled(it) },
                         onSelectOneHandedMode = { preferences.setOneHandedMode(it) },
                         onToggleKeyPreview = { preferences.setKeyPreviewEnabled(it) },
+                        onToggleGboardPreview = { preferences.setGboardComposingPreviewEnabled(it) },
+                        onToggleKeyDimming = { preferences.setKeyDimmingEnabled(it) },
                         onToggleNextWordPrediction = { preferences.setNextWordPredictionEnabled(it) },
                         onToggleSmartInputTypeSwitch = { preferences.setSmartInputTypeSwitchEnabled(it) },
                         onToggleEnglishNumberRow = { preferences.setEnglishNumberRowEnabled(it) },
@@ -376,6 +380,8 @@ private fun SettingsScreen(
     keySoundEnabled: Boolean,
     oneHandedMode: OneHandedMode,
     keyPreviewEnabled: Boolean,
+    gboardComposingPreviewEnabled: Boolean,
+    keyDimmingEnabled: Boolean,
     nextWordPredictionEnabled: Boolean,
     smartInputTypeSwitchEnabled: Boolean,
     englishNumberRowEnabled: Boolean,
@@ -406,6 +412,8 @@ private fun SettingsScreen(
     onToggleKeySound: (Boolean) -> Unit,
     onSelectOneHandedMode: (OneHandedMode) -> Unit,
     onToggleKeyPreview: (Boolean) -> Unit,
+    onToggleGboardPreview: (Boolean) -> Unit,
+    onToggleKeyDimming: (Boolean) -> Unit,
     onToggleNextWordPrediction: (Boolean) -> Unit,
     onToggleSmartInputTypeSwitch: (Boolean) -> Unit,
     onToggleEnglishNumberRow: (Boolean) -> Unit,
@@ -907,6 +915,18 @@ private fun SettingsScreen(
                     subtitle = "按壓時於鍵帽上方浮現放大注音（繪製層零重組）",
                     checked = keyPreviewEnabled,
                     onCheckedChange = onToggleKeyPreview,
+                )
+                SettingsToggleRow(
+                    title = "41 鍵組字猜測預覽（Gboard 式）",
+                    subtitle = "輸入框即時顯示首選猜測（底線組字），原始注音在組字列；關閉切回原始注音。九宮格不受影響",
+                    checked = gboardComposingPreviewEnabled,
+                    onCheckedChange = onToggleGboardPreview,
+                )
+                SettingsToggleRow(
+                    title = "注音合法性灰化",
+                    subtitle = "不合法的注音符號變淡提示；41 鍵已改淡，關閉則完全不灰化（同 Gboard）",
+                    checked = keyDimmingEnabled,
+                    onCheckedChange = onToggleKeyDimming,
                 )
                 SettingsToggleRow(
                     title = "送字後下一詞聯想",

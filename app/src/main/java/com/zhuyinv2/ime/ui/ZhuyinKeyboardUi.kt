@@ -246,6 +246,7 @@ fun ZhuyinKeyboardRoot(
     keySoundEnabled: Boolean = false,
     oneHandedMode: OneHandedMode = OneHandedMode.OFF,
     keyPreviewEnabled: Boolean = true,
+    keyDimmingEnabled: Boolean = true,
     nextWordPredictionEnabled: Boolean = true,
     englishNumberRowEnabled: Boolean = true,
     doubleSpacePeriodEnabled: Boolean = true,
@@ -588,6 +589,7 @@ fun ZhuyinKeyboardRoot(
                             gridHeight = gridHeight,
                             insetFraction = insetFraction,
                             keyPreviewEnabled = keyPreviewEnabled,
+                            keyDimmingEnabled = keyDimmingEnabled,
                             enterActionLabel = enterActionLabel,
                             swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                             swipeTypingEnabled = swipeTypingEnabled,
@@ -1720,6 +1722,7 @@ private fun Daqian41KeyboardHost(
     gridHeight: Dp,
     insetFraction: Float,
     keyPreviewEnabled: Boolean = true,
+    keyDimmingEnabled: Boolean = true,
     enterActionLabel: String = "↵",
     swipeEnglishDigitsEnabled: Boolean,
     swipeTypingEnabled: Boolean = true,
@@ -1912,6 +1915,7 @@ private fun Daqian41KeyboardHost(
                             onGlideSequence = dispatchGlideSequence41,
                             onGlideTrailPoint = onGlideTrailPoint,
                             keyPreviewEnabled = keyPreviewEnabled,
+                            keyDimmingEnabled = keyDimmingEnabled,
                             onKeyPreviewChange = onKeyPreviewChange,
                         )
                     }
@@ -1943,6 +1947,7 @@ private fun Daqian41KeyboardHost(
                             onGlideSequence = dispatchGlideSequence41,
                             onGlideTrailPoint = onGlideTrailPoint,
                             keyPreviewEnabled = keyPreviewEnabled,
+                            keyDimmingEnabled = keyDimmingEnabled,
                             onKeyPreviewChange = onKeyPreviewChange,
                         )
                     }
@@ -1987,6 +1992,7 @@ private fun Daqian41KeyboardHost(
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
                     keyPreviewEnabled = keyPreviewEnabled,
+                    keyDimmingEnabled = keyDimmingEnabled,
                     onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
@@ -2029,6 +2035,7 @@ private fun Daqian41KeyboardHost(
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
                     keyPreviewEnabled = keyPreviewEnabled,
+                    keyDimmingEnabled = keyDimmingEnabled,
                     onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
@@ -2071,6 +2078,7 @@ private fun Daqian41KeyboardHost(
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
                     keyPreviewEnabled = keyPreviewEnabled,
+                    keyDimmingEnabled = keyDimmingEnabled,
                     onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
@@ -2318,6 +2326,7 @@ private fun Daqian41KeyCap(
     onGlideSequence: ((List<String>) -> Unit)? = null,
     onGlideTrailPoint: ((Float, Float, Boolean) -> Unit)? = null,
     keyPreviewEnabled: Boolean = false,
+    keyDimmingEnabled: Boolean = true,
     onKeyPreviewChange: ((String, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
@@ -2428,6 +2437,7 @@ private fun Daqian41KeyCap(
         Daqian41KeyLabel(
             label = label,
             toneId = toneId,
+            keyDimmingEnabled = keyDimmingEnabled,
             keycapVisualStateFlow = keycapVisualStateFlow,
         )
     }
@@ -2439,6 +2449,7 @@ private fun Daqian41KeyCap(
 private fun Daqian41KeyLabel(
     label: String,
     toneId: Int,
+    keyDimmingEnabled: Boolean = true,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
 ) {
     val palette = LocalKeyboardPalette.current
@@ -2456,9 +2467,11 @@ private fun Daqian41KeyLabel(
     Text(
         text = label,
         color = when {
-            toneId > 0 && isLegal -> palette.keyPrimaryAccent
-            isLegal -> palette.textPrimary
-            else -> palette.textDimmed
+            toneId > 0 && (isLegal || !keyDimmingEnabled) -> palette.keyPrimaryAccent
+            isLegal || !keyDimmingEnabled -> palette.textPrimary
+            // Lighter than nine-grid dimming: Gboard does not dim, and the
+            // strong alpha swing read as flicker across 20+ keys.
+            else -> palette.textDimmed41
         },
         fontSize = if (toneId > 0) 17.sp else 16.sp,
         fontWeight = FontWeight.Medium,

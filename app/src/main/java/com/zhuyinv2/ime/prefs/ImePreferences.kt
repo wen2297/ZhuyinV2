@@ -87,6 +87,10 @@ data class ImeSettings(
     val oneHandedMode: OneHandedMode = OneHandedMode.OFF,
     /** Phase 4: Draw-phase key preview popup bubble on 41-key taps. */
     val keyPreviewEnabled: Boolean = true,
+    /** Gboard-style composing guess in editor (41-key only; nine-grid keeps raw reading). */
+    val gboardComposingPreviewEnabled: Boolean = true,
+    /** Phonetic legality dimming on keycaps (41-key dimming is lighter; off = Gboard-like no dim). */
+    val keyDimmingEnabled: Boolean = true,
     /** Phase 4: Next-word prediction chips in top bar after word commit. */
     val nextWordPredictionEnabled: Boolean = true,
     /** Phase 4: Auto-switch to Number / English panel based on field InputType. */
@@ -158,6 +162,8 @@ class ImePreferences(context: Context) {
                 prefs.getInt(KEY_ONE_HANDED_MODE, OneHandedMode.OFF.id)
             ),
             keyPreviewEnabled = prefs.getBoolean(KEY_PREVIEW_ENABLED, true),
+            gboardComposingPreviewEnabled = prefs.getBoolean(KEY_GBOARD_PREVIEW, true),
+            keyDimmingEnabled = prefs.getBoolean(KEY_KEY_DIMMING, true),
             nextWordPredictionEnabled = prefs.getBoolean(KEY_NEXT_WORD, true),
             smartInputTypeSwitchEnabled = prefs.getBoolean(KEY_SMART_INPUT_TYPE, true),
             englishNumberRowEnabled = prefs.getBoolean(KEY_ENG_NUMBER_ROW, true),
@@ -270,6 +276,16 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(keyPreviewEnabled = enabled)
     }
 
+    fun setGboardComposingPreviewEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GBOARD_PREVIEW, enabled).apply()
+        _settings.value = _settings.value.copy(gboardComposingPreviewEnabled = enabled)
+    }
+
+    fun setKeyDimmingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEY_DIMMING, enabled).apply()
+        _settings.value = _settings.value.copy(keyDimmingEnabled = enabled)
+    }
+
     fun setNextWordPredictionEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_NEXT_WORD, enabled).apply()
         _settings.value = _settings.value.copy(nextWordPredictionEnabled = enabled)
@@ -352,6 +368,8 @@ class ImePreferences(context: Context) {
         private const val KEY_KEY_SOUND = "key_sound_enabled"
         private const val KEY_ONE_HANDED_MODE = "one_handed_mode"
         private const val KEY_PREVIEW_ENABLED = "key_preview_enabled"
+        private const val KEY_GBOARD_PREVIEW = "gboard_composing_preview_enabled"
+        private const val KEY_KEY_DIMMING = "key_dimming_enabled"
         private const val KEY_NEXT_WORD = "next_word_prediction_enabled"
         private const val KEY_SMART_INPUT_TYPE = "smart_input_type_switch_enabled"
         private const val KEY_ENG_NUMBER_ROW = "english_number_row_enabled"

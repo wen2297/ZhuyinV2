@@ -28,6 +28,8 @@ data class KeyboardPalette(
     val textPrimary: Color,
     val textSecondary: Color,
     val textDimmed: Color,
+    /** 41-key dimming: much lighter than nine-grid (Gboard does not dim at all). */
+    val textDimmed41: Color,
     val hairlineDivider: Color,
 )
 
@@ -46,6 +48,7 @@ private fun lightKeyboardPalette(accent: Color): KeyboardPalette = KeyboardPalet
     textPrimary = Color(0xFF14171F),
     textSecondary = Color(0xFF5A6270),
     textDimmed = Color(0xFF14171F).copy(alpha = 0.36f),
+    textDimmed41 = Color(0xFF14171F).copy(alpha = 0.58f),
     hairlineDivider = Color(0xFFDCE1EA),
 )
 
@@ -60,6 +63,7 @@ private fun amoledDarkKeyboardPalette(accent: Color): KeyboardPalette = Keyboard
     textPrimary = Color(0xFFF4F6FA),
     textSecondary = Color(0xFF9AA3B2),
     textDimmed = Color(0xFFF4F6FA).copy(alpha = 0.34f),
+    textDimmed41 = Color(0xFFF4F6FA).copy(alpha = 0.55f),
     hairlineDivider = Color(0xFF262930),
 )
 

@@ -34,6 +34,8 @@ class CandidateCommitController(
     private val coordinator: DecoderSessionCoordinator,
     private val sink: EditorCommitSink,
     private val runOnMain: (() -> Unit) -> Unit = { it() },
+    /** Gboard-style guess preview (41-key only, wired in service; default raw). */
+    private val guessPreviewEnabled: () -> Boolean = { false },
 ) {
     fun onCandidateSelected(candidate: CandidateItem) {
         if (candidate.text.isEmpty() || candidate.consumedTokens <= 0) return
@@ -46,7 +48,7 @@ class CandidateCommitController(
                 reading = candidate.reading,
             ) { updated ->
                 runOnMain {
-                    sink.setComposing(previewForSnapshot(updated))
+                    sink.setComposing(previewForSnapshot(updated, guessPreviewEnabled()))
                 }
             }
             return
@@ -65,7 +67,7 @@ class CandidateCommitController(
                 reading = candidate.reading,
             ) { updated ->
                 runOnMain {
-                    sink.setComposing(previewForSnapshot(updated))
+                    sink.setComposing(previewForSnapshot(updated, guessPreviewEnabled()))
                 }
             }
             return
@@ -79,7 +81,7 @@ class CandidateCommitController(
         coordinator.commitCandidate(candidate) { remaining ->
             runOnMain {
                 if (remaining.tokenCount > 0) {
-                    sink.setComposing(previewForSnapshot(remaining))
+                    sink.setComposing(previewForSnapshot(remaining, guessPreviewEnabled()))
                 } else {
                     sink.finishComposing()
                 }
@@ -123,7 +125,7 @@ class CandidateCommitController(
         coordinator.commitCandidate(consumeCandidate) { remaining ->
             runOnMain {
                 if (remaining.tokenCount > 0) {
-                    sink.setComposing(previewForSnapshot(remaining))
+                    sink.setComposing(previewForSnapshot(remaining, guessPreviewEnabled()))
                 } else {
                     sink.finishComposing()
                 }
@@ -140,7 +142,7 @@ class CandidateCommitController(
     fun onCommitComposingAsIs() {
         val current = coordinator.snapshot.value
         if (current.tokenCount <= 0) return
-        val text = previewForSnapshot(current)
+        val text = previewForSnapshot(current, guessPreviewEnabled())
         if (text.isNotEmpty()) {
             sink.commitText(text)
         }
@@ -179,18 +181,22 @@ class CandidateCommitController(
         /**
          * Editor composing text while the user has NOT selected a candidate.
          *
-         * Regression fix (2027-01-01 screen recording): this used to return the
-         * decoder's guessed segment text, so backspacing through a composition
-         * visibly swapped characters in the editor (選字 -> 許 -> 區) even
-         * though the user never selected anything, and clearing the last token
-         * left the final guess behind. The editor now shows only the raw
-         * Bopomofo reading the user actually typed; guessed characters live
-         * in the candidate bar until an explicit tap/space/enter commits them.
-         * Segments the user explicitly locked keep their chosen text; the
-         * rest stays raw reading.
+         * Raw mode (nine-grid default, regression fix 2027-01-01): only the
+         * typed Bopomofo reading; locked segments keep chosen text.
+         *
+         * Guess mode (Gboard-style, 41-key, user request 2027-01-02): the
+         * decoder's joined segment guess, underlined by the editor as
+         * composing text. It is ONLY a preview: backspace swaps the guess,
+         * deleting to empty returns "" (caller truly clears composing,
+         * never finishComposing-commits the residue), and only an explicit
+         * tap/space/enter/punctuation commits.
          */
-        fun previewForSnapshot(snapshot: DecodeSnapshot): String {
+        fun previewForSnapshot(snapshot: DecodeSnapshot, guessPreview: Boolean = false): String {
             if (snapshot.tokenCount <= 0 && snapshot.composingReading.isEmpty()) return ""
+            if (guessPreview) {
+                val guess = joinedSegmentText(snapshot)
+                if (guess.isNotEmpty()) return guess
+            }
             if (snapshot.segments.any { it.locked }) {
                 return snapshot.segments.joinToString(separator = "") { seg ->
                     if (seg.locked) seg.text else seg.reading.replace(" ", "")

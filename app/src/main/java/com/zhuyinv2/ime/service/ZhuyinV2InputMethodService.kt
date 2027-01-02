@@ -203,6 +203,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             coordinator = coordinator,
             sink = editorCommitSink,
             runOnMain = { block -> mainHandler.post(block) },
+            guessPreviewEnabled = { guessPreviewActive() },
         )
 
         // Non-blocking mmap lexicon load + async personal lexicon hydration off main thread.
@@ -278,6 +279,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         keySoundEnabled = settings.keySoundEnabled,
                         oneHandedMode = settings.oneHandedMode,
                         keyPreviewEnabled = settings.keyPreviewEnabled,
+                        keyDimmingEnabled = settings.keyDimmingEnabled,
                         nextWordPredictionEnabled = settings.nextWordPredictionEnabled,
                         englishNumberRowEnabled = settings.englishNumberRowEnabled,
                         doubleSpacePeriodEnabled = settings.doubleSpacePeriodEnabled,
@@ -526,8 +528,14 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
                             when {
-                                current.tokenCount > 0 && top != null ->
+                                current.tokenCount > 0 && top != null &&
+                                    (top.isFullSentence || top.consumedTokens >= current.tokenCount ||
+                                        !guessPreviewActive()) ->
                                     commitController.onCandidateSelected(top)
+                                // Gboard-style: space commits the full joined guess
+                                // even when the top candidate is only a segment.
+                                current.tokenCount > 0 && top != null ->
+                                    commitController.onCommitComposingAsIs()
                                 // Composing but nothing decodable yet (e.g.
                                 // mid-retype): space must not leak into the
                                 // editor or auto-commit the raw reading.
@@ -544,7 +552,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onEnter = {
                             val current = coordinator.snapshot.value
                             val top = current.candidates.firstOrNull()
-                            if (current.tokenCount > 0 && top != null) {
+                            if (current.tokenCount > 0 && top != null &&
+                                (top.isFullSentence || top.consumedTokens >= current.tokenCount ||
+                                    !guessPreviewActive())
+                            ) {
                                 commitController.onCandidateSelected(top)
                             } else if (current.tokenCount > 0) {
                                 // No candidate (mid-retype): Enter commits
@@ -965,13 +976,21 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         lastSentComposingPreview = null
     }
 
+    /** Guess preview only on 41-key; nine-grid feel (user-approved) stays raw. */
+    private fun guessPreviewActive(): Boolean =
+        ::preferences.isInitialized &&
+            preferences.settings.value.layout.is41Key &&
+            preferences.settings.value.gboardComposingPreviewEnabled
+
     /**
      * Phase 3B lock-free coalesced & deduplicated composing sync:
      * Overwrites the latest preview atomically and schedules at most ONE reusable Runnable on
      * mainHandler per frame — zero Runnable allocations and at most 1 Binder IPC per UI frame.
      */
     private fun syncComposingOnMain(snapshot: DecodeSnapshot) {
-        pendingComposingPreview.set(CandidateCommitController.previewForSnapshot(snapshot))
+        pendingComposingPreview.set(
+            CandidateCommitController.previewForSnapshot(snapshot, guessPreviewActive())
+        )
         if (composingFlushScheduled.compareAndSet(false, true)) {
             mainHandler.post(composingFlushRunnable)
         }
