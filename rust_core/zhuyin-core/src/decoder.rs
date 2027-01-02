@@ -515,6 +515,48 @@ impl DecoderEngine {
         let _ = self.lexicon.bigram_bonus("今天", "晚上");
     }
 
+    /// Phase 4: Predict top-K next words following the most recently committed word/phrase.
+    /// Priority: Personal learned bigrams > Curated Taiwan conversational table.
+    /// Strictly suppressed in private/password fields and excludes forgotten words.
+    pub fn predict_next_words(&self, prev_word: &str, top_k: usize) -> Vec<String> {
+        if self.private_mode || top_k == 0 {
+            return Vec::new();
+        }
+        let key = prev_word.trim();
+        if key.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::with_capacity(top_k);
+        let push_unique = |list: &mut Vec<String>, word: &str, personal: &PersonalLexicon| {
+            if list.len() >= top_k || word.is_empty() || personal.is_excluded(word) {
+                return;
+            }
+            if !list.iter().any(|existing| existing == word) {
+                list.push(word.to_string());
+            }
+        };
+
+        // 1. Personal learned bigrams for exact committed phrase (highest priority)
+        for w in self.personal.predict_next_words(key, top_k) {
+            push_unique(&mut out, &w, &self.personal);
+        }
+        // 1b. If a longer sentence was committed (e.g. "明天去台北"), also check last 2 chars
+        let chars: Vec<char> = key.chars().collect();
+        if out.len() < top_k && chars.len() > 2 {
+            let tail2: String = chars[chars.len() - 2..].iter().collect();
+            for w in self.personal.predict_next_words(&tail2, top_k) {
+                push_unique(&mut out, &w, &self.personal);
+            }
+        }
+        // 2. Curated Taiwan conversational follow-up table
+        if out.len() < top_k {
+            for &w in crate::next_word::curated_next_words(key) {
+                push_unique(&mut out, w, &self.personal);
+            }
+        }
+        out
+    }
+
     fn reset_memo_tables(&mut self) {
         self.trie_states.clear();
         self.beam.clear();

@@ -17,7 +17,10 @@
 -keep class com.zhuyinv2.ime.bridge.** { *; }
 -keep class com.zhuyinv2.ime.prefs.** { *; }
 -keep class com.zhuyinv2.ime.service.LeftContextMirror { *; }
+-keep class com.zhuyinv2.ime.service.ClipboardSuggestion { *; }
+-keep class com.zhuyinv2.ime.service.SafeInputConnection$* { *; }
 -keep class com.zhuyinv2.ime.ui.Spatial41Resolution** { *; }
+-keep class com.zhuyinv2.ime.ui.SpatialKeyResolution** { *; }
 -keep class com.zhuyinv2.ime.ui.PointerResolution { *; }
 -keep class com.zhuyinv2.ime.ui.VerticalSwipeDirection { *; }
 

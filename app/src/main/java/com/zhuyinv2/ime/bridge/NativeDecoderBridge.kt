@@ -69,6 +69,7 @@ interface DecoderBackend {
     fun clear(sessionId: Long, topK: Int): DecodeSnapshot?
     fun getSnapshot(sessionId: Long, topK: Int): DecodeSnapshot? = null
     fun warmUp() {}
+    fun predictNextWords(prevWord: String, topK: Int): List<String> = emptyList()
     fun close()
 
     /** Advance state without decoding a snapshot (burst coalescing).
@@ -235,6 +236,9 @@ object NativeDecoderBridge {
 
     @JvmStatic
     external fun nativeWarmUp(handle: Long)
+
+    @JvmStatic
+    external fun nativePredictNextWords(handle: Long, prevWordUtf8: ByteArray, topK: Int): ByteArray?
 
     @JvmStatic
     external fun nativeIsLoaded(handle: Long): Boolean
@@ -494,6 +498,19 @@ class JniDecoderBackend : DecoderBackend {
         if (handle != 0L) {
             NativeDecoderBridge.nativeWarmUp(handle)
         }
+    }
+
+    override fun predictNextWords(prevWord: String, topK: Int): List<String> {
+        if (handle == 0L || prevWord.isBlank() || topK <= 0) return emptyList()
+        val bytes = NativeDecoderBridge.nativePredictNextWords(
+            handle,
+            prevWord.toByteArray(Charsets.UTF_8),
+            topK,
+        ) ?: return emptyList()
+        if (bytes.isEmpty()) return emptyList()
+        return String(bytes, Charsets.UTF_8)
+            .split('\n')
+            .filter { it.isNotEmpty() }
     }
 
     override fun mutateOnly(op: Int, arg: Int) {

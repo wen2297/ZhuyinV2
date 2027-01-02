@@ -43,10 +43,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -69,9 +74,16 @@ import com.zhuyinv2.ime.bridge.HeadSyllableOption
 import com.zhuyinv2.ime.bridge.KeySpec
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.KeycapVisualState
+import com.zhuyinv2.ime.prefs.HapticStrength
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
+import com.zhuyinv2.ime.prefs.OneHandedMode
+import com.zhuyinv2.ime.prefs.RecentEmojiStore
+import com.zhuyinv2.ime.prefs.TextShortcut
 import com.zhuyinv2.ime.prefs.TouchCalibrator
+import com.zhuyinv2.ime.service.ClipboardSuggestion
+import com.zhuyinv2.ime.service.SafeInputConnection
 import com.zhuyinv2.ime.service.VoiceUiState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -166,21 +178,21 @@ private enum class KeyboardPanelMode {
     ENGLISH,
     EMOJI,
     CLIPBOARD_HISTORY,
+    TEXT_EDIT,
 }
 
+private val EMPTY_NEXT_WORDS_FLOW: StateFlow<List<String>> = MutableStateFlow(emptyList())
+
 /**
- * Layer 1 Lingxi-style minimalist dual-mode (Nine-Grid ⇄ 41-Key Daqian) Zhuyin keyboard UI (Phase 2.5).
+ * Layer 1 Lingxi-style minimalist dual-mode (Nine-Grid ⇄ 41-Key Daqian) Zhuyin keyboard UI (Phase 4).
  *
  * Hot-path architecture:
  * - Strictly isolates Compose recomposition: [ZhuyinKeyboardRoot] NEVER collects decode flows directly.
- *   [TopHeaderHost] collects ONLY [candidateBarStateFlow], while [KeyboardBodyHost] collects ONLY
- *   [keycapVisualStateFlow] with per-key dimming bitmasks so keycaps never recompose on candidate updates.
- * - Instant `ACTION_DOWN` (`PointerEventPass.Initial`) linear haptic feedback (`KEYBOARD_TAP`) & pressed
- *   visual state before finger lift or Rust JNI round-trip.
- * - Custom [candidateTapOrLongPressGesture] ensures short taps on single-line and expanded candidates
- *   100% commit reliably without being swallowed by `LazyRow` or `combinedClickable` lag.
- * - Lingxi left vertical head-syllable lock sidebar in nine-grid mode during composition.
- * - Standard 41-key Daqian full keyboard mode with Row 1 tone downward anti-mis-touch guard.
+ *   [TopHeaderHost] collects ONLY [candidateBarStateFlow] & [nextWordPredictionsFlow], while
+ *   [Daqian41KeyboardHost] / [NineGridKeyboardHost] collect ONLY [keycapVisualStateFlow].
+ * - Zero `Modifier.composed`, draw-phase key highlight & 41-key preview bubble (zero recomposition).
+ * - One-handed mode (84% width + 16% flip/expand gutter), smart InputType auto-switch, dynamic Enter
+ *   labels, clipboard OTP pill, next-word predictions, local text shortcuts, and precision text-edit pad.
  */
 @Composable
 fun ZhuyinKeyboardRoot(
@@ -189,11 +201,39 @@ fun ZhuyinKeyboardRoot(
     keyboardHeightDp: Int,
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
+    hapticStrength: HapticStrength = HapticStrength.STANDARD,
+    keySoundEnabled: Boolean = false,
+    oneHandedMode: OneHandedMode = OneHandedMode.OFF,
+    keyPreviewEnabled: Boolean = true,
+    nextWordPredictionEnabled: Boolean = true,
+    englishNumberRowEnabled: Boolean = true,
+    doubleSpacePeriodEnabled: Boolean = true,
+    simplifiedOutputEnabled: Boolean = false,
     swipeEnglishDigitsEnabled: Boolean = true,
     swipeTypingEnabled: Boolean = true,
     glideTrailEnabled: Boolean = true,
+    smartInputPanel: SafeInputConnection.SmartInputPanel = SafeInputConnection.SmartInputPanel.ZHUYIN,
+    smartPanelSwitchTick: Int = 0,
+    enterActionLabel: String = "↵",
+    nextWordPredictionsFlow: StateFlow<List<String>> = EMPTY_NEXT_WORDS_FLOW,
+    clipboardSuggestion: ClipboardSuggestion? = null,
+    inlineShortcut: TextShortcut? = null,
+    shortcutsSnapshot: List<TextShortcut> = emptyList(),
+    recentEmojis: List<String> = emptyList(),
     voiceUiState: VoiceUiState = VoiceUiState.Idle,
+    onPlayKeySound: (Boolean) -> Unit = {},
     onMicTap: () -> Unit = {},
+    onNextWordClick: (String) -> Unit = {},
+    onToggleSimplifiedOutput: () -> Unit = {},
+    onToggleOneHandedMode: () -> Unit = {},
+    onFlipOneHandedMode: () -> Unit = {},
+    onApplyClipboardSuggestion: (ClipboardSuggestion) -> Unit = {},
+    onDismissClipboardSuggestion: (ClipboardSuggestion) -> Unit = {},
+    onApplyZhuyinShortcut: (TextShortcut) -> Unit = {},
+    onApplyInlineShortcut: (TextShortcut) -> Unit = {},
+    onEnglishDoubleSpacePeriod: () -> Unit = {},
+    onTextEditAction: (SafeInputConnection.TextEditAction, Boolean) -> Unit = { _, _ -> },
+    onRecordEmojiUsed: (String) -> Unit = {},
     palmTouchTracker: PalmTouchTracker? = null,
     touchCalibrator: TouchCalibrator,
     candidateBarStateFlow: StateFlow<CandidateBarState>,
@@ -247,310 +287,426 @@ fun ZhuyinKeyboardRoot(
     var cursorDragging by remember { mutableStateOf(false) }
     val rolloverController = remember(layout, panelMode) { MultiTouchRolloverController() }
 
-    val triggerHaptic: () -> Unit = remember(hostView, hapticEnabled) {
-        {
-            if (hapticEnabled) {
-                hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    // Phase 4: Smart InputType auto-panel switching on editor focus change.
+    LaunchedEffect(smartPanelSwitchTick) {
+        if (smartPanelSwitchTick > 0) {
+            exactPickerKey = null
+            pendingForgetCandidate = null
+            panelMode = when (smartInputPanel) {
+                SafeInputConnection.SmartInputPanel.NUMBER -> KeyboardPanelMode.NUMBER_PAD
+                SafeInputConnection.SmartInputPanel.ENGLISH_NORMAL,
+                SafeInputConnection.SmartInputPanel.ENGLISH_EMAIL,
+                SafeInputConnection.SmartInputPanel.ENGLISH_URI,
+                -> KeyboardPanelMode.ENGLISH
+                SafeInputConnection.SmartInputPanel.ZHUYIN -> KeyboardPanelMode.ZHUYIN
             }
         }
     }
 
-    Column(
+    val curPlaySound by rememberUpdatedState(onPlayKeySound)
+    val triggerHaptic: () -> Unit = remember(hostView, hapticEnabled, hapticStrength, keySoundEnabled) {
+        {
+            if (hapticEnabled) {
+                val constant = when (hapticStrength) {
+                    HapticStrength.LIGHT -> HapticFeedbackConstants.CLOCK_TICK
+                    HapticStrength.STANDARD -> HapticFeedbackConstants.KEYBOARD_TAP
+                    HapticStrength.STRONG -> HapticFeedbackConstants.VIRTUAL_KEY
+                }
+                hostView.performHapticFeedback(constant)
+            }
+            if (keySoundEnabled) {
+                curPlaySound(false)
+            }
+        }
+    }
+    val triggerActionHaptic: () -> Unit = remember(hostView, hapticEnabled, hapticStrength, keySoundEnabled) {
+        {
+            if (hapticEnabled) {
+                val constant = when (hapticStrength) {
+                    HapticStrength.LIGHT -> HapticFeedbackConstants.KEYBOARD_TAP
+                    HapticStrength.STANDARD -> HapticFeedbackConstants.VIRTUAL_KEY
+                    HapticStrength.STRONG -> HapticFeedbackConstants.LONG_PRESS
+                }
+                hostView.performHapticFeedback(constant)
+            }
+            if (keySoundEnabled) {
+                curPlaySound(true)
+            }
+        }
+    }
+
+    val gridHeight = keyboardHeightDp.coerceIn(
+        KeyboardHeightPreset.MIN_CUSTOM_DP, KeyboardHeightPreset.MAX_CUSTOM_DP
+    ).dp
+    val insetFraction = (hitboxInsetPercent.coerceIn(0, 20)) / 100f
+
+    val keyboardCoreContent: @Composable (Modifier) -> Unit = { coreModifier ->
+        Column(modifier = coreModifier) {
+            // 1 & 2. Isolated Top Header: Composing bar + Candidate/NextWord/Toolbar/ExactPicker strip
+            TopHeaderHost(
+                layout = layout,
+                candidateBarStateFlow = candidateBarStateFlow,
+                keycapVisualStateFlow = keycapVisualStateFlow,
+                nextWordPredictionsFlow = nextWordPredictionsFlow,
+                nextWordPredictionEnabled = nextWordPredictionEnabled,
+                clipboardSuggestion = clipboardSuggestion,
+                inlineShortcut = inlineShortcut,
+                shortcutsSnapshot = shortcutsSnapshot,
+                simplifiedOutputEnabled = simplifiedOutputEnabled,
+                oneHandedMode = oneHandedMode,
+                isPrivateMode = isPrivateMode,
+                panelMode = panelMode,
+                exactPickerKey = exactPickerKey,
+                pendingForgetCandidate = pendingForgetCandidate,
+                triggerHaptic = triggerHaptic,
+                onDismissExactPicker = { exactPickerKey = null },
+                onDismissForget = { pendingForgetCandidate = null },
+                onRequestForget = { word -> pendingForgetCandidate = word },
+                onPanelModeChange = { next ->
+                    if (next == KeyboardPanelMode.EXPANDED_CANDIDATES) {
+                        onExpandCandidates()
+                    }
+                    panelMode = next
+                },
+                onExactSymbol = onExactSymbol,
+                onToggle41KeyMode = {
+                    exactPickerKey = null
+                    pendingForgetCandidate = null
+                    panelMode = KeyboardPanelMode.ZHUYIN
+                    onToggle41KeyMode()
+                },
+                onToggleSimplifiedOutput = onToggleSimplifiedOutput,
+                onToggleOneHandedMode = onToggleOneHandedMode,
+                onNextWordClick = onNextWordClick,
+                onApplyClipboardSuggestion = onApplyClipboardSuggestion,
+                onDismissClipboardSuggestion = onDismissClipboardSuggestion,
+                onApplyZhuyinShortcut = onApplyZhuyinShortcut,
+                onApplyInlineShortcut = onApplyInlineShortcut,
+                onCandidateClick = { item ->
+                    if (panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
+                        panelMode = KeyboardPanelMode.ZHUYIN
+                    }
+                    onCandidateClick(item)
+                },
+                onExpandCandidates = onExpandCandidates,
+                onForgetCandidate = onForgetCandidate,
+                onSegmentTap = { seg ->
+                    exactPickerKey = null
+                    pendingForgetCandidate = null
+                    onSegmentTap(seg)
+                },
+                onClearFocusSpan = onClearFocusSpan,
+                onClearComposing = {
+                    exactPickerKey = null
+                    pendingForgetCandidate = null
+                    onClearComposing()
+                },
+                onCommitRawSymbol = onCommitRawSymbol,
+                voiceUiState = voiceUiState,
+                onMicTap = onMicTap,
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.75.dp)
+                    .background(palette.hairlineDivider)
+            )
+
+            // 3. Isolated Keyboard Body
+            when (panelMode) {
+                KeyboardPanelMode.EXPANDED_CANDIDATES -> {
+                    ExpandedCandidateGridHost(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight),
+                        candidateBarStateFlow = candidateBarStateFlow,
+                        isPrivateMode = isPrivateMode,
+                        triggerHaptic = triggerHaptic,
+                        onCandidateClick = { item ->
+                            panelMode = KeyboardPanelMode.ZHUYIN
+                            onCandidateClick(item)
+                        },
+                        onCandidateLongPress = { item ->
+                            if (!isPrivateMode) {
+                                pendingForgetCandidate = item.text
+                            }
+                        },
+                        onClose = {
+                            panelMode = KeyboardPanelMode.ZHUYIN
+                        },
+                    )
+                }
+                KeyboardPanelMode.NUMBER_PAD -> {
+                    NumberPadGrid(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        keyGap = 6.dp,
+                        insetFraction = insetFraction,
+                        enterActionLabel = enterActionLabel,
+                        triggerHaptic = triggerHaptic,
+                        onSymbol = onCommitRawSymbol,
+                        onBackspace = onBackspace,
+                        onEnter = onEnter,
+                        onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                        onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
+                    )
+                }
+                KeyboardPanelMode.PUNCTUATION_PAD -> {
+                    PunctuationPadGrid(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        keyGap = 6.dp,
+                        insetFraction = insetFraction,
+                        triggerHaptic = triggerHaptic,
+                        onSymbol = onCommitRawSymbol,
+                        onBackspace = onBackspace,
+                        onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                        onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
+                    )
+                }
+                KeyboardPanelMode.ENGLISH -> {
+                    EnglishKeyboardGrid(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight)
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        insetFraction = insetFraction,
+                        englishNumberRowEnabled = englishNumberRowEnabled,
+                        doubleSpacePeriodEnabled = doubleSpacePeriodEnabled,
+                        smartInputPanel = smartInputPanel,
+                        enterActionLabel = enterActionLabel,
+                        triggerHaptic = triggerHaptic,
+                        onSymbol = onCommitRawSymbol,
+                        onDoubleSpacePeriod = onEnglishDoubleSpacePeriod,
+                        onBackspace = onBackspace,
+                        onBackspaceSwipeClear = onBackspaceSwipeClear,
+                        onEnter = onEnter,
+                        onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                        onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
+                    )
+                }
+                KeyboardPanelMode.EMOJI -> {
+                    EmojiPadGrid(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        insetFraction = insetFraction,
+                        recentEmojis = recentEmojis,
+                        triggerHaptic = triggerHaptic,
+                        onSymbol = { sym ->
+                            onRecordEmojiUsed(sym)
+                            onCommitRawSymbol(sym)
+                        },
+                        onBackspace = onBackspace,
+                        onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
+                    )
+                }
+                KeyboardPanelMode.CLIPBOARD_HISTORY -> {
+                    ClipboardHistoryPanel(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        isPrivateMode = isPrivateMode,
+                        historyEnabled = historyEnabled,
+                        clipboardTextProvider = clipboardTextProvider,
+                        historyProvider = historyProvider,
+                        triggerHaptic = triggerHaptic,
+                        onPasteText = { text ->
+                            onPasteText(text)
+                            panelMode = KeyboardPanelMode.ZHUYIN
+                        },
+                        onCopyToClipboard = onCopyToClipboard,
+                        onClearClipboard = onClearClipboard,
+                        onClearHistory = onClearHistory,
+                        onClose = { panelMode = KeyboardPanelMode.ZHUYIN },
+                    )
+                }
+                KeyboardPanelMode.TEXT_EDIT -> {
+                    TextEditPadGrid(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(gridHeight)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        insetFraction = insetFraction,
+                        triggerHaptic = triggerActionHaptic,
+                        onEditAction = onTextEditAction,
+                        onBackspace = onBackspace,
+                        onClose = { panelMode = KeyboardPanelMode.ZHUYIN },
+                    )
+                }
+                KeyboardPanelMode.ZHUYIN -> {
+                    if (layout.is41Key) {
+                        Daqian41KeyboardHost(
+                            gridHeight = gridHeight,
+                            insetFraction = insetFraction,
+                            keyPreviewEnabled = keyPreviewEnabled,
+                            enterActionLabel = enterActionLabel,
+                            swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                            swipeTypingEnabled = swipeTypingEnabled,
+                            glideTrailEnabled = glideTrailEnabled,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
+                            touchCalibrator = touchCalibrator,
+                            isPrivateMode = isPrivateMode,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
+                            cursorDragging = cursorDragging,
+                            triggerHaptic = triggerHaptic,
+                            triggerActionHaptic = triggerActionHaptic,
+                            onExactSymbol = { symId ->
+                                pendingForgetCandidate = null
+                                onExactSymbol(symId)
+                            },
+                            onSpatial41Key = { symIds, logProbsMilli, count ->
+                                pendingForgetCandidate = null
+                                onSpatial41Key(symIds, logProbsMilli, count)
+                            },
+                            onPushTone = { toneId ->
+                                pendingForgetCandidate = null
+                                onPushTone(toneId)
+                            },
+                            onGlideTone = { toneId ->
+                                pendingForgetCandidate = null
+                                onGlideTone(toneId)
+                            },
+                            onBackspace = {
+                                pendingForgetCandidate = null
+                                onBackspace()
+                            },
+                            onBackspaceSwipeClear = {
+                                pendingForgetCandidate = null
+                                onBackspaceSwipeClear()
+                            },
+                            onCursorDragStateChange = { dragging ->
+                                if (dragging) triggerActionHaptic()
+                                cursorDragging = dragging
+                            },
+                            onCursorMove = { step ->
+                                triggerHaptic()
+                                onCursorMove(step)
+                            },
+                            onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
+                            onEnter = {
+                                pendingForgetCandidate = null
+                                onEnter()
+                            },
+                            onCommitRawSymbol = onCommitRawSymbol,
+                            onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
+                            onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
+                        )
+                    } else {
+                        NineGridKeyboardHost(
+                            layout = layout,
+                            gridHeight = gridHeight,
+                            insetFraction = insetFraction,
+                            enterActionLabel = enterActionLabel,
+                            swipeTypingEnabled = swipeTypingEnabled,
+                            rolloverController = rolloverController,
+                            palmTouchTracker = palmTouchTracker,
+                            touchCalibrator = touchCalibrator,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
+                            isPrivateMode = isPrivateMode,
+                            cursorDragging = cursorDragging,
+                            triggerHaptic = triggerHaptic,
+                            triggerActionHaptic = triggerActionHaptic,
+                            onFuzzyKey = { keyByte ->
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onFuzzyKey(keyByte)
+                            },
+                            onSpatialKey = { keyBytes, logProbsMilli, count ->
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onSpatialKey(keyBytes, logProbsMilli, count)
+                            },
+                            onLongPressKey = { spec ->
+                                exactPickerKey = spec
+                            },
+                            onLockHeadSyllable = { sid, endTok ->
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onLockHeadSyllable(sid, endTok)
+                            },
+                            onCycleTone = {
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onCycleTone()
+                            },
+                            onBackspace = {
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onBackspace()
+                            },
+                            onBackspaceSwipeClear = {
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onBackspaceSwipeClear()
+                            },
+                            onClearComposing = {
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onClearComposing()
+                            },
+                            onCursorDragStateChange = { dragging ->
+                                if (dragging) triggerActionHaptic()
+                                cursorDragging = dragging
+                            },
+                            onCursorMove = { step ->
+                                triggerHaptic()
+                                onCursorMove(step)
+                            },
+                            onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
+                            onEnter = {
+                                exactPickerKey = null
+                                pendingForgetCandidate = null
+                                onEnter()
+                            },
+                            onCommitRawSymbol = onCommitRawSymbol,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.boardBackground)
             .padding(bottom = bottomPadding),
     ) {
-        // 1 & 2. Isolated Top Header: Composing bar + Candidate/Toolbar/ExactPicker strip
-        TopHeaderHost(
-            layout = layout,
-            candidateBarStateFlow = candidateBarStateFlow,
-            keycapVisualStateFlow = keycapVisualStateFlow,
-            isPrivateMode = isPrivateMode,
-            panelMode = panelMode,
-            exactPickerKey = exactPickerKey,
-            pendingForgetCandidate = pendingForgetCandidate,
-            triggerHaptic = triggerHaptic,
-            onDismissExactPicker = { exactPickerKey = null },
-            onDismissForget = { pendingForgetCandidate = null },
-            onRequestForget = { word -> pendingForgetCandidate = word },
-            onPanelModeChange = { next ->
-                if (next == KeyboardPanelMode.EXPANDED_CANDIDATES) {
-                    onExpandCandidates()
-                }
-                panelMode = next
-            },
-            onExactSymbol = onExactSymbol,
-            onToggle41KeyMode = {
-                exactPickerKey = null
-                pendingForgetCandidate = null
-                panelMode = KeyboardPanelMode.ZHUYIN
-                onToggle41KeyMode()
-            },
-            onCandidateClick = { item ->
-                if (panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES) {
-                    panelMode = KeyboardPanelMode.ZHUYIN
-                }
-                onCandidateClick(item)
-            },
-            onExpandCandidates = onExpandCandidates,
-            onForgetCandidate = onForgetCandidate,
-            onSegmentTap = { seg ->
-                exactPickerKey = null
-                pendingForgetCandidate = null
-                onSegmentTap(seg)
-            },
-            onClearFocusSpan = onClearFocusSpan,
-            onClearComposing = {
-                exactPickerKey = null
-                pendingForgetCandidate = null
-                onClearComposing()
-            },
-            onCommitRawSymbol = onCommitRawSymbol,
-            voiceUiState = voiceUiState,
-            onMicTap = onMicTap,
-        )
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.75.dp)
-                .background(palette.hairlineDivider)
-        )
-
-        // 3. Isolated Keyboard Body
-        val gridHeight = keyboardHeightDp.coerceIn(
-            KeyboardHeightPreset.MIN_CUSTOM_DP, KeyboardHeightPreset.MAX_CUSTOM_DP
-        ).dp
-        val insetFraction = (hitboxInsetPercent.coerceIn(0, 20)) / 100f
-
-        when (panelMode) {
-            KeyboardPanelMode.EXPANDED_CANDIDATES -> {
-                ExpandedCandidateGridHost(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight),
-                    candidateBarStateFlow = candidateBarStateFlow,
-                    isPrivateMode = isPrivateMode,
-                    triggerHaptic = triggerHaptic,
-                    onCandidateClick = { item ->
-                        panelMode = KeyboardPanelMode.ZHUYIN
-                        onCandidateClick(item)
-                    },
-                    onCandidateLongPress = { item ->
-                        if (!isPrivateMode) {
-                            pendingForgetCandidate = item.text
-                        }
-                    },
-                    onClose = {
-                        panelMode = KeyboardPanelMode.ZHUYIN
-                    },
-                )
+        when (oneHandedMode) {
+            OneHandedMode.OFF -> {
+                keyboardCoreContent(Modifier.fillMaxWidth())
             }
-            KeyboardPanelMode.NUMBER_PAD -> {
-                NumberPadGrid(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    keyGap = 6.dp,
-                    insetFraction = insetFraction,
-                    triggerHaptic = triggerHaptic,
-                    onSymbol = onCommitRawSymbol,
-                    onBackspace = onBackspace,
-                    onEnter = onEnter,
-                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
-                    onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
-                )
-            }
-            KeyboardPanelMode.PUNCTUATION_PAD -> {
-                PunctuationPadGrid(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    keyGap = 6.dp,
-                    insetFraction = insetFraction,
-                    triggerHaptic = triggerHaptic,
-                    onSymbol = onCommitRawSymbol,
-                    onBackspace = onBackspace,
-                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
-                    onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
-                )
-            }
-            KeyboardPanelMode.ENGLISH -> {
-                EnglishKeyboardGrid(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight)
-                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                    insetFraction = insetFraction,
-                    triggerHaptic = triggerHaptic,
-                    onSymbol = onCommitRawSymbol,
-                    onBackspace = onBackspace,
-                    onBackspaceSwipeClear = onBackspaceSwipeClear,
-                    onEnter = onEnter,
-                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
-                    onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
-                )
-            }
-            KeyboardPanelMode.EMOJI -> {
-                EmojiPadGrid(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    insetFraction = insetFraction,
-                    triggerHaptic = triggerHaptic,
-                    onSymbol = onCommitRawSymbol,
-                    onBackspace = onBackspace,
-                    onSwitchToZhuyin = { panelMode = KeyboardPanelMode.ZHUYIN },
-                )
-            }
-            KeyboardPanelMode.CLIPBOARD_HISTORY -> {
-                ClipboardHistoryPanel(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(gridHeight)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    isPrivateMode = isPrivateMode,
-                    historyEnabled = historyEnabled,
-                    clipboardTextProvider = clipboardTextProvider,
-                    historyProvider = historyProvider,
-                    triggerHaptic = triggerHaptic,
-                    onPasteText = { text ->
-                        onPasteText(text)
-                        panelMode = KeyboardPanelMode.ZHUYIN
-                    },
-                    onCopyToClipboard = onCopyToClipboard,
-                    onClearClipboard = onClearClipboard,
-                    onClearHistory = onClearHistory,
-                    onClose = { panelMode = KeyboardPanelMode.ZHUYIN },
-                )
-            }
-            KeyboardPanelMode.ZHUYIN -> {
-                if (layout.is41Key) {
-                    Daqian41KeyboardHost(
-                        gridHeight = gridHeight,
-                        insetFraction = insetFraction,
-                        swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
-                        swipeTypingEnabled = swipeTypingEnabled,
-                        glideTrailEnabled = glideTrailEnabled,
-                        rolloverController = rolloverController,
-                        palmTouchTracker = palmTouchTracker,
-                        touchCalibrator = touchCalibrator,
-                        isPrivateMode = isPrivateMode,
-                        keycapVisualStateFlow = keycapVisualStateFlow,
-                        cursorDragging = cursorDragging,
-                        triggerHaptic = triggerHaptic,
-                        onExactSymbol = { symId ->
-                            pendingForgetCandidate = null
-                            onExactSymbol(symId)
-                        },
-                        onSpatial41Key = { symIds, logProbsMilli, count ->
-                            pendingForgetCandidate = null
-                            onSpatial41Key(symIds, logProbsMilli, count)
-                        },
-                        onPushTone = { toneId ->
-                            pendingForgetCandidate = null
-                            onPushTone(toneId)
-                        },
-                        onGlideTone = { toneId ->
-                            pendingForgetCandidate = null
-                            onGlideTone(toneId)
-                        },
-                        onBackspace = {
-                            pendingForgetCandidate = null
-                            onBackspace()
-                        },
-                        onBackspaceSwipeClear = {
-                            pendingForgetCandidate = null
-                            onBackspaceSwipeClear()
-                        },
-                        onCursorDragStateChange = { dragging ->
-                            if (dragging) triggerHaptic()
-                            cursorDragging = dragging
-                        },
-                        onCursorMove = { step ->
-                            triggerHaptic()
-                            onCursorMove(step)
-                        },
-                        onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
-                        onEnter = {
-                            pendingForgetCandidate = null
-                            onEnter()
-                        },
-                        onCommitRawSymbol = onCommitRawSymbol,
-                        onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
-                        onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
+            OneHandedMode.LEFT -> {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    keyboardCoreContent(Modifier.weight(0.84f))
+                    OneHandedSideGutter(
+                        modifier = Modifier.weight(0.16f),
+                        isLeftAligned = true,
+                        triggerHaptic = triggerActionHaptic,
+                        onFlipSide = onFlipOneHandedMode,
+                        onExpandFull = onToggleOneHandedMode,
                     )
-                } else {
-                    NineGridKeyboardHost(
-                        layout = layout,
-                        gridHeight = gridHeight,
-                        insetFraction = insetFraction,
-                        swipeTypingEnabled = swipeTypingEnabled,
-                        rolloverController = rolloverController,
-                        palmTouchTracker = palmTouchTracker,
-                        touchCalibrator = touchCalibrator,
-                        keycapVisualStateFlow = keycapVisualStateFlow,
-                        isPrivateMode = isPrivateMode,
-                        cursorDragging = cursorDragging,
-                        triggerHaptic = triggerHaptic,
-                        onFuzzyKey = { keyByte ->
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onFuzzyKey(keyByte)
-                        },
-                        onSpatialKey = { keyBytes, logProbsMilli, count ->
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onSpatialKey(keyBytes, logProbsMilli, count)
-                        },
-                        onLongPressKey = { spec ->
-                            exactPickerKey = spec
-                        },
-                        onLockHeadSyllable = { sid, endTok ->
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onLockHeadSyllable(sid, endTok)
-                        },
-                        onCycleTone = {
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onCycleTone()
-                        },
-                        onBackspace = {
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onBackspace()
-                        },
-                        onBackspaceSwipeClear = {
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onBackspaceSwipeClear()
-                        },
-                        onClearComposing = {
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onClearComposing()
-                        },
-                        onCursorDragStateChange = { dragging ->
-                            if (dragging) triggerHaptic()
-                            cursorDragging = dragging
-                        },
-                        onCursorMove = { step ->
-                            triggerHaptic()
-                            onCursorMove(step)
-                        },
-                        onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
-                        onEnter = {
-                            exactPickerKey = null
-                            pendingForgetCandidate = null
-                            onEnter()
-                        },
-                        onCommitRawSymbol = onCommitRawSymbol,
+                }
+            }
+            OneHandedMode.RIGHT -> {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    OneHandedSideGutter(
+                        modifier = Modifier.weight(0.16f),
+                        isLeftAligned = false,
+                        triggerHaptic = triggerActionHaptic,
+                        onFlipSide = onFlipOneHandedMode,
+                        onExpandFull = onToggleOneHandedMode,
                     )
+                    keyboardCoreContent(Modifier.weight(0.84f))
                 }
             }
         }
@@ -566,6 +722,13 @@ private fun TopHeaderHost(
     layout: KeyboardLayout,
     candidateBarStateFlow: StateFlow<CandidateBarState>,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    nextWordPredictionsFlow: StateFlow<List<String>>,
+    nextWordPredictionEnabled: Boolean,
+    clipboardSuggestion: ClipboardSuggestion?,
+    inlineShortcut: TextShortcut?,
+    shortcutsSnapshot: List<TextShortcut>,
+    simplifiedOutputEnabled: Boolean,
+    oneHandedMode: OneHandedMode,
     isPrivateMode: Boolean,
     panelMode: KeyboardPanelMode,
     exactPickerKey: KeySpec?,
@@ -577,6 +740,13 @@ private fun TopHeaderHost(
     onPanelModeChange: (KeyboardPanelMode) -> Unit,
     onExactSymbol: (Int) -> Unit,
     onToggle41KeyMode: () -> Unit,
+    onToggleSimplifiedOutput: () -> Unit,
+    onToggleOneHandedMode: () -> Unit,
+    onNextWordClick: (String) -> Unit,
+    onApplyClipboardSuggestion: (ClipboardSuggestion) -> Unit,
+    onDismissClipboardSuggestion: (ClipboardSuggestion) -> Unit,
+    onApplyZhuyinShortcut: (TextShortcut) -> Unit,
+    onApplyInlineShortcut: (TextShortcut) -> Unit,
     onCandidateClick: (CandidateItem) -> Unit,
     onExpandCandidates: () -> Unit,
     onForgetCandidate: (String) -> Unit,
@@ -589,6 +759,15 @@ private fun TopHeaderHost(
 ) {
     val palette = LocalKeyboardPalette.current
     val barState by candidateBarStateFlow.collectAsState()
+    val nextWords by nextWordPredictionsFlow.collectAsState()
+    val matchedZhuyinShortcuts = remember(barState.candidates, shortcutsSnapshot) {
+        if (barState.candidates.isEmpty() || shortcutsSnapshot.isEmpty()) {
+            emptyList()
+        } else {
+            val topTexts = barState.candidates.take(6).map { it.text }.toSet()
+            shortcutsSnapshot.filter { it.trigger in topTexts }.take(2)
+        }
+    }
 
     // 1. Permanently mounted single-line composing bar (zero subtree teardown/recreation
     // on every word commit; renders voice status or blank inside the same reserved height when idle).
@@ -617,7 +796,7 @@ private fun TopHeaderHost(
             .background(if (barState.isComposing) palette.hairlineDivider else palette.stripBackground)
     )
 
-    // 2. Top strip: Forget confirm / Exact picker / Candidate + toolbar + quick-punct strip
+    // 2. Top strip: Forget confirm / Exact picker / Candidate + NextWord + Shortcuts + Toolbar strip
     when {
         pendingForgetCandidate != null -> {
             ForgetConfirmStrip(
@@ -648,13 +827,36 @@ private fun TopHeaderHost(
         else -> {
             CandidateStrip(
                 candidates = barState.candidates,
+                nextWords = if (nextWordPredictionEnabled && !isPrivateMode) nextWords else emptyList(),
+                matchedZhuyinShortcuts = matchedZhuyinShortcuts,
+                inlineShortcut = inlineShortcut,
+                clipboardSuggestion = clipboardSuggestion,
                 is41KeyMode = layout.is41Key,
+                simplifiedOutputEnabled = simplifiedOutputEnabled,
+                oneHandedMode = oneHandedMode,
                 isFocusEditing = barState.isFocusEditing,
                 isExpanded = panelMode == KeyboardPanelMode.EXPANDED_CANDIDATES,
                 panelMode = panelMode,
                 triggerHaptic = triggerHaptic,
                 onCandidateClick = onCandidateClick,
                 onExpandCandidates = onExpandCandidates,
+                onNextWordClick = { word ->
+                    triggerHaptic()
+                    onNextWordClick(word)
+                },
+                onApplyZhuyinShortcut = { sc ->
+                    triggerHaptic()
+                    onApplyZhuyinShortcut(sc)
+                },
+                onApplyInlineShortcut = { sc ->
+                    triggerHaptic()
+                    onApplyInlineShortcut(sc)
+                },
+                onApplyClipboardSuggestion = { sug ->
+                    triggerHaptic()
+                    onApplyClipboardSuggestion(sug)
+                },
+                onDismissClipboardSuggestion = onDismissClipboardSuggestion,
                 onCandidateLongPress = { item ->
                     if (!isPrivateMode) {
                         onRequestForget(item.text)
@@ -667,6 +869,14 @@ private fun TopHeaderHost(
                 onToggle41KeyMode = {
                     triggerHaptic()
                     onToggle41KeyMode()
+                },
+                onToggleSimplifiedOutput = {
+                    triggerHaptic()
+                    onToggleSimplifiedOutput()
+                },
+                onToggleOneHandedMode = {
+                    triggerHaptic()
+                    onToggleOneHandedMode()
                 },
                 onToggleExpand = {
                     triggerHaptic()
@@ -774,6 +984,7 @@ private fun NineGridKeyboardHost(
     layout: KeyboardLayout,
     gridHeight: Dp,
     insetFraction: Float,
+    enterActionLabel: String = "↵",
     swipeTypingEnabled: Boolean = true,
     rolloverController: MultiTouchRolloverController,
     palmTouchTracker: PalmTouchTracker?,
@@ -782,6 +993,7 @@ private fun NineGridKeyboardHost(
     isPrivateMode: Boolean,
     cursorDragging: Boolean,
     triggerHaptic: () -> Unit,
+    triggerActionHaptic: () -> Unit = triggerHaptic,
     onFuzzyKey: (Char) -> Unit,
     onSpatialKey: (IntArray, IntArray, Int) -> Unit,
     onLongPressKey: (KeySpec) -> Unit,
@@ -1223,17 +1435,23 @@ private fun NineGridKeyboardHost(
                     }
                 }
 
+                val idleEnter = enterActionLabel
                 ActionKeyCap(
                     modifier = Modifier
                         .weight(RIGHT_ACTION_COLUMN_WEIGHT)
                         .fillMaxHeight(),
-                    label = if (visual.hasTokens) "送出" else "↵",
-                    fontSizeSp = if (visual.hasTokens) 16f else 20f,
+                    label = if (visual.hasTokens) "送出" else idleEnter,
+                    fontSizeSp = when {
+                        visual.hasTokens -> 15f
+                        idleEnter.length >= 3 -> 13f
+                        idleEnter.length == 2 -> 15f
+                        else -> 20f
+                    },
                     backgroundColor = palette.keyPrimaryAccent,
                     textColor = palette.keyPrimaryOnAccent,
                     insetFraction = insetFraction,
                     disabled = cursorDragging,
-                    onTouchDownHaptic = triggerHaptic,
+                    onTouchDownHaptic = triggerActionHaptic,
                     onTap = onEnter,
                 )
             }
@@ -1344,10 +1562,20 @@ private fun LingxiHeadSyllableSidebar(
  * - 4 phonetic rows (Row 1: 11 keys with downward-guarded tone keys ˇ ˋ ˊ ˙, Row 2–4: 10 keys + ⌫)
  * - Row 5 action bar (123 / 符 / ， / wide 空白 with cursor drag / 。 / ↵)
  */
+private data class KeyPreviewBubble(
+    val keyId: String,
+    val label: String,
+    val centerX: Float,
+    val topY: Float,
+    val widthPx: Float,
+)
+
 @Composable
 private fun Daqian41KeyboardHost(
     gridHeight: Dp,
     insetFraction: Float,
+    keyPreviewEnabled: Boolean = true,
+    enterActionLabel: String = "↵",
     swipeEnglishDigitsEnabled: Boolean,
     swipeTypingEnabled: Boolean = true,
     glideTrailEnabled: Boolean = true,
@@ -1358,6 +1586,7 @@ private fun Daqian41KeyboardHost(
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     cursorDragging: Boolean,
     triggerHaptic: () -> Unit,
+    triggerActionHaptic: () -> Unit = triggerHaptic,
     onExactSymbol: (Int) -> Unit,
     onSpatial41Key: (IntArray, IntArray, Int) -> Unit,
     onPushTone: (Int) -> Unit,
@@ -1382,6 +1611,7 @@ private fun Daqian41KeyboardHost(
     val curGlideTone by rememberUpdatedState(onGlideTone)
     val curRaw by rememberUpdatedState(onCommitRawSymbol)
     val curGlideTrailEnabled by rememberUpdatedState(glideTrailEnabled)
+    val curKeyPreviewEnabled by rememberUpdatedState(keyPreviewEnabled)
 
     // Single shared stable dispatcher for all 41 keys — ZERO per-key lambda allocations per keystroke!
     val dispatchPhoneticTap: (Int, Int, Int, Float, Float, Float, Float) -> Unit =
@@ -1415,12 +1645,34 @@ private fun Daqian41KeyboardHost(
 
     val hGap = 3.dp
     val vGap = 5.dp
-    // Live key bounds for glide typing; filled during layout only.
+    // Live key bounds for glide typing & draw-phase key preview popup; filled during layout only.
     val glideRegistry = remember { GlideGeometryRegistry() }
-    // Optional glide trail (41-key only). Read ONLY inside Canvas draw scope so gliding
-    // never recomposes the 41 keycaps. Points are dropped on release; never stored or uploaded.
+    // Optional glide trail & key preview bubble (41-key only). Read ONLY inside Canvas draw scope
+    // so gliding / pressing draws at 120Hz with ZERO keycap recompositions!
     val glideTrailPointsState = remember { mutableStateOf<List<Offset>>(emptyList()) }
     val glideHostOriginState = remember { mutableStateOf(Offset.Zero) }
+    val previewBubbleState = remember { mutableStateOf<KeyPreviewBubble?>(null) }
+    val onKeyPreviewChange: (String, String, Boolean) -> Unit = remember(glideRegistry) {
+        { keyId, label, pressed ->
+            if (!pressed || !curKeyPreviewEnabled) {
+                if (previewBubbleState.value?.keyId == keyId || !curKeyPreviewEnabled) {
+                    previewBubbleState.value = null
+                }
+            } else {
+                val cell = glideRegistry.cell(keyId)
+                if (cell != null) {
+                    val origin = glideHostOriginState.value
+                    previewBubbleState.value = KeyPreviewBubble(
+                        keyId = keyId,
+                        label = label,
+                        centerX = (cell.left + cell.right) * 0.5f - origin.x,
+                        topY = cell.top - origin.y,
+                        widthPx = cell.width,
+                    )
+                }
+            }
+        }
+    }
     val onGlideTrailPoint: (Float, Float, Boolean) -> Unit = remember {
         { rootX, rootY, active ->
             if (!active) {
@@ -1514,6 +1766,8 @@ private fun Daqian41KeyboardHost(
                             glideRegistry = glideRegistry,
                             onGlideSequence = dispatchGlideSequence41,
                             onGlideTrailPoint = onGlideTrailPoint,
+                            keyPreviewEnabled = keyPreviewEnabled,
+                            onKeyPreviewChange = onKeyPreviewChange,
                         )
                     }
                     is Daqian41Key.Tone -> {
@@ -1547,6 +1801,8 @@ private fun Daqian41KeyboardHost(
                             glideRegistry = glideRegistry,
                             onGlideSequence = dispatchGlideSequence41,
                             onGlideTrailPoint = onGlideTrailPoint,
+                            keyPreviewEnabled = keyPreviewEnabled,
+                            onKeyPreviewChange = onKeyPreviewChange,
                         )
                     }
                 }
@@ -1591,6 +1847,8 @@ private fun Daqian41KeyboardHost(
                     glideRegistry = glideRegistry,
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
+                    keyPreviewEnabled = keyPreviewEnabled,
+                    onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
         }
@@ -1633,6 +1891,8 @@ private fun Daqian41KeyboardHost(
                     glideRegistry = glideRegistry,
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
+                    keyPreviewEnabled = keyPreviewEnabled,
+                    onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
         }
@@ -1675,6 +1935,8 @@ private fun Daqian41KeyboardHost(
                     glideRegistry = glideRegistry,
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
+                    keyPreviewEnabled = keyPreviewEnabled,
+                    onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
             BackspaceActionKeyCap(
@@ -1764,17 +2026,23 @@ private fun Daqian41KeyboardHost(
                 onTouchDownHaptic = triggerHaptic,
                 onTap = { onCommitRawSymbol("。") },
             )
+            val idleEnter = enterActionLabel
             ActionKeyCap(
                 modifier = Modifier
                     .weight(1.65f)
                     .fillMaxHeight(),
-                label = if (visual.hasTokens) "送出" else "↵",
-                fontSizeSp = if (visual.hasTokens) 14f else 18f,
+                label = if (visual.hasTokens) "送出" else idleEnter,
+                fontSizeSp = when {
+                    visual.hasTokens -> 14f
+                    idleEnter.length >= 3 -> 12.5f
+                    idleEnter.length == 2 -> 14f
+                    else -> 18f
+                },
                 backgroundColor = palette.keyPrimaryAccent,
                 textColor = palette.keyPrimaryOnAccent,
                 insetFraction = insetFraction,
                 disabled = cursorDragging,
-                onTouchDownHaptic = triggerHaptic,
+                onTouchDownHaptic = triggerActionHaptic,
                 onTap = onEnter,
             )
         }
@@ -1793,6 +2061,38 @@ private fun Daqian41KeyboardHost(
                         trailPath.lineTo(pts[i].x, pts[i].y)
                     }
                     drawPath(path = trailPath, color = trailColor, style = Stroke(width = 10f))
+                }
+            }
+        }
+        // Phase 4: Draw-phase 41-key popup preview bubble (ZERO recomposition on key press/release!)
+        if (keyPreviewEnabled) {
+            val bubbleBg = palette.keyPrimaryAccent
+            val bubbleTextArgb = palette.keyPrimaryOnAccent.toArgb()
+            val textPaint = remember(bubbleTextArgb) {
+                android.graphics.Paint().apply {
+                    isAntiAlias = true
+                    color = bubbleTextArgb
+                    textAlign = android.graphics.Paint.Align.CENTER
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                }
+            }
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val b = previewBubbleState.value ?: return@Canvas
+                val bubbleW = (b.widthPx * 1.45f).coerceAtLeast(44.dp.toPx())
+                val bubbleH = 50.dp.toPx()
+                val left = (b.centerX - bubbleW * 0.5f).coerceIn(2.dp.toPx(), (size.width - bubbleW - 2.dp.toPx()).coerceAtLeast(2f))
+                val top = (b.topY - bubbleH - 4.dp.toPx()).coerceAtLeast(2.dp.toPx())
+                drawRoundRect(
+                    color = bubbleBg,
+                    topLeft = Offset(left, top),
+                    size = Size(bubbleW, bubbleH),
+                    cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
+                )
+                textPaint.textSize = 24.sp.toPx()
+                val fm = textPaint.fontMetrics
+                val textY = top + bubbleH * 0.5f - (fm.ascent + fm.descent) * 0.5f
+                drawIntoCanvas { canvas ->
+                    canvas.nativeCanvas.drawText(b.label, left + bubbleW * 0.5f, textY, textPaint)
                 }
             }
         }
@@ -1825,6 +2125,8 @@ private fun Daqian41KeyCap(
     glideRegistry: GlideGeometryRegistry? = null,
     onGlideSequence: ((List<String>) -> Unit)? = null,
     onGlideTrailPoint: ((Float, Float, Boolean) -> Unit)? = null,
+    keyPreviewEnabled: Boolean = false,
+    onKeyPreviewChange: ((String, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
     val isToneKey = toneId > 0
@@ -1854,12 +2156,17 @@ private fun Daqian41KeyCap(
     val onSwipeUp = remember(swipeUpText, onRawSymbol) {
         swipeUpText?.let { text -> { onRawSymbol(text) } }
     }
-    val onPressedChange = remember { { p: Boolean -> pressedState.value = p } }
+    val onPressedChange = remember(keyId, label, onKeyPreviewChange) {
+        { p: Boolean ->
+            pressedState.value = p
+            onKeyPreviewChange?.invoke(keyId, label, p)
+        }
+    }
 
     Box(
         modifier = modifier
             .onGloballyPositioned { coords ->
-                if (glideEnabled && glideRegistry != null) {
+                if ((glideEnabled || keyPreviewEnabled) && glideRegistry != null) {
                     val origin = coords.positionInRoot()
                     glideRegistry.register(
                         keyId, origin.x, origin.y,
@@ -2189,16 +2496,29 @@ private fun MicToolbarButton(
 @Composable
 private fun CandidateStrip(
     candidates: List<CandidateItem>,
+    nextWords: List<String>,
+    matchedZhuyinShortcuts: List<TextShortcut>,
+    inlineShortcut: TextShortcut?,
+    clipboardSuggestion: ClipboardSuggestion?,
     is41KeyMode: Boolean,
+    simplifiedOutputEnabled: Boolean,
+    oneHandedMode: OneHandedMode,
     isFocusEditing: Boolean,
     isExpanded: Boolean,
     panelMode: KeyboardPanelMode,
     triggerHaptic: () -> Unit,
     onCandidateClick: (CandidateItem) -> Unit,
     onExpandCandidates: () -> Unit,
+    onNextWordClick: (String) -> Unit,
+    onApplyZhuyinShortcut: (TextShortcut) -> Unit,
+    onApplyInlineShortcut: (TextShortcut) -> Unit,
+    onApplyClipboardSuggestion: (ClipboardSuggestion) -> Unit,
+    onDismissClipboardSuggestion: (ClipboardSuggestion) -> Unit,
     onCandidateLongPress: (CandidateItem) -> Unit,
     onPunctuation: (String) -> Unit,
     onToggle41KeyMode: () -> Unit,
+    onToggleSimplifiedOutput: () -> Unit,
+    onToggleOneHandedMode: () -> Unit,
     onToggleExpand: () -> Unit,
     onToggleNumberPad: () -> Unit,
     onTogglePunctPad: () -> Unit,
@@ -2211,6 +2531,8 @@ private fun CandidateStrip(
     val palette = LocalKeyboardPalette.current
     val quickPuncts = remember { listOf("，", "。", "？", "！", "、", "：", "；", "…") }
     val listState = rememberLazyListState()
+    val toolbarScrollState = rememberScrollState()
+    var nextWordsDismissed by remember(nextWords) { mutableStateOf(false) }
     val firstCandText = candidates.firstOrNull()?.text
 
     // Snap candidate strip back to index 0 when a new keystroke updates top candidate
@@ -2259,79 +2581,51 @@ private fun CandidateStrip(
             )
             Spacer(modifier = Modifier.weight(1f))
             MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
-        } else if (candidates.isEmpty()) {
-            // Idle toolbar: one-tap 九宮格 ⇄ 41 鍵 toggle + 123 + 符 + quick punctuation
+        } else if (candidates.isEmpty() && inlineShortcut != null) {
+            // Phase 4: Inline text-shortcut replacement pill (e.g. typing `@@` -> email)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.keyPrimaryAccent.copy(alpha = 0.16f))
+                        .border(1.dp, palette.keyPrimaryAccent, RoundedCornerShape(16.dp))
+                        .clickable { onApplyInlineShortcut(inlineShortcut) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "⚡ ${inlineShortcut.expansion}",
+                        color = palette.keyPrimaryAccent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else if (candidates.isEmpty() && nextWords.isNotEmpty() && !nextWordsDismissed) {
+            // Phase 4: Post-commit Next-Word Prediction strip (personal bigram + Taiwan conversational table)
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .clickable(onClick = onToggle41KeyMode)
-                    .padding(horizontal = 10.dp),
+                    .clickable { nextWordsDismissed = true }
+                    .padding(horizontal = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (is41KeyMode) "九宮格" else "41鍵",
-                    color = palette.keyPrimaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = "☰",
+                    color = palette.textSecondary,
+                    fontSize = 14.sp,
                     maxLines = 1,
                 )
             }
-            Box(
-                modifier = Modifier
-                    .width(0.75.dp)
-                    .height(20.dp)
-                    .background(palette.hairlineDivider)
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .clickable(onClick = onToggleNumberPad)
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (panelMode == KeyboardPanelMode.NUMBER_PAD) "注音" else "123",
-                    color = if (panelMode == KeyboardPanelMode.NUMBER_PAD) palette.keyPrimaryAccent else palette.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .width(0.75.dp)
-                    .height(20.dp)
-                    .background(palette.hairlineDivider)
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .clickable(onClick = onTogglePunctPad)
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) "注音" else "符",
-                    color = if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) palette.keyPrimaryAccent else palette.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            ToolbarTextButton(
-                label = if (panelMode == KeyboardPanelMode.ENGLISH) "注音" else "EN",
-                active = panelMode == KeyboardPanelMode.ENGLISH,
-                onClick = { onTogglePanel(KeyboardPanelMode.ENGLISH) },
-            )
-            ToolbarTextButton(
-                label = "☺",
-                active = panelMode == KeyboardPanelMode.EMOJI,
-                onClick = { onTogglePanel(KeyboardPanelMode.EMOJI) },
-            )
-            ToolbarTextButton(
-                label = "剪貼",
-                active = panelMode == KeyboardPanelMode.CLIPBOARD_HISTORY,
-                onClick = { onTogglePanel(KeyboardPanelMode.CLIPBOARD_HISTORY) },
-            )
-            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
             Box(
                 modifier = Modifier
                     .width(0.75.dp)
@@ -2345,7 +2639,7 @@ private fun CandidateStrip(
                 contentPadding = PaddingValues(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                itemsIndexed(quickPuncts) { idx, punct ->
+                itemsIndexed(nextWords) { idx, word ->
                     if (idx > 0) {
                         Box(
                             modifier = Modifier
@@ -2357,8 +2651,129 @@ private fun CandidateStrip(
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .clickable { onPunctuation(punct) }
+                            .clickable { onNextWordClick(word) }
                             .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = word,
+                            color = if (idx == 0) palette.keyPrimaryAccent else palette.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
+        } else if (candidates.isEmpty()) {
+            // Idle toolbar: optional smart clipboard OTP pill + scrollable flagship toolbar + quick punct
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .horizontalScroll(toolbarScrollState),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (clipboardSuggestion != null) {
+                    Row(
+                        modifier = Modifier
+                            .padding(start = 6.dp, end = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.keyPrimaryAccent.copy(alpha = 0.15f))
+                            .border(1.dp, palette.keyPrimaryAccent, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = clipboardSuggestion.badgeLabel,
+                            color = palette.keyPrimaryAccent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.clickable {
+                                onApplyClipboardSuggestion(clipboardSuggestion)
+                            },
+                        )
+                        Text(
+                            text = "✕",
+                            color = palette.textSecondary,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .clickable { onDismissClipboardSuggestion(clipboardSuggestion) }
+                                .padding(horizontal = 2.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .clickable(onClick = onToggle41KeyMode)
+                        .padding(horizontal = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (is41KeyMode) "九宮格" else "41鍵",
+                        color = palette.keyPrimaryAccent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                ToolbarTextButton(
+                    label = if (panelMode == KeyboardPanelMode.NUMBER_PAD) "注音" else "123",
+                    active = panelMode == KeyboardPanelMode.NUMBER_PAD,
+                    onClick = onToggleNumberPad,
+                )
+                ToolbarTextButton(
+                    label = if (panelMode == KeyboardPanelMode.PUNCTUATION_PAD) "注音" else "符",
+                    active = panelMode == KeyboardPanelMode.PUNCTUATION_PAD,
+                    onClick = onTogglePunctPad,
+                )
+                ToolbarTextButton(
+                    label = if (panelMode == KeyboardPanelMode.ENGLISH) "注音" else "EN",
+                    active = panelMode == KeyboardPanelMode.ENGLISH,
+                    onClick = { onTogglePanel(KeyboardPanelMode.ENGLISH) },
+                )
+                ToolbarTextButton(
+                    label = "☺",
+                    active = panelMode == KeyboardPanelMode.EMOJI,
+                    onClick = { onTogglePanel(KeyboardPanelMode.EMOJI) },
+                )
+                ToolbarTextButton(
+                    label = "編輯",
+                    active = panelMode == KeyboardPanelMode.TEXT_EDIT,
+                    onClick = { onTogglePanel(KeyboardPanelMode.TEXT_EDIT) },
+                )
+                ToolbarTextButton(
+                    label = "剪貼",
+                    active = panelMode == KeyboardPanelMode.CLIPBOARD_HISTORY,
+                    onClick = { onTogglePanel(KeyboardPanelMode.CLIPBOARD_HISTORY) },
+                )
+                ToolbarTextButton(
+                    label = if (simplifiedOutputEnabled) "簡" else "繁",
+                    active = simplifiedOutputEnabled,
+                    onClick = onToggleSimplifiedOutput,
+                )
+                ToolbarTextButton(
+                    label = "單手",
+                    active = oneHandedMode != OneHandedMode.OFF,
+                    onClick = onToggleOneHandedMode,
+                )
+                MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
+                quickPuncts.forEach { punct ->
+                    Box(
+                        modifier = Modifier
+                            .width(0.75.dp)
+                            .height(20.dp)
+                            .background(palette.hairlineDivider)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clickable { onPunctuation(punct) }
+                            .padding(horizontal = 11.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -2401,6 +2816,32 @@ private fun CandidateStrip(
                 contentPadding = PaddingValues(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Phase 4: Local text-shortcut expansions matching current top candidates (e.g. 載具 -> /AB12345)
+                if (matchedZhuyinShortcuts.isNotEmpty()) {
+                    itemsIndexed(
+                        items = matchedZhuyinShortcuts,
+                        key = { idx, _ -> "sc_$idx" },
+                    ) { _, sc ->
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.keyPrimaryAccent.copy(alpha = 0.14f))
+                                .border(1.dp, palette.keyPrimaryAccent, RoundedCornerShape(12.dp))
+                                .clickable { onApplyZhuyinShortcut(sc) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "⚡ ${sc.expansion}",
+                                color = palette.keyPrimaryAccent,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 // Slot-stable keys reuse existing CandidateChipCell nodes & pointerInput coroutines
                 // across keystrokes instead of tearing down and recreating every visible cell.
                 itemsIndexed(
@@ -2710,6 +3151,7 @@ private fun NumberPadGrid(
     modifier: Modifier,
     keyGap: Dp,
     insetFraction: Float,
+    enterActionLabel: String = "↵",
     triggerHaptic: () -> Unit,
     onSymbol: (String) -> Unit,
     onBackspace: () -> Unit,
@@ -2849,8 +3291,12 @@ private fun NumberPadGrid(
                 modifier = Modifier
                     .weight(RIGHT_ACTION_COLUMN_WEIGHT)
                     .fillMaxHeight(),
-                label = "↵",
-                fontSizeSp = 20f,
+                label = enterActionLabel,
+                fontSizeSp = when {
+                    enterActionLabel.length >= 3 -> 13f
+                    enterActionLabel.length == 2 -> 15f
+                    else -> 20f
+                },
                 backgroundColor = palette.keyPrimaryAccent,
                 textColor = palette.keyPrimaryOnAccent,
                 insetFraction = insetFraction,
@@ -2875,9 +3321,9 @@ private fun PunctuationPadGrid(
     val palette = LocalKeyboardPalette.current
     val rows = remember {
         listOf(
-            listOf("，", "。", "？", "！"),
-            listOf("、", "：", "；", "…"),
-            listOf("「", "」", "（", "）"),
+            listOf("，", "。", "？", "！", "～"),
+            listOf("、", "：", "；", "…", "·"),
+            listOf("「」", "（）", "『』", "\"\"", "【】"),
         )
     }
 
@@ -2898,7 +3344,7 @@ private fun PunctuationPadGrid(
                             .weight(1f)
                             .fillMaxHeight(),
                         label = s,
-                        fontSizeSp = 19f,
+                        fontSizeSp = if (s.length >= 2) 15f else 19f,
                         backgroundColor = palette.keySurface,
                         textColor = palette.textPrimary,
                         insetFraction = insetFraction,
@@ -3921,8 +4367,13 @@ private fun Modifier.antiSlipInsetGesture(
 private fun EnglishKeyboardGrid(
     modifier: Modifier,
     insetFraction: Float,
+    englishNumberRowEnabled: Boolean = true,
+    doubleSpacePeriodEnabled: Boolean = true,
+    smartInputPanel: SafeInputConnection.SmartInputPanel = SafeInputConnection.SmartInputPanel.ZHUYIN,
+    enterActionLabel: String = "↵",
     triggerHaptic: () -> Unit,
     onSymbol: (String) -> Unit,
+    onDoubleSpacePeriod: () -> Unit = {},
     onBackspace: () -> Unit,
     onBackspaceSwipeClear: () -> Unit,
     onEnter: () -> Unit,
@@ -3932,13 +4383,43 @@ private fun EnglishKeyboardGrid(
     val palette = LocalKeyboardPalette.current
     var shiftState by remember { mutableIntStateOf(0) } // 0 off, 1 one-shot, 2 caps lock
     var lastShiftTapMs by remember { mutableStateOf(0L) }
+    var lastSpaceTapMs by remember { mutableStateOf(0L) }
+    var lastTypedWordChar by remember { mutableStateOf(false) }
+    val digitsRow = remember { listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0") }
     val rows = remember { listOf("qwertyuiop", "asdfghjkl", "zxcvbnm") }
     val gap = 4.dp
 
     fun letterKey(ch: Char): String =
         if (shiftState > 0) ch.uppercaseChar().toString() else ch.toString()
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (englishNumberRowEnabled) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.78f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                digitsRow.forEach { d ->
+                    ActionKeyCap(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        label = d,
+                        fontSizeSp = 14.5f,
+                        backgroundColor = palette.keyActionSurface,
+                        textColor = palette.textPrimary,
+                        insetFraction = insetFraction,
+                        onTouchDownHaptic = triggerHaptic,
+                        onTap = {
+                            lastTypedWordChar = true
+                            lastSpaceTapMs = 0L
+                            onSymbol(d)
+                        },
+                    )
+                }
+            }
+        }
         rows.forEachIndexed { rowIdx, letters ->
             Row(
                 modifier = Modifier
@@ -3970,7 +4451,8 @@ private fun EnglishKeyboardGrid(
                     )
                 }
                 if (rowIdx == 1) Spacer(modifier = Modifier.weight(0.5f))
-                letters.forEach { ch ->
+                letters.forEachIndexed { colIdx, ch ->
+                    val longPressDigit = if (rowIdx == 0 && colIdx < digitsRow.size) digitsRow[colIdx] else null
                     ActionKeyCap(
                         modifier = Modifier
                             .weight(1f)
@@ -3982,8 +4464,18 @@ private fun EnglishKeyboardGrid(
                         insetFraction = insetFraction,
                         onTouchDownHaptic = triggerHaptic,
                         onTap = {
+                            lastTypedWordChar = true
+                            lastSpaceTapMs = 0L
                             onSymbol(letterKey(ch))
                             if (shiftState == 1) shiftState = 0
+                        },
+                        onLongPress = longPressDigit?.let { digit ->
+                            {
+                                triggerHaptic()
+                                lastTypedWordChar = true
+                                lastSpaceTapMs = 0L
+                                onSymbol(digit)
+                            }
                         },
                     )
                 }
@@ -3996,11 +4488,28 @@ private fun EnglishKeyboardGrid(
                         insetFraction = insetFraction,
                         disabled = false,
                         onTouchDownHaptic = triggerHaptic,
-                        onTap = onBackspace,
-                        onSwipeLeft = onBackspaceSwipeClear,
+                        onTap = {
+                            lastSpaceTapMs = 0L
+                            onBackspace()
+                        },
+                        onSwipeLeft = {
+                            lastSpaceTapMs = 0L
+                            onBackspaceSwipeClear()
+                        },
                     )
                 }
             }
+        }
+        val leftPunct = when (smartInputPanel) {
+            SafeInputConnection.SmartInputPanel.ENGLISH_EMAIL -> "@"
+            SafeInputConnection.SmartInputPanel.ENGLISH_URI -> "/"
+            else -> ","
+        }
+        val rightPunct = when (smartInputPanel) {
+            SafeInputConnection.SmartInputPanel.ENGLISH_EMAIL,
+            SafeInputConnection.SmartInputPanel.ENGLISH_URI,
+            -> ".com"
+            else -> "."
         }
         Row(
             modifier = Modifier
@@ -4010,7 +4519,7 @@ private fun EnglishKeyboardGrid(
         ) {
             ActionKeyCap(
                 modifier = Modifier
-                    .weight(1.6f)
+                    .weight(1.5f)
                     .fillMaxHeight(),
                 label = "注音",
                 fontSizeSp = 14f,
@@ -4022,10 +4531,10 @@ private fun EnglishKeyboardGrid(
             )
             ActionKeyCap(
                 modifier = Modifier
-                    .weight(1.2f)
+                    .weight(1.15f)
                     .fillMaxHeight(),
                 label = "123",
-                fontSizeSp = 14f,
+                fontSizeSp = 13.5f,
                 backgroundColor = palette.keyActionSurface,
                 textColor = palette.textPrimary,
                 insetFraction = insetFraction,
@@ -4036,17 +4545,21 @@ private fun EnglishKeyboardGrid(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
-                label = ",",
-                fontSizeSp = 17f,
+                label = leftPunct,
+                fontSizeSp = 16.5f,
                 backgroundColor = palette.keySurface,
                 textColor = palette.textPrimary,
                 insetFraction = insetFraction,
                 onTouchDownHaptic = triggerHaptic,
-                onTap = { onSymbol(",") },
+                onTap = {
+                    lastTypedWordChar = false
+                    lastSpaceTapMs = 0L
+                    onSymbol(leftPunct)
+                },
             )
             SpaceCursorKeyCap(
                 modifier = Modifier
-                    .weight(4f)
+                    .weight(3.6f)
                     .fillMaxHeight(),
                 label = "space",
                 insetFraction = insetFraction,
@@ -4054,31 +4567,57 @@ private fun EnglishKeyboardGrid(
                 onTouchDownHaptic = triggerHaptic,
                 onCursorDragStateChange = {},
                 onCursorMove = {},
-                onTap = { onSymbol(" ") },
+                onTap = {
+                    val now = System.currentTimeMillis()
+                    if (doubleSpacePeriodEnabled &&
+                        lastTypedWordChar &&
+                        lastSpaceTapMs > 0L &&
+                        now - lastSpaceTapMs <= 420L
+                    ) {
+                        lastSpaceTapMs = 0L
+                        lastTypedWordChar = false
+                        onDoubleSpacePeriod()
+                    } else {
+                        lastSpaceTapMs = if (lastTypedWordChar) now else 0L
+                        onSymbol(" ")
+                    }
+                },
             )
             ActionKeyCap(
                 modifier = Modifier
-                    .weight(1f)
+                    .weight(if (rightPunct.length > 1) 1.35f else 1f)
                     .fillMaxHeight(),
-                label = ".",
-                fontSizeSp = 17f,
+                label = rightPunct,
+                fontSizeSp = if (rightPunct.length > 1) 13f else 17f,
                 backgroundColor = palette.keySurface,
                 textColor = palette.textPrimary,
                 insetFraction = insetFraction,
                 onTouchDownHaptic = triggerHaptic,
-                onTap = { onSymbol(".") },
+                onTap = {
+                    lastTypedWordChar = false
+                    lastSpaceTapMs = 0L
+                    onSymbol(rightPunct)
+                },
             )
             ActionKeyCap(
                 modifier = Modifier
-                    .weight(1.6f)
+                    .weight(1.55f)
                     .fillMaxHeight(),
-                label = "↵",
-                fontSizeSp = 18f,
+                label = enterActionLabel,
+                fontSizeSp = when {
+                    enterActionLabel.length >= 3 -> 12.5f
+                    enterActionLabel.length == 2 -> 14f
+                    else -> 18f
+                },
                 backgroundColor = palette.keyPrimaryAccent,
                 textColor = palette.keyPrimaryOnAccent,
                 insetFraction = insetFraction,
                 onTouchDownHaptic = triggerHaptic,
-                onTap = onEnter,
+                onTap = {
+                    lastSpaceTapMs = 0L
+                    lastTypedWordChar = false
+                    onEnter()
+                },
             )
         }
     }
@@ -4093,51 +4632,117 @@ private val EMOJI_LIST = listOf(
 )
 
 /**
- * Emoji panel: tap to commit, same grid height as zhuyin (no resize jump).
- * Pure Unicode text commit, nothing is learned from emoji picks beyond the
- * transparent input history the user opted into.
+ * Emoji & Taiwan Kaomoji panel (Phase 4): Recent MRU + Emoji + Kaomoji tabs,
+ * same grid height as zhuyin (zero resize jump). Pure Unicode text commit.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmojiPadGrid(
     modifier: Modifier,
     insetFraction: Float,
+    recentEmojis: List<String> = emptyList(),
     triggerHaptic: () -> Unit,
     onSymbol: (String) -> Unit,
     onBackspace: () -> Unit,
     onSwitchToZhuyin: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
+    // 0 = 最近, 1 = 表情, 2 = 顏文字 (default to 表情 if recent is empty)
+    var activeTab by remember { mutableIntStateOf(if (recentEmojis.isNotEmpty()) 0 else 1) }
+
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        FlowRow(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            EMOJI_LIST.forEach { emoji ->
+            listOf(0 to "最近", 1 to "表情", 2 to "顏文字").forEach { (id, title) ->
                 Box(
                     modifier = Modifier
-                        .width(52.dp)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.keySurface)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (activeTab == id) palette.keyPrimaryAccent else palette.keyActionSurface
+                        )
                         .clickable {
                             triggerHaptic()
-                            onSymbol(emoji)
-                        },
-                    contentAlignment = Alignment.Center,
+                            activeTab = id
+                        }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
                 ) {
-                    Text(text = emoji, fontSize = 24.sp, maxLines = 1)
+                    Text(
+                        text = title,
+                        color = if (activeTab == id) palette.keyPrimaryOnAccent else palette.textPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
                 }
             }
         }
+
+        val itemsToShow = when (activeTab) {
+            0 -> recentEmojis
+            2 -> RecentEmojiStore.TAIWAN_KAOMOJI
+            else -> EMOJI_LIST
+        }
+
+        if (activeTab == 0 && itemsToShow.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "尚無最近使用的表情或顏文字",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                )
+            }
+        } else {
+            FlowRow(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                itemsToShow.forEach { sym ->
+                    val isKaomoji = sym.length > 3 || sym.any { it.code in 0x21..0x7E }
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (isKaomoji) {
+                                    Modifier.height(40.dp)
+                                } else {
+                                    Modifier.width(50.dp).height(44.dp)
+                                }
+                            )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.keySurface)
+                            .clickable {
+                                triggerHaptic()
+                                onSymbol(sym)
+                            }
+                            .padding(horizontal = if (isKaomoji) 10.dp else 0.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = sym,
+                            color = palette.textPrimary,
+                            fontSize = if (isKaomoji) 14.sp else 23.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp),
+                .height(44.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             ActionKeyCap(
@@ -4396,5 +5001,248 @@ private fun HistoryRow(
                 }
                 .padding(horizontal = 8.dp, vertical = 4.dp),
         )
+    }
+}
+
+/**
+ * Phase 4: Precision text-editing pad (Gboard / Sogou style) with 4-way cursor arrows,
+ * selection toggle, line start/end, Select All, Copy, Cut, Paste, and Backspace.
+ * Uses the exact same height as the Zhuyin grid so toggling never jumps.
+ */
+@Composable
+private fun TextEditPadGrid(
+    modifier: Modifier,
+    insetFraction: Float,
+    triggerHaptic: () -> Unit,
+    onEditAction: (SafeInputConnection.TextEditAction, Boolean) -> Unit,
+    onBackspace: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    var selecting by remember { mutableStateOf(false) }
+    val gap = 6.dp
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(gap),
+    ) {
+        // Left D-Pad (3x3 directional + selection toggle + line start/end)
+        Column(
+            modifier = Modifier
+                .weight(2.2f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "行首",
+                    fontSizeSp = 13.5f,
+                    backgroundColor = palette.keyActionSurface,
+                    textColor = palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onEditAction(SafeInputConnection.TextEditAction.LINE_START, selecting) },
+                )
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "▲",
+                    fontSizeSp = 18f,
+                    backgroundColor = palette.keySurface,
+                    textColor = palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onEditAction(SafeInputConnection.TextEditAction.UP, selecting) },
+                )
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "行尾",
+                    fontSizeSp = 13.5f,
+                    backgroundColor = palette.keyActionSurface,
+                    textColor = palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onEditAction(SafeInputConnection.TextEditAction.LINE_END, selecting) },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "◀",
+                    fontSizeSp = 18f,
+                    backgroundColor = palette.keySurface,
+                    textColor = palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onEditAction(SafeInputConnection.TextEditAction.LEFT, selecting) },
+                )
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = if (selecting) "選取中" else "選取",
+                    fontSizeSp = 13.5f,
+                    backgroundColor = if (selecting) palette.keyPrimaryAccent else palette.keyActionSurface,
+                    textColor = if (selecting) palette.keyPrimaryOnAccent else palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { selecting = !selecting },
+                )
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "▶",
+                    fontSizeSp = 18f,
+                    backgroundColor = palette.keySurface,
+                    textColor = palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onEditAction(SafeInputConnection.TextEditAction.RIGHT, selecting) },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "注音",
+                    fontSizeSp = 14f,
+                    backgroundColor = palette.keyActionSurface,
+                    textColor = palette.keyPrimaryAccent,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = onClose,
+                )
+                ActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    label = "▼",
+                    fontSizeSp = 18f,
+                    backgroundColor = palette.keySurface,
+                    textColor = palette.textPrimary,
+                    insetFraction = insetFraction,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = { onEditAction(SafeInputConnection.TextEditAction.DOWN, selecting) },
+                )
+                BackspaceActionKeyCap(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    insetFraction = insetFraction,
+                    disabled = false,
+                    onTouchDownHaptic = triggerHaptic,
+                    onTap = onBackspace,
+                    onSwipeLeft = onBackspace,
+                )
+            }
+        }
+        // Right utility column: Select All, Copy, Cut, Paste
+        Column(
+            modifier = Modifier
+                .weight(1.0f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            ActionKeyCap(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                label = "全選",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onEditAction(SafeInputConnection.TextEditAction.SELECT_ALL, false) },
+            )
+            ActionKeyCap(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                label = "複製",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onEditAction(SafeInputConnection.TextEditAction.COPY, false) },
+            )
+            ActionKeyCap(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                label = "剪下",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyActionSurface,
+                textColor = palette.textPrimary,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onEditAction(SafeInputConnection.TextEditAction.CUT, false) },
+            )
+            ActionKeyCap(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                label = "貼上",
+                fontSizeSp = 14f,
+                backgroundColor = palette.keyPrimaryAccent,
+                textColor = palette.keyPrimaryOnAccent,
+                insetFraction = insetFraction,
+                onTouchDownHaptic = triggerHaptic,
+                onTap = { onEditAction(SafeInputConnection.TextEditAction.PASTE, false) },
+            )
+        }
+    }
+}
+
+/**
+ * Phase 4: One-handed mode side gutter with big thumb-friendly Flip Left/Right (`⇄`) and
+ * Expand Full Width (`⤢`) controls.
+ */
+@Composable
+private fun OneHandedSideGutter(
+    modifier: Modifier,
+    isLeftAligned: Boolean,
+    triggerHaptic: () -> Unit,
+    onFlipSide: () -> Unit,
+    onExpandFull: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    Column(
+        modifier = modifier.padding(horizontal = 4.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.keyActionSurface)
+                .clickable {
+                    triggerHaptic()
+                    onFlipSide()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = if (isLeftAligned) "▶" else "◀",
+                color = palette.textPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.keyActionSurface)
+                .clickable {
+                    triggerHaptic()
+                    onExpandFull()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "⤢",
+                color = palette.keyPrimaryAccent,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
     }
 }

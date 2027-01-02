@@ -359,6 +359,40 @@ impl PersonalLexicon {
         boost.clamp(0, cap)
     }
 
+    /// Predict top-K learned next words following `prev`, ordered by decayed strength.
+    /// Excludes any actively forgotten words and runs in O(deg(prev)) with zero I/O.
+    pub fn predict_next_words(&self, prev: &str, top_k: usize) -> Vec<String> {
+        let key = prev.trim();
+        if key.is_empty() || top_k == 0 || self.bigrams.is_empty() {
+            return Vec::new();
+        }
+        let Some(next_map) = self.bigrams.get(key) else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(f64, u32, &str)> = Vec::with_capacity(next_map.len());
+        for (next, entry) in next_map {
+            if self.is_excluded(next) {
+                continue;
+            }
+            let dt = self.logical_clock.saturating_sub(entry.last_tick) as f64;
+            let eff = (entry.strength as f64) * (-DECAY_LAMBDA * dt).exp();
+            if eff >= PRUNE_STRENGTH_FLOOR as f64 {
+                scored.push((eff, entry.count, next.as_str()));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        scored
+            .into_iter()
+            .take(top_k)
+            .map(|(_, _, w)| w.to_string())
+            .collect()
+    }
+
     /// Actively forget / exclude a word (long-press candidate -> forget).
     /// Removes from learned entries and adds to exclusion list so it won't resurface.
     pub fn forget_word(&mut self, text: &str) -> bool {

@@ -159,6 +159,10 @@ class DecoderSessionCoordinator(
     private val _privateMode = MutableStateFlow(false)
     val privateMode: StateFlow<Boolean> = _privateMode.asStateFlow()
 
+    /** Phase 4: Next-word prediction chips shown in the top strip right after committing a word. */
+    private val _nextWordPredictions = MutableStateFlow<List<String>>(emptyList())
+    val nextWordPredictions: StateFlow<List<String>> = _nextWordPredictions.asStateFlow()
+
     /**
      * Non-blocking zero-copy mmap initialization directly from APK's uncompressed AssetFileDescriptor,
      * followed by asynchronous hot-page warm-up & personal lexicon hydration off the main thread.
@@ -356,9 +360,39 @@ class DecoderSessionCoordinator(
             LatencyRecorder.record(LatencyRecorder.Stage.COMMIT, elapsedMicros)
             if (sid >= latestSessionId.get() && snap.sessionId >= latestSessionId.get()) {
                 publishSnapshot(snap)
+                if (snap.tokenCount == 0 && !_privateMode.value && candidate.text.isNotBlank()) {
+                    _nextWordPredictions.value =
+                        backend.predictNextWords(candidate.text, NEXT_WORD_TOP_K)
+                }
             }
             onResult?.invoke(snap)
         })
+    }
+
+    /**
+     * Phase 4: Record a tapped next-word prediction and chain into the next set of follow-up words.
+     */
+    fun commitNextWordPrediction(word: String) {
+        val trimmed = word.trim()
+        if (trimmed.isEmpty() || _privateMode.value) {
+            _nextWordPredictions.value = emptyList()
+            return
+        }
+        val sid = latestSessionId.incrementAndGet()
+        submit(QueuedOp.Action {
+            if (backend.isReady) {
+                backend.commitCandidate(trimmed, 0, sid, topK)
+                _nextWordPredictions.value = backend.predictNextWords(trimmed, NEXT_WORD_TOP_K)
+            } else {
+                _nextWordPredictions.value = emptyList()
+            }
+        })
+    }
+
+    fun clearNextWordPredictions() {
+        if (_nextWordPredictions.value.isNotEmpty()) {
+            _nextWordPredictions.value = emptyList()
+        }
     }
 
     fun setFocusSpan(
@@ -535,6 +569,9 @@ class DecoderSessionCoordinator(
         }
 
     private fun publishSnapshot(snap: DecodeSnapshot) {
+        if (snap.tokenCount > 0 && _nextWordPredictions.value.isNotEmpty()) {
+            _nextWordPredictions.value = emptyList()
+        }
         _snapshot.value = snap
         _candidateBarState.value = snap.toCandidateBarState()
         _keycapVisualState.value = snap.toKeycapVisualState()
@@ -572,6 +609,7 @@ class DecoderSessionCoordinator(
     companion object {
         const val DEFAULT_FAST_TOP_K = 12
         const val EXPANDED_TOP_K = 72
+        const val NEXT_WORD_TOP_K = 8
         const val LEXICON_ASSET_NAME = "zhuyin_v2_lexicon.bin"
         const val PERSONAL_LEXICON_FILE_NAME = "personal_lexicon.json"
     }

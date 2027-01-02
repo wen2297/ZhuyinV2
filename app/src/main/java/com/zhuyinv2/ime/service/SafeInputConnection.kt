@@ -239,4 +239,157 @@ object SafeInputConnection {
         }
         return commitText(ic, "\n")
     }
+
+    /** Phase 4: Smart initial panel selection based on EditorInfo.inputType (Gboard / iOS style). */
+    enum class SmartInputPanel {
+        ZHUYIN,
+        NUMBER,
+        ENGLISH_NORMAL,
+        ENGLISH_EMAIL,
+        ENGLISH_URI,
+    }
+
+    fun detectSmartPanel(editorInfo: EditorInfo?): SmartInputPanel {
+        if (editorInfo == null) return SmartInputPanel.ZHUYIN
+        return detectSmartPanel(editorInfo.inputType)
+    }
+
+    fun detectSmartPanel(inputType: Int): SmartInputPanel {
+        if (inputType == InputType.TYPE_NULL) return SmartInputPanel.ZHUYIN
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (cls) {
+            InputType.TYPE_CLASS_NUMBER,
+            InputType.TYPE_CLASS_PHONE,
+            InputType.TYPE_CLASS_DATETIME,
+            -> SmartInputPanel.NUMBER
+            InputType.TYPE_CLASS_TEXT -> when (variation) {
+                InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+                -> SmartInputPanel.ENGLISH_EMAIL
+                InputType.TYPE_TEXT_VARIATION_URI -> SmartInputPanel.ENGLISH_URI
+                InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+                -> SmartInputPanel.ENGLISH_NORMAL
+                else -> SmartInputPanel.ZHUYIN
+            }
+            else -> SmartInputPanel.ZHUYIN
+        }
+    }
+
+    /** Phase 4: Dynamic Enter key label based on EditorInfo.imeOptions (搜尋 / 傳送 / 前往 / 完成 / 下一欄). */
+    fun resolveEnterActionLabel(editorInfo: EditorInfo?): String {
+        if (editorInfo == null) return "↵"
+        return resolveEnterActionLabel(editorInfo.inputType, editorInfo.imeOptions)
+    }
+
+    fun resolveEnterActionLabel(inputType: Int, imeOptions: Int): String {
+        val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        val isMultiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        if (noEnterAction || isMultiLine) return "↵"
+        return when (imeOptions and EditorInfo.IME_MASK_ACTION) {
+            EditorInfo.IME_ACTION_SEARCH -> "搜尋"
+            EditorInfo.IME_ACTION_SEND -> "傳送"
+            EditorInfo.IME_ACTION_GO -> "前往"
+            EditorInfo.IME_ACTION_DONE -> "完成"
+            EditorInfo.IME_ACTION_NEXT -> "下一欄"
+            EditorInfo.IME_ACTION_PREVIOUS -> "上一欄"
+            else -> "↵"
+        }
+    }
+
+    private val PAIRED_BRACKETS = setOf(
+        "「」", "『』", "（）", "()", "【】", "《》", "\"\"", "''", "[]", "{}",
+    )
+
+    fun isPairedBracket(text: String): Boolean = text in PAIRED_BRACKETS
+
+    /**
+     * Phase 4: Commits a paired bracket (e.g. `「」`, `（）`) and places the cursor right inside
+     * the pair so the user can immediately type the enclosed content without tapping back.
+     */
+    fun commitPairedBracket(ic: InputConnection?, pair: String): Boolean {
+        if (ic == null || !isPairedBracket(pair)) return false
+        ic.beginBatchEdit()
+        return try {
+            val committed = ic.commitText(pair, 1)
+            if (committed) {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
+            }
+            committed
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    /**
+     * Phase 4: Double-space period helper for English QWERTY (replaces trailing `" "` with `". "`).
+     */
+    fun replaceTrailingSpaceWithPeriod(ic: InputConnection?): Boolean {
+        if (ic == null) return false
+        ic.beginBatchEdit()
+        return try {
+            ic.deleteSurroundingTextInCodePoints(1, 0)
+            ic.commitText(". ", 1)
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    enum class TextEditAction {
+        LEFT,
+        RIGHT,
+        UP,
+        DOWN,
+        LINE_START,
+        LINE_END,
+        SELECT_ALL,
+        COPY,
+        CUT,
+        PASTE,
+    }
+
+    /**
+     * Phase 4: Precision text-editing controls (directional cursor/selection, select all, copy/cut/paste).
+     */
+    fun performTextEdit(
+        ic: InputConnection?,
+        action: TextEditAction,
+        selecting: Boolean = false,
+    ): Boolean {
+        if (ic == null) return false
+        return when (action) {
+            TextEditAction.SELECT_ALL -> ic.performContextMenuAction(android.R.id.selectAll)
+            TextEditAction.COPY -> ic.performContextMenuAction(android.R.id.copy)
+            TextEditAction.CUT -> ic.performContextMenuAction(android.R.id.cut)
+            TextEditAction.PASTE -> ic.performContextMenuAction(android.R.id.paste)
+            else -> {
+                val keyCode = when (action) {
+                    TextEditAction.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
+                    TextEditAction.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    TextEditAction.UP -> KeyEvent.KEYCODE_DPAD_UP
+                    TextEditAction.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
+                    TextEditAction.LINE_START -> KeyEvent.KEYCODE_MOVE_HOME
+                    TextEditAction.LINE_END -> KeyEvent.KEYCODE_MOVE_END
+                    else -> return false
+                }
+                val meta = if (selecting) {
+                    KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+                } else {
+                    0
+                }
+                val now = android.os.SystemClock.uptimeMillis()
+                ic.beginBatchEdit()
+                try {
+                    ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+                    ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+                    true
+                } finally {
+                    ic.endBatchEdit()
+                }
+            }
+        }
+    }
 }

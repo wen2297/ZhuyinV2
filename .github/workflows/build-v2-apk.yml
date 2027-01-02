@@ -169,7 +169,7 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 3B (120Hz Zero-Jank Fluidity Sprint)
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 4 (Flagship Usability Suite)
 
           - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
           - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
@@ -178,11 +178,13 @@ jobs:
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
           - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 chewing_v4 台灣同音碰撞 Bigram）
-          - **Phase 3B 流暢度與零卡頓全套升級**:
-            1. **Compose UI 零重組優化**：全面移除已棄用 \`Modifier.composed\`；所有鍵帽壓下改用 Draw Phase \`drawBehind\` 零重組高亮；41 鍵與九宮格回呼完全穩定化讓未變鍵帽 100% 跳過重組；候選列改用槽位穩定 key 複用協程，組字列常駐不拆樹。
-            2. **\`ZHB1\` 精簡二進位快照 ＋ 兩段式懶載入（\`topK = 12 / 72\`）**：熱路徑僅運算並以 \`ByteBuffer\` 零 \`JSONObject\` 解析前 12 筆候選（封包縮小 10×+、大幅消除 GC 抖動），展開 \`⌄\` 或滑至尾端時才按需拉取 72 筆。
-            3. **41 鍵 O(1) 增量式 DP**：確定性切分與空間加權音節格皆升級為增量推入／退格，長句打字不隨長度 O(N²) 變慢。
-            4. **排程與 Binder IPC 降噪**：解碼執行緒提升至 \`THREAD_PRIORITY_DISPLAY\`、啟動背景預熱 mmap 熱頁（\`warm_up()\`），並以無鎖合併去重確保每幀最多 1 次 \`setComposingText\` Binder IPC，新增 \`jni_parse\` / \`ic_composing\` 分段延遲診斷。
+          - **Phase 4 集各家所長日常體驗大升級（延續 Phase 3B 120Hz 零卡頓架構）**:
+            1. **送字後下一詞聯想（Next-Word Prediction）**：結合 Rust 個人 Bigram 習慣與台灣日常會話表，送字後直接於候選列浮出下一詞連點組句（密碼／無痕欄嚴格停用）。
+            2. **欄位智慧自動切換 ＋ 動態 Enter 動作鍵**：依 \`InputType\` 自動切數字盤／英文盤（Email 顯示 \`@\`/\`.com\`、網址顯示 \`/\`/\`.com\`），Enter 依欄位動態顯示「搜尋／傳送／前往／完成／下一欄」。
+            3. **剪貼簿 2 分鐘智慧膠囊（OTP 驗證碼一鍵貼上）**：剛複製的驗證碼／連結自動浮現於頂部工具列一鍵貼上。
+            4. **成對括號自動入內 ＋ 本機替代文字／快捷片語**：\`「」\`、\`（）\`、\`『』\`、\`""\`、\`【】\` 送出後游標自動落於中間；設定頁可自訂 \`@@\`、\`載具\` 等本機簡碼即時展開。
+            5. **大螢幕單手模式（84% 寬度＋左右翻轉／還原全寬）** 與 **文字編輯微調面板（方向鍵＋選取／全選／複製／剪下／貼上／行首／行尾）**。
+            6. **41 鍵繪製層預覽氣泡（零重組）**、**震動三段強度＋系統原生按鍵音**、**英文頂部數字列＋雙擊空白補 \`. \`**、**Emoji 最近使用＋台灣顏文字**、以及**工具列一鍵繁 ⇄ 簡輸出**。
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -190,10 +192,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (Phase 3B)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 4)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (Phase 3B)" \
+              --title "ZhuyinV2 Latest (Phase 4)" \
               --notes "$NOTES" \
               --latest
           fi

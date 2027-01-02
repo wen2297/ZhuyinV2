@@ -1,6 +1,7 @@
 pub mod decoder;
 pub mod layout;
 pub mod lexicon;
+pub mod next_word;
 pub mod personal_lexicon;
 pub mod phonology;
 pub mod syllables_data;

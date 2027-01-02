@@ -624,4 +624,37 @@ class DecoderSessionCoordinatorTest {
 
         coordinator.close()
     }
+
+    @Test
+    fun phase4NextWordPredictionPopulatesAfterCommitAndClearsOnNextKey() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = object : DecoderBackend by FakeDecoderBackend() {
+            override fun commitCandidate(text: String, consumedTokens: Int, sessionId: Long, topK: Int): DecodeSnapshot =
+                DecodeSnapshot(sessionId = sessionId, tokenCount = 0)
+            override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot =
+                DecodeSnapshot(sessionId = sessionId, tokenCount = 1, composingReading = "ㄊ")
+            override fun predictNextWords(prevWord: String, topK: Int): List<String> = when (prevWord) {
+                "台北" -> listOf("車站", "捷運", "101")
+                "車站" -> listOf("附近", "出口")
+                else -> emptyList()
+            }
+        }
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+
+        coordinator.commitCandidate(CandidateItem("台北", "ㄊㄞˊ ㄅㄟˇ", 2, true))
+        advanceUntilIdle()
+        assertEquals(listOf("車站", "捷運", "101"), coordinator.nextWordPredictions.value)
+
+        // Tapping a predicted next word chains into the next set of predictions
+        coordinator.commitNextWordPrediction("車站")
+        advanceUntilIdle()
+        assertEquals(listOf("附近", "出口"), coordinator.nextWordPredictions.value)
+
+        // Starting a new keystroke automatically clears next-word predictions
+        coordinator.pushFuzzyKey('1')
+        advanceUntilIdle()
+        assertTrue(coordinator.nextWordPredictions.value.isEmpty())
+
+        coordinator.close()
+    }
 }

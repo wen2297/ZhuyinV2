@@ -743,3 +743,32 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeWa
         }
     }));
 }
+
+/// Phase 4: Next-word prediction after a word commit (returns newline-delimited UTF-8 words).
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePredictNextWords<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    prev_word_utf8: JByteArray<'local>,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 || top_k <= 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &*(handle as *const NativeHandle) };
+        let Some(prev) = read_utf8_bytes(&env, &prev_word_utf8) else {
+            return std::ptr::null_mut();
+        };
+        let words = h.engine.predict_next_words(&prev, (top_k as usize).min(16));
+        if words.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let joined = words.join("\n");
+        to_utf8_byte_array(&env, &joined)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}

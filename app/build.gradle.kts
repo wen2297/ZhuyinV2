@@ -12,8 +12,8 @@ android {
         applicationId = "com.zhuyinv2.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "3.0.1-phase3b"
+        versionCode = 6
+        versionName = "4.0.0-phase4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

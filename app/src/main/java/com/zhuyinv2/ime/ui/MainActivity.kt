@@ -57,8 +57,12 @@ import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.LatencyBenchmarkResult
 import com.zhuyinv2.ime.bridge.LatencyRecorder
+import com.zhuyinv2.ime.prefs.HapticStrength
 import com.zhuyinv2.ime.prefs.ImePreferences
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
+import com.zhuyinv2.ime.prefs.OneHandedMode
+import com.zhuyinv2.ime.prefs.TextShortcut
+import com.zhuyinv2.ime.prefs.TextShortcutsStore
 import com.zhuyinv2.ime.prefs.ThemeMode
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import com.zhuyinv2.ime.service.CrashLogStore
@@ -71,7 +75,7 @@ import java.io.File
 import kotlin.math.roundToInt
 
 /**
- * Clean settings, SAF backup/restore, touch calibration reset, and latency benchmark playground.
+ * Clean settings, SAF backup/restore, touch calibration reset, text shortcuts, and latency playground.
  */
 class MainActivity : ComponentActivity() {
 
@@ -79,6 +83,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var benchmarkCoordinator: DecoderSessionCoordinator
     private lateinit var personalLexiconFile: File
     private lateinit var touchCalibrationFile: File
+    private lateinit var textShortcutsStore: TextShortcutsStore
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,6 +92,9 @@ class MainActivity : ComponentActivity() {
         preferences = ImePreferences(this)
         personalLexiconFile = File(filesDir, DecoderSessionCoordinator.PERSONAL_LEXICON_FILE_NAME)
         touchCalibrationFile = File(filesDir, TouchCalibrator.CALIBRATION_FILE_NAME)
+        textShortcutsStore = TextShortcutsStore(File(filesDir, TextShortcutsStore.FILE_NAME)).apply {
+            load()
+        }
 
         benchmarkCoordinator = DecoderSessionCoordinator()
         benchmarkCoordinator.initializeFromAssets(
@@ -113,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         .apply { load() }.size()
                 )
             }
+            var shortcuts by remember { mutableStateOf(textShortcutsStore.snapshot()) }
 
             val exportLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -166,9 +175,19 @@ class MainActivity : ComponentActivity() {
                         customKeyboardHeightDp = settings.customKeyboardHeightDp,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
+                        hapticStrength = settings.hapticStrength,
+                        keySoundEnabled = settings.keySoundEnabled,
+                        oneHandedMode = settings.oneHandedMode,
+                        keyPreviewEnabled = settings.keyPreviewEnabled,
+                        nextWordPredictionEnabled = settings.nextWordPredictionEnabled,
+                        smartInputTypeSwitchEnabled = settings.smartInputTypeSwitchEnabled,
+                        englishNumberRowEnabled = settings.englishNumberRowEnabled,
+                        doubleSpacePeriodEnabled = settings.doubleSpacePeriodEnabled,
+                        simplifiedOutputEnabled = settings.simplifiedOutputEnabled,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
                         swipeTypingEnabled = settings.swipeTypingEnabled,
                         glideTrailEnabled = settings.glideTrailEnabled,
+                        shortcuts = shortcuts,
                         voiceStatusText = when {
                             !onDeviceVoiceAvailable ->
                                 "此裝置無本機語音辨識，語音已停用（不使用雲端）"
@@ -198,9 +217,34 @@ class MainActivity : ComponentActivity() {
                         onChangeCustomHeight = { preferences.setCustomKeyboardHeightDp(it) },
                         onChangeExtraBottom = { preferences.setExtraBottomMarginDp(it) },
                         onToggleHaptic = { preferences.setHapticEnabled(it) },
+                        onSelectHapticStrength = { preferences.setHapticStrength(it) },
+                        onToggleKeySound = { preferences.setKeySoundEnabled(it) },
+                        onSelectOneHandedMode = { preferences.setOneHandedMode(it) },
+                        onToggleKeyPreview = { preferences.setKeyPreviewEnabled(it) },
+                        onToggleNextWordPrediction = { preferences.setNextWordPredictionEnabled(it) },
+                        onToggleSmartInputTypeSwitch = { preferences.setSmartInputTypeSwitchEnabled(it) },
+                        onToggleEnglishNumberRow = { preferences.setEnglishNumberRowEnabled(it) },
+                        onToggleDoubleSpacePeriod = { preferences.setDoubleSpacePeriodEnabled(it) },
+                        onToggleSimplifiedOutput = { preferences.setSimplifiedOutputEnabled(it) },
                         onToggleSwipeEnglishDigits = { preferences.setSwipeEnglishDigitsEnabled(it) },
                         onToggleSwipeTyping = { preferences.setSwipeTypingEnabled(it) },
                         onToggleGlideTrail = { preferences.setGlideTrailEnabled(it) },
+                        onAddShortcut = { trigger, expansion ->
+                            if (textShortcutsStore.upsert(trigger, expansion)) {
+                                shortcuts = textShortcutsStore.snapshot()
+                                preferences.bumpMaintenanceRevision()
+                                statusMessage = "已新增快捷片語「$trigger」"
+                            } else {
+                                statusMessage = "請輸入有效的簡碼與展開文字"
+                            }
+                        },
+                        onRemoveShortcut = { trigger ->
+                            if (textShortcutsStore.remove(trigger)) {
+                                shortcuts = textShortcutsStore.snapshot()
+                                preferences.bumpMaintenanceRevision()
+                                statusMessage = "已刪除快捷片語「$trigger」"
+                            }
+                        },
                         onRequestMicPermission = {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         },
@@ -328,9 +372,19 @@ private fun SettingsScreen(
     customKeyboardHeightDp: Int?,
     extraBottomMarginDp: Int,
     hapticEnabled: Boolean,
+    hapticStrength: HapticStrength,
+    keySoundEnabled: Boolean,
+    oneHandedMode: OneHandedMode,
+    keyPreviewEnabled: Boolean,
+    nextWordPredictionEnabled: Boolean,
+    smartInputTypeSwitchEnabled: Boolean,
+    englishNumberRowEnabled: Boolean,
+    doubleSpacePeriodEnabled: Boolean,
+    simplifiedOutputEnabled: Boolean,
     swipeEnglishDigitsEnabled: Boolean,
     swipeTypingEnabled: Boolean,
     glideTrailEnabled: Boolean,
+    shortcuts: List<TextShortcut>,
     voiceStatusText: String,
     latencyDiagnosticsEnabled: Boolean,
     inputHistoryEnabled: Boolean,
@@ -348,9 +402,20 @@ private fun SettingsScreen(
     onChangeCustomHeight: (Int) -> Unit,
     onChangeExtraBottom: (Int) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
+    onSelectHapticStrength: (HapticStrength) -> Unit,
+    onToggleKeySound: (Boolean) -> Unit,
+    onSelectOneHandedMode: (OneHandedMode) -> Unit,
+    onToggleKeyPreview: (Boolean) -> Unit,
+    onToggleNextWordPrediction: (Boolean) -> Unit,
+    onToggleSmartInputTypeSwitch: (Boolean) -> Unit,
+    onToggleEnglishNumberRow: (Boolean) -> Unit,
+    onToggleDoubleSpacePeriod: (Boolean) -> Unit,
+    onToggleSimplifiedOutput: (Boolean) -> Unit,
     onToggleSwipeEnglishDigits: (Boolean) -> Unit,
     onToggleSwipeTyping: (Boolean) -> Unit,
     onToggleGlideTrail: (Boolean) -> Unit,
+    onAddShortcut: (String, String) -> Unit,
+    onRemoveShortcut: (String) -> Unit,
     onRequestMicPermission: () -> Unit,
     onToggleLatencyDiagnostics: (Boolean) -> Unit,
     onToggleInputHistory: (Boolean) -> Unit,
@@ -784,6 +849,182 @@ private fun SettingsScreen(
             }
         }
 
+        // 5b. Phase 4 Smart Experience, One-Handed & Haptic/Sound Controls
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "智慧輸入與進階手感",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "單手模式（寬度 82%）",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OneHandedMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = oneHandedMode == mode,
+                            onClick = { onSelectOneHandedMode(mode) },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                }
+                if (hapticEnabled) {
+                    Text(
+                        text = "震動強度（一般鍵／功能鍵分級觸感）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        HapticStrength.entries.forEach { strength ->
+                            FilterChip(
+                                selected = hapticStrength == strength,
+                                onClick = { onSelectHapticStrength(strength) },
+                                label = { Text(strength.label) },
+                            )
+                        }
+                    }
+                }
+                SettingsToggleRow(
+                    title = "系統原生按鍵音效",
+                    subtitle = "呼叫系統按鍵點擊音，自動跟隨靜音／震動模式",
+                    checked = keySoundEnabled,
+                    onCheckedChange = onToggleKeySound,
+                )
+                SettingsToggleRow(
+                    title = "41 鍵按鍵彈出預覽氣泡",
+                    subtitle = "按壓時於鍵帽上方浮現放大注音（繪製層零重組）",
+                    checked = keyPreviewEnabled,
+                    onCheckedChange = onToggleKeyPreview,
+                )
+                SettingsToggleRow(
+                    title = "送字後下一詞聯想",
+                    subtitle = "結合個人 Bigram 與台灣常用詞組，送字後直接於候選列浮出下一詞",
+                    checked = nextWordPredictionEnabled,
+                    onCheckedChange = onToggleNextWordPrediction,
+                )
+                SettingsToggleRow(
+                    title = "欄位智慧自動切換",
+                    subtitle = "數字／電話欄自動開數字盤，密碼／Email／網址欄自動開英文鍵盤",
+                    checked = smartInputTypeSwitchEnabled,
+                    onCheckedChange = onToggleSmartInputTypeSwitch,
+                )
+                SettingsToggleRow(
+                    title = "英文鍵盤頂部數字列",
+                    subtitle = "英文模式上方常駐 1–0 數字列，中英混打免來回切換",
+                    checked = englishNumberRowEnabled,
+                    onCheckedChange = onToggleEnglishNumberRow,
+                )
+                SettingsToggleRow(
+                    title = "英文雙擊空白補句點（. ）",
+                    subtitle = "英文模式連續按兩下空白鍵自動轉為句點加空格",
+                    checked = doubleSpacePeriodEnabled,
+                    onCheckedChange = onToggleDoubleSpacePeriod,
+                )
+                SettingsToggleRow(
+                    title = "輸出簡體中文（繁 ⇄ 簡）",
+                    subtitle = "純本機字表轉換，也可於鍵盤工具列一鍵切換",
+                    checked = simplifiedOutputEnabled,
+                    onCheckedChange = onToggleSimplifiedOutput,
+                )
+            }
+        }
+
+        // 5c. Phase 4 Text Shortcuts / Replacement (Pure local)
+        var shortcutTrigger by remember { mutableStateOf("") }
+        var shortcutExpansion by remember { mutableStateOf("") }
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "替代文字與快捷片語（純本機）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "輸入簡碼（如 @@、載具、地址）時，候選列立即浮出展開文字一鍵送出。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = shortcutTrigger,
+                        onValueChange = { shortcutTrigger = it },
+                        modifier = Modifier.weight(0.38f),
+                        label = { Text("簡碼") },
+                        placeholder = { Text("載具") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = shortcutExpansion,
+                        onValueChange = { shortcutExpansion = it },
+                        modifier = Modifier.weight(0.62f),
+                        label = { Text("展開文字") },
+                        placeholder = { Text("/AB12345") },
+                        singleLine = true,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        onAddShortcut(shortcutTrigger, shortcutExpansion)
+                        if (shortcutTrigger.isNotBlank() && shortcutExpansion.isNotBlank()) {
+                            shortcutTrigger = ""
+                            shortcutExpansion = ""
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("新增快捷片語")
+                }
+                if (shortcuts.isEmpty()) {
+                    Text(
+                        text = "尚未新增任何快捷片語。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    shortcuts.forEach { item ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${item.trigger}  →  ${item.expansion}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "刪除",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .clickable { onRemoveShortcut(item.trigger) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. Theme Switcher
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -1004,5 +1245,36 @@ private fun SettingsScreen(
 
         }
         Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }

@@ -1701,3 +1701,42 @@ fn test_phase3b_binary_snapshot_and_41key_incremental_dp() {
     );
 }
 
+/// Phase 4: Next-word prediction combines personal learned bigrams (highest priority) with
+/// the curated Taiwan conversational table, honors forget exclusions, and suppresses in private mode.
+#[test]
+fn test_phase4_next_word_prediction_personal_curated_and_privacy() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian11);
+
+    // 1. Curated Taiwan predictions
+    let taipei = engine.predict_next_words("台北", 8);
+    assert!(taipei.iter().any(|w| w == "車站"), "Expected 車站 after 台北, got {:?}", taipei);
+    assert!(taipei.iter().any(|w| w == "捷運"), "Expected 捷運 after 台北, got {:?}", taipei);
+
+    // Tail-2 fallback on multi-word committed phrase
+    let tail_pred = engine.predict_next_words("明天去台北", 6);
+    assert!(tail_pred.iter().any(|w| w == "車站"), "Expected tail-2 fallback 車站, got {:?}", tail_pred);
+
+    // 2. Personal learned bigram takes #1 priority over curated defaults
+    engine.commit_candidate_at("台北", 0, 1_000);
+    engine.commit_candidate_at("大巨蛋", 0, 2_000);
+    engine.commit_candidate_at("台北", 0, 3_000);
+    engine.commit_candidate_at("大巨蛋", 0, 4_000);
+    let personalized = engine.predict_next_words("台北", 6);
+    assert_eq!(
+        personalized.first().map(|s| s.as_str()),
+        Some("大巨蛋"),
+        "Personal bigram must take #1 slot, got {:?}",
+        personalized
+    );
+
+    // 3. Actively forgotten word must never appear in next-word predictions
+    assert!(engine.forget_candidate("車站"));
+    let after_forget = engine.predict_next_words("台北", 8);
+    assert!(!after_forget.iter().any(|w| w == "車站"), "Forgotten word must be excluded");
+
+    // 4. Private mode strictly suppresses next-word predictions
+    engine.set_private_mode(true);
+    assert!(engine.predict_next_words("台北", 8).is_empty());
+}
+

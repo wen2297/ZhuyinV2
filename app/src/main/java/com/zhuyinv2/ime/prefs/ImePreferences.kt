@@ -33,6 +33,37 @@ enum class KeyboardHeightPreset(val id: Int, val label: String, val gridHeightDp
     }
 }
 
+enum class OneHandedMode(val id: Int, val label: String) {
+    OFF(0, "全寬"),
+    LEFT(1, "左手"),
+    RIGHT(2, "右手");
+
+    fun flipped(): OneHandedMode = when (this) {
+        LEFT -> RIGHT
+        RIGHT -> LEFT
+        OFF -> RIGHT
+    }
+
+    companion object {
+        fun fromId(id: Int): OneHandedMode = entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
+enum class HapticStrength(
+    val id: Int,
+    val label: String,
+    val keyMs: Long,
+    val actionMs: Long,
+) {
+    LIGHT(0, "輕巧", 8L, 14L),
+    STANDARD(1, "標準", 14L, 22L),
+    STRONG(2, "紮實", 22L, 32L);
+
+    companion object {
+        fun fromId(id: Int): HapticStrength = entries.firstOrNull { it.id == id } ?: STANDARD
+    }
+}
+
 @Immutable
 data class ImeSettings(
     val layout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
@@ -48,6 +79,24 @@ data class ImeSettings(
     val extraBottomMarginDp: Int = 0,
     /** Native linear motor haptic feedback on key tap. */
     val hapticEnabled: Boolean = true,
+    /** Phase 4: Differentiated haptic strength preset (Light / Standard / Strong). */
+    val hapticStrength: HapticStrength = HapticStrength.STANDARD,
+    /** Phase 4: System native key click sound (follows device silent/vibrate mode, zero audio assets). */
+    val keySoundEnabled: Boolean = false,
+    /** Phase 4: One-handed mode (Off / Left / Right 82% width). */
+    val oneHandedMode: OneHandedMode = OneHandedMode.OFF,
+    /** Phase 4: Draw-phase key preview popup bubble on 41-key taps. */
+    val keyPreviewEnabled: Boolean = true,
+    /** Phase 4: Next-word prediction chips in top bar after word commit. */
+    val nextWordPredictionEnabled: Boolean = true,
+    /** Phase 4: Auto-switch to Number / English panel based on field InputType. */
+    val smartInputTypeSwitchEnabled: Boolean = true,
+    /** Phase 4: Dedicated top 1–0 number row on English QWERTY panel. */
+    val englishNumberRowEnabled: Boolean = true,
+    /** Phase 4: Double-tap Space in English panel inserts `". "`. */
+    val doubleSpacePeriodEnabled: Boolean = true,
+    /** Phase 4: Convert committed Chinese output from Traditional to Simplified (繁 ⇄ 簡). */
+    val simplifiedOutputEnabled: Boolean = false,
     /** In-memory latency diagnostics (durations only, never input content). Default on. */
     val latencyDiagnosticsEnabled: Boolean = true,
     /** Input history recording (user-requested). Default on; private fields never recorded. */
@@ -58,7 +107,7 @@ data class ImeSettings(
     val swipeTypingEnabled: Boolean = true,
     /** Optional finger trail line while glide-typing on the 41-key layout (default on). */
     val glideTrailEnabled: Boolean = true,
-    /** Monotonic revision bumped whenever touch calibration or personal lexicon is updated in Settings. */
+    /** Monotonic revision bumped whenever touch calibration, shortcuts, or personal lexicon is updated. */
     val maintenanceRevision: Long = 0L,
 ) {
     /** Effective grid height: custom slider value wins over preset. */
@@ -101,6 +150,19 @@ class ImePreferences(context: Context) {
                 .takeIf { it in KeyboardHeightPreset.MIN_CUSTOM_DP..KeyboardHeightPreset.MAX_CUSTOM_DP },
             extraBottomMarginDp = prefs.getInt(KEY_EXTRA_BOTTOM_DP, 0).coerceIn(0, 24),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC_ENABLED, true),
+            hapticStrength = HapticStrength.fromId(
+                prefs.getInt(KEY_HAPTIC_STRENGTH, HapticStrength.STANDARD.id)
+            ),
+            keySoundEnabled = prefs.getBoolean(KEY_KEY_SOUND, false),
+            oneHandedMode = OneHandedMode.fromId(
+                prefs.getInt(KEY_ONE_HANDED_MODE, OneHandedMode.OFF.id)
+            ),
+            keyPreviewEnabled = prefs.getBoolean(KEY_PREVIEW_ENABLED, true),
+            nextWordPredictionEnabled = prefs.getBoolean(KEY_NEXT_WORD, true),
+            smartInputTypeSwitchEnabled = prefs.getBoolean(KEY_SMART_INPUT_TYPE, true),
+            englishNumberRowEnabled = prefs.getBoolean(KEY_ENG_NUMBER_ROW, true),
+            doubleSpacePeriodEnabled = prefs.getBoolean(KEY_DOUBLE_SPACE_PERIOD, true),
+            simplifiedOutputEnabled = prefs.getBoolean(KEY_SIMPLIFIED_OUTPUT, false),
             latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
             inputHistoryEnabled = prefs.getBoolean(KEY_INPUT_HISTORY, true),
             swipeEnglishDigitsEnabled = prefs.getBoolean(KEY_SWIPE_ENG_DIGITS, true),
@@ -178,6 +240,67 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(hapticEnabled = enabled)
     }
 
+    fun setHapticStrength(strength: HapticStrength) {
+        prefs.edit().putInt(KEY_HAPTIC_STRENGTH, strength.id).apply()
+        _settings.value = _settings.value.copy(hapticStrength = strength)
+    }
+
+    fun setKeySoundEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEY_SOUND, enabled).apply()
+        _settings.value = _settings.value.copy(keySoundEnabled = enabled)
+    }
+
+    fun setOneHandedMode(mode: OneHandedMode) {
+        prefs.edit().putInt(KEY_ONE_HANDED_MODE, mode.id).apply()
+        _settings.value = _settings.value.copy(oneHandedMode = mode)
+    }
+
+    fun toggleOneHandedMode(): OneHandedMode {
+        val next = if (_settings.value.oneHandedMode == OneHandedMode.OFF) {
+            OneHandedMode.RIGHT
+        } else {
+            OneHandedMode.OFF
+        }
+        setOneHandedMode(next)
+        return next
+    }
+
+    fun setKeyPreviewEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PREVIEW_ENABLED, enabled).apply()
+        _settings.value = _settings.value.copy(keyPreviewEnabled = enabled)
+    }
+
+    fun setNextWordPredictionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NEXT_WORD, enabled).apply()
+        _settings.value = _settings.value.copy(nextWordPredictionEnabled = enabled)
+    }
+
+    fun setSmartInputTypeSwitchEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMART_INPUT_TYPE, enabled).apply()
+        _settings.value = _settings.value.copy(smartInputTypeSwitchEnabled = enabled)
+    }
+
+    fun setEnglishNumberRowEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ENG_NUMBER_ROW, enabled).apply()
+        _settings.value = _settings.value.copy(englishNumberRowEnabled = enabled)
+    }
+
+    fun setDoubleSpacePeriodEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DOUBLE_SPACE_PERIOD, enabled).apply()
+        _settings.value = _settings.value.copy(doubleSpacePeriodEnabled = enabled)
+    }
+
+    fun setSimplifiedOutputEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SIMPLIFIED_OUTPUT, enabled).apply()
+        _settings.value = _settings.value.copy(simplifiedOutputEnabled = enabled)
+    }
+
+    fun toggleSimplifiedOutput(): Boolean {
+        val next = !_settings.value.simplifiedOutputEnabled
+        setSimplifiedOutputEnabled(next)
+        return next
+    }
+
     fun setLatencyDiagnosticsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_LATENCY_DIAGNOSTICS, enabled).apply()
         _settings.value = _settings.value.copy(latencyDiagnosticsEnabled = enabled)
@@ -225,6 +348,15 @@ class ImePreferences(context: Context) {
         private const val KEY_CUSTOM_HEIGHT_DP = "keyboard_custom_height_dp"
         private const val KEY_EXTRA_BOTTOM_DP = "extra_bottom_dp"
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
+        private const val KEY_HAPTIC_STRENGTH = "haptic_strength"
+        private const val KEY_KEY_SOUND = "key_sound_enabled"
+        private const val KEY_ONE_HANDED_MODE = "one_handed_mode"
+        private const val KEY_PREVIEW_ENABLED = "key_preview_enabled"
+        private const val KEY_NEXT_WORD = "next_word_prediction_enabled"
+        private const val KEY_SMART_INPUT_TYPE = "smart_input_type_switch_enabled"
+        private const val KEY_ENG_NUMBER_ROW = "english_number_row_enabled"
+        private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period_enabled"
+        private const val KEY_SIMPLIFIED_OUTPUT = "simplified_output_enabled"
         private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         private const val KEY_INPUT_HISTORY = "input_history_enabled"
         private const val KEY_SWIPE_ENG_DIGITS = "swipe_english_digits_enabled"

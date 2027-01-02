@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -12,6 +14,7 @@ import android.view.inputmethod.EditorInfo
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.view.ViewCompat
@@ -21,6 +24,9 @@ import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.bridge.LatencyRecorder
 import com.zhuyinv2.ime.prefs.ImePreferences
+import com.zhuyinv2.ime.prefs.RecentEmojiStore
+import com.zhuyinv2.ime.prefs.TextShortcut
+import com.zhuyinv2.ime.prefs.TextShortcutsStore
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import com.zhuyinv2.ime.ui.PalmTouchTracker
 import com.zhuyinv2.ime.ui.ZhuyinKeyboardRoot
@@ -37,13 +43,13 @@ import java.io.File
  * Layer 1 Android InputMethodService hosting Jetpack Compose UI over
  * Layer 2 DecoderSessionCoordinator and Layer 3/4 Rust mmap engine.
  *
- * Phase 3B hot-path guarantees:
- * - Isolated StateFlows (`candidateBarState` vs `keycapVisualState`) with zero `Modifier.composed`
- *   and draw-phase press highlight so keycaps never recompose on candidate or press updates.
+ * Phase 4 hot-path & usability guarantees:
+ * - Isolated StateFlows (`candidateBarState`, `keycapVisualState`, `nextWordPredictions`) with
+ *   zero `Modifier.composed` and draw-phase press highlight / key preview.
  * - Coalesced & deduplicated `setComposingText` Binder IPC with `IC_COMPOSING` latency tracking.
  * - Zero-IPC local [LeftContextMirror] seeded from `EditorInfoCompat.getInitialTextBeforeCursor`.
- * - Candidate selection commits text synchronously via [CandidateCommitController] +
- *   [SafeInputConnection] so taps are never swallowed or dropped by async Session IDs.
+ * - Smart InputType auto-switching, dynamic Enter labels, 2-min clipboard OTP pill, paired
+ *   brackets auto-cursor-inside, local text shortcuts, and offline Traditional -> Simplified mode.
  * - Maintenance I/O runs strictly on Dispatchers.IO off the keystroke hot path.
  */
 class ZhuyinV2InputMethodService : InputMethodService() {
@@ -55,6 +61,18 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private val touchCalibrator = TouchCalibrator()
     private val leftContextMirror = LeftContextMirror()
     private val palmTouchTracker = PalmTouchTracker()
+    private val clipboardSuggestionTracker = ClipboardSuggestionTracker()
+    private val audioManager: AudioManager? by lazy {
+        getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    private val smartInputPanelState = mutableStateOf(SafeInputConnection.SmartInputPanel.ZHUYIN)
+    private val smartPanelSwitchTick = mutableIntStateOf(0)
+    private val enterActionLabelState = mutableStateOf("↵")
+    private val clipboardSuggestionState = mutableStateOf<ClipboardSuggestion?>(null)
+    private val inlineShortcutState = mutableStateOf<TextShortcut?>(null)
+    private val recentEmojisState = mutableStateOf<List<String>>(emptyList())
+    private val shortcutsListState = mutableStateOf<List<TextShortcut>>(emptyList())
 
     private var rootComposeView: ComposeView? = null
 
@@ -87,17 +105,29 @@ class ZhuyinV2InputMethodService : InputMethodService() {
     private lateinit var coordinator: DecoderSessionCoordinator
     private lateinit var commitController: CandidateCommitController
     private lateinit var historyStore: InputHistoryStore
+    private lateinit var textShortcutsStore: TextShortcutsStore
+    private lateinit var recentEmojiStore: RecentEmojiStore
 
     /** Raw-typed run (English letters etc.) buffered until a word boundary for history. */
     private val pendingRawHistory = StringBuilder()
+    /** Rolling raw typed suffix (up to 32 chars) for live text-shortcut suffix detection. */
+    private val recentRawTyped = StringBuilder()
+
+    private fun maybeConvertOutput(text: CharSequence): CharSequence {
+        val enabled = ::preferences.isInitialized && preferences.settings.value.simplifiedOutputEnabled
+        return if (enabled) TraditionalToSimplified.convert(text.toString(), true) else text
+    }
 
     private val editorCommitSink = object : EditorCommitSink {
         override fun commitText(text: CharSequence): Boolean {
             resetComposingShadow()
-            val ok = SafeInputConnection.commitText(currentInputConnection, text)
+            val output = maybeConvertOutput(text)
+            val ok = SafeInputConnection.commitText(currentInputConnection, output)
             if (ok) {
                 leftContextMirror.onCommitted(text, System.currentTimeMillis(), isCandidateCommit = true)
-                recordCommittedSegment(text.toString())
+                recordCommittedSegment(output.toString())
+                recentRawTyped.setLength(0)
+                inlineShortcutState.value = null
             }
             return ok
         }
@@ -116,9 +146,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             remainingComposing: CharSequence,
         ): Boolean {
             resetComposingShadow()
+            val output = maybeConvertOutput(committed)
             val ok = SafeInputConnection.commitAndUpdateComposing(
                 currentInputConnection,
-                committed = committed,
+                committed = output,
                 remainingComposing = remainingComposing,
             )
             if (ok) {
@@ -126,7 +157,9 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                     lastSentComposingPreview = remainingComposing.toString()
                 }
                 leftContextMirror.onCommitted(committed, System.currentTimeMillis(), isCandidateCommit = true)
-                recordCommittedSegment(committed.toString())
+                recordCommittedSegment(output.toString())
+                recentRawTyped.setLength(0)
+                inlineShortcutState.value = null
             }
             return ok
         }
@@ -151,7 +184,19 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         lastMaintenanceRevision = preferences.settings.value.maintenanceRevision
 
         historyStore = InputHistoryStore(File(filesDir, InputHistoryStore.FILE_NAME))
-        maintenanceScope.launch { historyStore.load() }
+        textShortcutsStore = TextShortcutsStore(File(filesDir, TextShortcutsStore.FILE_NAME))
+        recentEmojiStore = RecentEmojiStore(File(filesDir, RecentEmojiStore.FILE_NAME))
+        maintenanceScope.launch {
+            historyStore.load()
+            textShortcutsStore.load()
+            recentEmojiStore.load()
+            val sc = textShortcutsStore.snapshot()
+            val re = recentEmojiStore.snapshot()
+            mainHandler.post {
+                shortcutsListState.value = sc
+                recentEmojisState.value = re
+            }
+        }
 
         coordinator = DecoderSessionCoordinator()
         commitController = CandidateCommitController(
@@ -214,6 +259,13 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                 val isPrivate by coordinator.privateMode.collectAsState()
                 val voiceState by voiceUiState.collectAsState()
                 val bottomInsetPx by navBarBottomPx
+                val smartPanel by smartInputPanelState
+                val smartTick by smartPanelSwitchTick
+                val enterLabel by enterActionLabelState
+                val clipSuggestion by clipboardSuggestionState
+                val inlineShortcut by inlineShortcutState
+                val recentEmojis by recentEmojisState
+                val shortcutsSnapshot by shortcutsListState
 
                 ZhuyinV2Theme(themeMode = settings.themeMode) {
                     ZhuyinKeyboardRoot(
@@ -222,14 +274,118 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         keyboardHeightDp = settings.keyboardHeightDp,
                         extraBottomMarginDp = settings.extraBottomMarginDp,
                         hapticEnabled = settings.hapticEnabled,
+                        hapticStrength = settings.hapticStrength,
+                        keySoundEnabled = settings.keySoundEnabled,
+                        oneHandedMode = settings.oneHandedMode,
+                        keyPreviewEnabled = settings.keyPreviewEnabled,
+                        nextWordPredictionEnabled = settings.nextWordPredictionEnabled,
+                        englishNumberRowEnabled = settings.englishNumberRowEnabled,
+                        doubleSpacePeriodEnabled = settings.doubleSpacePeriodEnabled,
+                        simplifiedOutputEnabled = settings.simplifiedOutputEnabled,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
                         swipeTypingEnabled = settings.swipeTypingEnabled,
                         glideTrailEnabled = settings.glideTrailEnabled,
+                        smartInputPanel = smartPanel,
+                        smartPanelSwitchTick = smartTick,
+                        enterActionLabel = enterLabel,
+                        nextWordPredictionsFlow = coordinator.nextWordPredictions,
+                        clipboardSuggestion = clipSuggestion,
+                        inlineShortcut = inlineShortcut,
+                        shortcutsSnapshot = shortcutsSnapshot,
+                        recentEmojis = recentEmojis,
                         voiceUiState = voiceState,
+                        onPlayKeySound = { isAction -> playSystemKeySound(isAction) },
                         onMicTap = {
                             voiceController.onMicTap(
                                 isPrivateField = coordinator.privateMode.value,
                             )
+                        },
+                        onNextWordClick = { word ->
+                            commitNextWordPrediction(word)
+                        },
+                        onToggleSimplifiedOutput = {
+                            preferences.toggleSimplifiedOutput()
+                        },
+                        onToggleOneHandedMode = {
+                            preferences.toggleOneHandedMode()
+                        },
+                        onFlipOneHandedMode = {
+                            preferences.setOneHandedMode(preferences.settings.value.oneHandedMode.flipped())
+                        },
+                        onApplyClipboardSuggestion = { suggestion ->
+                            clipboardSuggestionTracker.dismiss(suggestion.fullText)
+                            clipboardSuggestionState.value = null
+                            if (coordinator.snapshot.value.tokenCount > 0) {
+                                resetComposingShadow()
+                                SafeInputConnection.clearComposing(currentInputConnection)
+                                coordinator.clear()
+                            }
+                            if (SafeInputConnection.commitText(currentInputConnection, suggestion.fullText)) {
+                                leftContextMirror.onCommitted(
+                                    suggestion.fullText,
+                                    System.currentTimeMillis(),
+                                    isCandidateCommit = false,
+                                )
+                                pushMirroredLeftContextIfAllowed()
+                            }
+                        },
+                        onDismissClipboardSuggestion = { suggestion ->
+                            clipboardSuggestionTracker.dismiss(suggestion.fullText)
+                            clipboardSuggestionState.value = null
+                        },
+                        onApplyZhuyinShortcut = { shortcut ->
+                            resetComposingShadow()
+                            SafeInputConnection.clearComposing(currentInputConnection)
+                            coordinator.clear()
+                            if (SafeInputConnection.commitText(currentInputConnection, shortcut.expansion)) {
+                                leftContextMirror.onCommitted(
+                                    shortcut.expansion,
+                                    System.currentTimeMillis(),
+                                    isCandidateCommit = false,
+                                )
+                                recordCommittedSegment(shortcut.expansion)
+                                pushMirroredLeftContextIfAllowed()
+                            }
+                        },
+                        onApplyInlineShortcut = { shortcut ->
+                            inlineShortcutState.value = null
+                            recentRawTyped.setLength(0)
+                            val ic = currentInputConnection
+                            if (ic != null) {
+                                ic.beginBatchEdit()
+                                try {
+                                    ic.deleteSurroundingTextInCodePoints(shortcut.trigger.codePointCount(0, shortcut.trigger.length), 0)
+                                    ic.commitText(shortcut.expansion, 1)
+                                } finally {
+                                    ic.endBatchEdit()
+                                }
+                                leftContextMirror.onCommitted(
+                                    shortcut.expansion,
+                                    System.currentTimeMillis(),
+                                    isCandidateCommit = false,
+                                )
+                                pushMirroredLeftContextIfAllowed()
+                            }
+                        },
+                        onEnglishDoubleSpacePeriod = {
+                            if (SafeInputConnection.replaceTrailingSpaceWithPeriod(currentInputConnection)) {
+                                recentRawTyped.setLength(0)
+                                inlineShortcutState.value = null
+                                coordinator.clearNextWordPredictions()
+                            }
+                        },
+                        onTextEditAction = { action, selecting ->
+                            coordinator.clearNextWordPredictions()
+                            SafeInputConnection.performTextEdit(currentInputConnection, action, selecting)
+                        },
+                        onRecordEmojiUsed = { sym ->
+                            if (!coordinator.privateMode.value) {
+                                maintenanceScope.launch {
+                                    recentEmojiStore.record(sym, isPrivateMode = false)
+                                    val updated = recentEmojiStore.snapshot()
+                                    mainHandler.post { recentEmojisState.value = updated }
+                                }
+                            }
                         },
                         palmTouchTracker = palmTouchTracker,
                         touchCalibrator = touchCalibrator,
@@ -478,11 +634,16 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         preferences.refresh()
         val settings = preferences.settings.value
 
-        // If user imported personal lexicon or reset touch calibration in Settings, reload off main thread.
+        // If user updated personal lexicon, shortcuts, or touch calibration in Settings, reload off main thread.
         if (settings.maintenanceRevision != lastMaintenanceRevision) {
             lastMaintenanceRevision = settings.maintenanceRevision
             coordinator.reloadPersonalLexiconAsync(personalLexiconFile)
-            maintenanceScope.launch { historyStore.load() }
+            maintenanceScope.launch {
+                historyStore.load()
+                textShortcutsStore.load()
+                val sc = textShortcutsStore.snapshot()
+                mainHandler.post { shortcutsListState.value = sc }
+            }
             maintenanceScope.launch {
                 if (touchCalibrationFile.exists()) {
                     touchCalibrator.loadFromFile(touchCalibrationFile)
@@ -493,10 +654,23 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
 
         resetComposingShadow()
+        recentRawTyped.setLength(0)
+        inlineShortcutState.value = null
         val isPrivate = SafeInputConnection.isPrivateEditor(info)
         coordinator.setPrivateMode(isPrivate)
         coordinator.setLayout(settings.layout)
         coordinator.clear()
+        coordinator.clearNextWordPredictions()
+
+        // Phase 4: Dynamic Enter action label & Smart InputType auto-panel switching.
+        enterActionLabelState.value = SafeInputConnection.resolveEnterActionLabel(info)
+        if (settings.smartInputTypeSwitchEnabled) {
+            smartInputPanelState.value = SafeInputConnection.detectSmartPanel(info)
+            smartPanelSwitchTick.intValue++
+        } else {
+            smartInputPanelState.value = SafeInputConnection.SmartInputPanel.ZHUYIN
+        }
+        refreshClipboardSuggestion(isPrivate)
 
         if (!isPrivate) {
             seedLeftContextMirror(info)
@@ -545,7 +719,10 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         resetComposingShadow()
         SafeInputConnection.clearComposing(currentInputConnection)
         flushPendingRawHistory()
+        recentRawTyped.setLength(0)
+        inlineShortcutState.value = null
         coordinator.clear()
+        coordinator.clearNextWordPredictions()
         // Flush personal lexicon and spatial calibration strictly off the hot path on Dispatchers.IO.
         if (!coordinator.privateMode.value) {
             coordinator.flushPersonalLexiconAsync(personalLexiconFile)
@@ -585,12 +762,85 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
     }
 
-    private fun commitDirectRaw(text: String) {
-        if (SafeInputConnection.commitText(currentInputConnection, text)) {
-            leftContextMirror.onCommitted(text, System.currentTimeMillis(), isCandidateCommit = false)
-            recordRawTyped(text)
+    private fun commitNextWordPrediction(word: String) {
+        if (word.isBlank()) return
+        resetComposingShadow()
+        val output = maybeConvertOutput(word)
+        if (SafeInputConnection.commitText(currentInputConnection, output)) {
+            leftContextMirror.onCommitted(word, System.currentTimeMillis(), isCandidateCommit = true)
+            recordCommittedSegment(output.toString())
+            coordinator.commitNextWordPrediction(word)
             pushMirroredLeftContextIfAllowed()
         }
+    }
+
+    private fun commitDirectRaw(text: String) {
+        coordinator.clearNextWordPredictions()
+        val ok = if (SafeInputConnection.isPairedBracket(text)) {
+            SafeInputConnection.commitPairedBracket(currentInputConnection, text)
+        } else {
+            SafeInputConnection.commitText(currentInputConnection, text)
+        }
+        if (ok) {
+            leftContextMirror.onCommitted(text, System.currentTimeMillis(), isCandidateCommit = false)
+            recordRawTyped(text)
+            updateInlineShortcutMatch(text)
+            pushMirroredLeftContextIfAllowed()
+        }
+    }
+
+    private fun updateInlineShortcutMatch(committed: String) {
+        if (committed.isBlank() || committed == "\n") {
+            recentRawTyped.setLength(0)
+            inlineShortcutState.value = null
+            return
+        }
+        recentRawTyped.append(committed)
+        if (recentRawTyped.length > 32) {
+            recentRawTyped.delete(0, recentRawTyped.length - 32)
+        }
+        inlineShortcutState.value = if (::textShortcutsStore.isInitialized) {
+            textShortcutsStore.matchSuffix(recentRawTyped.toString())
+        } else {
+            null
+        }
+    }
+
+    private fun refreshClipboardSuggestion(isPrivate: Boolean) {
+        if (isPrivate) {
+            clipboardSuggestionState.value = null
+            return
+        }
+        val (clipText, clipTs) = runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip
+            val text = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString()
+            } else {
+                null
+            }
+            val ts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                clip?.description?.timestamp ?: 0L
+            } else {
+                0L
+            }
+            text to ts
+        }.getOrDefault(null to 0L)
+        clipboardSuggestionState.value = clipboardSuggestionTracker.evaluate(
+            clipText = clipText,
+            clipTimestampMs = clipTs,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun playSystemKeySound(isActionKey: Boolean) {
+        if (!::preferences.isInitialized || !preferences.settings.value.keySoundEnabled) return
+        val fx = if (isActionKey) {
+            AudioManager.FX_KEYPRESS_SPACEBAR
+        } else {
+            AudioManager.FX_KEYPRESS_STANDARD
+        }
+        runCatching { audioManager?.playSoundEffect(fx, -1f) }
     }
 
     /**
