@@ -77,9 +77,6 @@ const MAX_ENTRIES_PER_NODE_DP: usize = 8;
 const MAX_DAG_EDGES_PER_POS: usize = 32;
 /// Bonus when an explicit tone anchor matches a lexicon entry.
 const EXPLICIT_TONE_BONUS: i32 = 140;
-/// Spatial model weight in permille when combining `log P_SM + lambda * log P_LM`
-/// in 41-key Weighted Syllable Lattice joint decoding.
-const SPATIAL_LOG_PROB_SCALE_PERMILLE: i32 = 1000;
 /// Nine-grid spatial span floor relative to the best span ending at the same
 /// position: syllables needing neighbor-key substitutions on every token at
 /// deep-edge penalties are dropped before DP, bounding lattice width. The
@@ -110,6 +107,10 @@ pub struct DecoderParams {
     /// 0 disables personal-bigram scoring (learning still records);
     /// used by the replay ablation to isolate its effect.
     pub personal_bigram_scale_permille: i32,
+    /// Spatial (mistouch) log-prob weight in permille for 41-key lattice
+    /// decoding. 1000 = as emitted by the touch model; lower lets the LM
+    /// rescue edge touches more aggressively. Swept by spatial_sim.
+    pub spatial_scale_permille: i32,
 }
 
 impl Default for DecoderParams {
@@ -121,6 +122,7 @@ impl Default for DecoderParams {
             trusted_dict_score_floor: -3600,
             bigram_scale_permille: 1000,
             personal_bigram_scale_permille: 1000,
+            spatial_scale_permille: 1000,
         }
     }
 }
@@ -1651,7 +1653,9 @@ impl DecoderEngine {
     /// Enumerate Weighted Syllable Lattice spans ending at `end_pos` for 41-key non-SUC touches.
     /// Combines primary + up to 3 physical neighbors (`SpatialChoice`) with 2D spatial log-probs.
     fn compute_spatial_41_spans_ending_at(&self, end_pos: usize) -> Vec<SylSpan> {
-        let mut best_map: HashMap<(u16, u16, u8, bool), i32> = HashMap::new();
+        // Small-Vec linear dedup: at most ~100 combos, hashing each key cost
+        // more than the scan on this per-keystroke hot path.
+        let mut best_map: Vec<((u16, u16, u8, bool), i32)> = Vec::with_capacity(64);
         if end_pos == 0 {
             return Vec::new();
         }
@@ -1665,14 +1669,14 @@ impl DecoderEngine {
 
         let mut insert_span = |start: u16, sid: u16, tf: u8, tm: bool, sp_lp: i32| {
             let key = (start, sid, tf, tm);
-            best_map
-                .entry(key)
-                .and_modify(|cur| {
+            match best_map.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, cur)) => {
                     if sp_lp > *cur {
                         *cur = sp_lp;
                     }
-                })
-                .or_insert(sp_lp);
+                }
+                None => best_map.push((key, sp_lp)),
+            }
         };
 
         for len in 1..=3usize {
@@ -2676,8 +2680,11 @@ impl DecoderEngine {
         // McBopomofo Unigram word-length compensation: 2.7^(len - 1)
         let length_comp = ((syl_len as i32) - 1) * self.params.phrase_length_compensation_per_syl;
         let mismatch_pen = if tone_mismatch { TONE_MISMATCH_PENALTY } else { 0 };
-        let spatial_term = (spatial_log_prob * SPATIAL_LOG_PROB_SCALE_PERMILLE) / 1000;
+        let spatial_term = (spatial_log_prob * self.params.spatial_scale_permille) / 1000;
         let last_sid = syl_ids[(syl_len as usize) - 1];
+        // Entries sharing tones_packed share the formatted reading; cache
+        // the Arc instead of re-formatting + allocating per entry.
+        let mut reading_cache: Vec<(u32, Arc<str>)> = Vec::new();
 
         for entry in entries {
             if !self.private_mode && self.personal.is_excluded(entry.text) {
@@ -2697,14 +2704,28 @@ impl DecoderEngine {
                 + spatial_term
                 - mismatch_pen;
 
+            let reading: Arc<str> = match reading_cache
+                .iter()
+                .find(|(tp, _)| *tp == entry.tones_packed)
+            {
+                Some((_, r)) => r.clone(),
+                None => {
+                    let r: Arc<str> = Arc::from(
+                        Self::format_phrase_reading(
+                            &syl_ids[..syl_len as usize],
+                            entry.tones_packed,
+                        )
+                        .as_str(),
+                    );
+                    reading_cache.push((entry.tones_packed, r.clone()));
+                    r
+                }
+            };
             let edge = DagPhraseEdge {
                 start: phrase_start as u16,
                 end: end_pos as u16,
                 text: Arc::from(entry.text),
-                reading: Arc::from(
-                    Self::format_phrase_reading(&syl_ids[..syl_len as usize], entry.tones_packed)
-                        .as_str(),
-                ),
+                reading,
                 base_step_score,
                 raw_entry_score: entry.score,
                 last_syllable_id: last_sid,

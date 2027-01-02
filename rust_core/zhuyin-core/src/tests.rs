@@ -1713,6 +1713,14 @@ fn test_phase4_next_word_prediction_personal_curated_and_privacy() {
     assert!(taipei.iter().any(|w| w == "車站"), "Expected 車站 after 台北, got {:?}", taipei);
     assert!(taipei.iter().any(|w| w == "捷運"), "Expected 捷運 after 台北, got {:?}", taipei);
 
+    // Conversational staples seen in Gboard reference recordings
+    let you = engine.predict_next_words("有", 8);
+    assert_eq!(you.first().map(|s| s.as_str()), Some("沒有"), "有->沒有 first, got {:?}", you);
+    let self_pred = engine.predict_next_words("自己", 8);
+    assert!(self_pred.iter().any(|w| w == "來"), "自己->來, got {:?}", self_pred);
+    let practice = engine.predict_next_words("練習", 8);
+    assert!(practice.iter().any(|w| w == "看看"), "練習->看看, got {:?}", practice);
+
     // Tail-2 fallback on multi-word committed phrase
     let tail_pred = engine.predict_next_words("明天去台北", 6);
     assert!(tail_pred.iter().any(|w| w == "車站"), "Expected tail-2 fallback 車站, got {:?}", tail_pred);

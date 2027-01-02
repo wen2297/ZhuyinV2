@@ -58,7 +58,10 @@ class TouchCalibrator {
             0f
         } else {
             val v = meanDx[b]
-            if (v.isFinite()) v.coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) else 0f
+            // Confidence ramp: partial correction from sample 6, full at 12,
+            // so a consistent thumb bias starts helping within one session.
+            val conf = (counts[b].toFloat() / FULL_CONFIDENCE_SAMPLES).coerceAtMost(1f)
+            if (v.isFinite()) (v * conf).coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) else 0f
         }
         return rawX - dxN * keyWidth
     }
@@ -73,7 +76,8 @@ class TouchCalibrator {
             0f
         } else {
             val v = meanDy[b]
-            if (v.isFinite()) v.coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) else 0f
+            val conf = (counts[b].toFloat() / FULL_CONFIDENCE_SAMPLES).coerceAtMost(1f)
+            if (v.isFinite()) (v * conf).coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) else 0f
         }
         return rawY - dyN * keyHeight
     }
@@ -94,8 +98,9 @@ class TouchCalibrator {
             if (counts[b] < MIN_SAMPLES_TO_ACTIVATE) {
                 0f to 0f
             } else {
-                meanDx[b].coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) to
-                    meanDy[b].coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION)
+                val conf = (counts[b].toFloat() / FULL_CONFIDENCE_SAMPLES).coerceAtMost(1f)
+                (meanDx[b] * conf).coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION) to
+                    (meanDy[b] * conf).coerceIn(-MAX_OFFSET_FRACTION, MAX_OFFSET_FRACTION)
             }
         }
         return (rawX - dxN * keyWidth) to (rawY - dyN * keyHeight)
@@ -115,7 +120,9 @@ class TouchCalibrator {
         val b = bucket.coerceIn(0, BUCKET_COUNT - 1)
         lock.write {
             val nextCount = min(counts[b] + 1, MAX_SAMPLES_PER_BUCKET)
-            val alpha = 1f / nextCount.toFloat()
+            // EMA floor: pure 1/n averaging nearly freezes after ~100 taps,
+            // so a changed grip/posture would take hundreds of taps to relearn.
+            val alpha = maxOf(1f / nextCount.toFloat(), MIN_LEARNING_RATE)
             meanDx[b] = meanDx[b] + alpha * (dxNorm - meanDx[b])
             meanDy[b] = meanDy[b] + alpha * (dyNorm - meanDy[b])
             counts[b] = nextCount
@@ -202,7 +209,9 @@ class TouchCalibrator {
         const val BUCKET_COUNT = 4
         const val MAX_TOTAL_SAMPLES = 800
         const val MAX_SAMPLES_PER_BUCKET = MAX_TOTAL_SAMPLES / BUCKET_COUNT // 200
-        const val MIN_SAMPLES_TO_ACTIVATE = 12
+        const val MIN_SAMPLES_TO_ACTIVATE = 6
+        const val FULL_CONFIDENCE_SAMPLES = 12f
+        const val MIN_LEARNING_RATE = 1f / 48f
         const val MAX_OFFSET_FRACTION = 0.12f
         const val OUTLIER_THRESHOLD = 0.35f
         const val CALIBRATION_FILE_NAME = "touch_calibration.json"

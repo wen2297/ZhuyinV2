@@ -38,6 +38,20 @@ class TouchCalibratorTest {
     }
 
     @Test
+    fun partialCorrectionStartsEarlyAndRelearnsAfterGripChange() {
+        val cal = TouchCalibrator()
+        // 6 consistent taps: partial (half-confidence) correction already on
+        repeat(6) { cal.recordTap(0, 0.10f, 0f, privateMode = false) }
+        val early = cal.adjustX(bucket = 0, rawX = 60f, keyWidth = 100f)
+        assertTrue("early correction should move toward centre, got $early", early in 54f..59f)
+        // Long history then grip flips: EMA floor must relearn within ~100 taps
+        repeat(200) { cal.recordTap(0, 0.10f, 0f, privateMode = false) }
+        repeat(100) { cal.recordTap(0, -0.10f, 0f, privateMode = false) }
+        val relearned = cal.adjustX(bucket = 0, rawX = 50f, keyWidth = 100f)
+        assertTrue("offset should flip sign after grip change, got $relearned", relearned > 52f)
+    }
+
+    @Test
     fun capsTotalSamplesAt800Across4Buckets() {
         val cal = TouchCalibrator()
         for (b in 0 until TouchCalibrator.BUCKET_COUNT) {

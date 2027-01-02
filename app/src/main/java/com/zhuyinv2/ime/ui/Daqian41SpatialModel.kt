@@ -128,8 +128,14 @@ object Daqian41SpatialModel {
     private const val MAX_PHYSICAL_NEIGHBORS = 7
     private const val MAX_SPATIAL_CHOICES = 4
     private const val MAX_SPATIAL_PENALTY_MILLI = -820
-    /** Gentle invisible phonological prior (+140 milli-log10) for legal continuations outside SUC. */
-    private const val PHONOLOGICAL_LEGAL_PRIOR_MILLI = 140
+    /**
+     * Invisible phonological prior (+340 milli-log10) for legal continuations
+     * outside SUC. Raised from 140 after mistouch-injection simulation
+     * (spatial_sim, chat+old481): edge/deep-edge top1 rescue improved in
+     * every scenario; SUC centre taps are unaffected, so exact aim is never
+     * overridden. Relative effect only separates legal vs illegal choices.
+     */
+    private const val PHONOLOGICAL_LEGAL_PRIOR_MILLI = 340
 
     private val allCells: List<KeyCell>
     private val cellLookup: Array<Array<KeyCell?>>
@@ -261,9 +267,9 @@ object Daqian41SpatialModel {
         val neighbors = physicalNeighbors(row, col)
 
         // Invisible Phonological Dynamic Hitbox: after typing a final (`expectingTone == true`),
-        // Row 1's 4 tone keys (ˇ ˋ ˊ ˙) invisibly extend slightly downward into the top 16% rim
+        // Row 1's 4 tone keys (ˇ ˋ ˊ ˙) invisibly extend slightly downward into the top 24% rim
         // of Row 2 keys directly beneath them when that Row 2 key is phonologically illegal.
-        if (expectingTone && row == 1 && normLocalY < 0.16f && !centerLegal) {
+        if (expectingTone && row == 1 && normLocalY < 0.24f && !centerLegal) {
             val toneNbr = neighbors
                 .asSequence()
                 .filter { it.row == 0 && it.key is Daqian41Key.Tone }
