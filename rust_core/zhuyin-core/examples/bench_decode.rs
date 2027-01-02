@@ -168,4 +168,73 @@ fn main() {
         }
         report(&format!("{name} per-key push+snapshot72+json"), v);
     }
+
+    // I-M: actual hot path (top12 + binary ZHB1) 41-key exact vs spatial
+    // mixes vs nine-grid plain. SUC covers central 50%x50% of a key, so a
+    // realistic thumb lands spatial roughly half the time (mix 1-in-2);
+    // once any spatial token exists the lattice stays spatial.
+    for (name, spatial_every) in [
+        ("I 41key exact top12+binary", 0usize),
+        ("J 41key spatial 1-in-2 top12+binary", 2),
+        ("K 41key spatial every key top12+binary", 1),
+    ] {
+        let mut v = Vec::new();
+        for _ in 0..rounds {
+            let mut e = DecoderEngine::new(lex.clone(), LayoutId::Daqian41);
+            for (i, &s) in syms.iter().enumerate() {
+                let t = Instant::now();
+                if spatial_every > 0 && i % spatial_every == 0 {
+                    let choices = [
+                        SpatialChoice { sym_id: s, log_prob_milli: 0 },
+                        SpatialChoice { sym_id: (s + 1) % 37, log_prob_milli: -300 },
+                        SpatialChoice { sym_id: (s + 10) % 37, log_prob_milli: -600 },
+                        SpatialChoice { sym_id: (s + 11) % 37, log_prob_milli: -900 },
+                    ];
+                    e.push_spatial_41(&choices);
+                } else {
+                    e.push_exact_symbol(s);
+                }
+                let snap = e.snapshot(1, 12);
+                std::hint::black_box(zhuyin_core::snapshot_to_binary(&snap));
+                v.push(t.elapsed().as_micros());
+            }
+        }
+        report(name, v);
+    }
+    // L: nine-grid plain hot path for comparison.
+    let mut v = Vec::new();
+    for _ in 0..rounds {
+        let mut e = DecoderEngine::new(lex.clone(), LayoutId::Daqian11);
+        for &k in keys {
+            let t = Instant::now();
+            e.push_fuzzy_key(k);
+            let snap = e.snapshot(1, 12);
+            std::hint::black_box(zhuyin_core::snapshot_to_binary(&snap));
+            v.push(t.elapsed().as_micros());
+        }
+    }
+    report("L 9grid plain top12+binary", v);
+    // M: candidate commit (select) cost in 41-key spatial state: commit
+    // first candidate repeatedly after retyping a short phrase.
+    let mut v = Vec::new();
+    for _ in 0..rounds {
+        let mut e = DecoderEngine::new(lex.clone(), LayoutId::Daqian41);
+        for &s in &syms[..11] {
+            let choices = [
+                SpatialChoice { sym_id: s, log_prob_milli: 0 },
+                SpatialChoice { sym_id: (s + 1) % 37, log_prob_milli: -300 },
+            ];
+            e.push_spatial_41(&choices);
+        }
+        let snap = e.snapshot(1, 12);
+        if let Some(c) = snap.candidates.first() {
+            let (text, consumed) = (c.text.clone(), c.consumed_tokens);
+            let t = Instant::now();
+            e.commit_candidate(&text, consumed);
+            let snap2 = e.snapshot(1, 12);
+            std::hint::black_box(zhuyin_core::snapshot_to_binary(&snap2));
+            v.push(t.elapsed().as_micros());
+        }
+    }
+    report("M 41key commit-candidate+snapshot12+binary", v);
 }

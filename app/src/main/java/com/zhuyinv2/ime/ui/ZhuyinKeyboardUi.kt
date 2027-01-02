@@ -1723,10 +1723,10 @@ private fun Daqian41KeyboardHost(
     onSwitchToPunct: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
-    // Not read in composition: host stays asleep per keystroke; the state
-    // object is only dereferenced inside the tap dispatcher, and each keycap
-    // derives its own isLegal slice.
-    val latestVisual = keycapVisualStateFlow.collectAsState()
+    // Not collected: host stays asleep per keystroke; the dispatcher reads
+    // StateFlow.value directly at tap time, and each key label derives its
+    // own isLegal slice. (collectAsState here kept a collector coroutine
+    // waking on every emission for no composition reader.)
     val curExact by rememberUpdatedState(onExactSymbol)
     val curSpatial by rememberUpdatedState(onSpatial41Key)
     val curTone by rememberUpdatedState(onPushTone)
@@ -1739,7 +1739,7 @@ private fun Daqian41KeyboardHost(
     val dispatchPhoneticTap: (Int, Int, Int, Float, Float, Float, Float) -> Unit =
         remember(touchCalibrator) {
             { rowIdx, colIdx, bucket, stableX, stableY, keyW, keyH ->
-                val v = latestVisual.value
+                val v = keycapVisualStateFlow.value
                 when (
                     val res = Daqian41SpatialModel.resolvePhoneticTouch(
                         row = rowIdx,
@@ -2061,122 +2061,33 @@ private fun Daqian41KeyboardHost(
             )
         }
 
-        // Row 5 (Action Row): 123 | 符 | ， | 空白 (cursor drag) | 。 | ↵/送出
-        val hasTokens41 = hasTokensState(keycapVisualStateFlow)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(hGap),
-        ) {
-            ActionKeyCap(
-                modifier = Modifier
-                    .weight(1.25f)
-                    .fillMaxHeight(),
-                label = "123",
-                fontSizeSp = 13f,
-                backgroundColor = palette.keyActionSurface,
-                textColor = palette.textPrimary,
-                insetFraction = insetFraction,
-                disabled = cursorDragging,
-                onTouchDownHaptic = triggerHaptic,
-                onTap = onSwitchToNumber,
-            )
-            ActionKeyCap(
-                modifier = Modifier
-                    .weight(1.0f)
-                    .fillMaxHeight(),
-                label = "符",
-                fontSizeSp = 14f,
-                backgroundColor = palette.keyActionSurface,
-                textColor = palette.textPrimary,
-                insetFraction = insetFraction,
-                disabled = cursorDragging,
-                onTouchDownHaptic = triggerHaptic,
-                onTap = onSwitchToPunct,
-            )
-            ActionKeyCap(
-                modifier = Modifier
-                    .weight(1.0f)
-                    .fillMaxHeight(),
-                label = "，",
-                fontSizeSp = 17f,
-                backgroundColor = palette.keySurface,
-                textColor = palette.textPrimary,
-                insetFraction = insetFraction,
-                disabled = cursorDragging,
-                onTouchDownHaptic = triggerHaptic,
-                onTap = { onCommitRawSymbol("，") },
-            )
-            SpaceCursorKeyCap(
-                modifier = Modifier
-                    .weight(3.8f)
-                    .fillMaxHeight(),
-                label = when {
-                    cursorDragging -> "◀ 滑動移標 ▶"
-                    hasTokens41 -> "空白 / 一聲"
-                    else -> "空白"
-                },
-                insetFraction = insetFraction,
-                allowCursorDrag = !hasTokens41,
-                onTouchDownHaptic = triggerHaptic,
-                onCursorDragStateChange = onCursorDragStateChange,
-                onCursorMove = onCursorMove,
-                onTap = onCommitPrimaryOrSpace,
-            )
-            ActionKeyCap(
-                modifier = Modifier
-                    .weight(1.0f)
-                    .fillMaxHeight(),
-                label = "。",
-                fontSizeSp = 17f,
-                backgroundColor = palette.keySurface,
-                textColor = palette.textPrimary,
-                insetFraction = insetFraction,
-                disabled = cursorDragging,
-                onTouchDownHaptic = triggerHaptic,
-                onTap = { onCommitRawSymbol("。") },
-            )
-            val idleEnter = enterActionLabel
-            ActionKeyCap(
-                modifier = Modifier
-                    .weight(1.65f)
-                    .fillMaxHeight(),
-                label = if (hasTokens41) "送出" else idleEnter,
-                fontSizeSp = when {
-                    hasTokens41 -> 14f
-                    idleEnter.length >= 3 -> 12.5f
-                    idleEnter.length == 2 -> 14f
-                    else -> 18f
-                },
-                backgroundColor = palette.keyPrimaryAccent,
-                textColor = palette.keyPrimaryOnAccent,
-                insetFraction = insetFraction,
-                disabled = cursorDragging,
-                onTouchDownHaptic = triggerActionHaptic,
-                onTap = onEnter,
-            )
-        }
+        // Row 5 in its own host: hasTokens flips (first key / commit) must
+        // not recompose the 41-key host and wake every keycap.
+        Daqian41ActionRowHost(
+            modifier = Modifier.weight(1f),
+            hGap = hGap,
+            insetFraction = insetFraction,
+            cursorDragging = cursorDragging,
+            enterActionLabel = enterActionLabel,
+            keycapVisualStateFlow = keycapVisualStateFlow,
+            triggerHaptic = triggerHaptic,
+            triggerActionHaptic = triggerActionHaptic,
+            onSwitchToNumber = onSwitchToNumber,
+            onSwitchToPunct = onSwitchToPunct,
+            onCommitRawSymbol = onCommitRawSymbol,
+            onCursorDragStateChange = onCursorDragStateChange,
+            onCursorMove = onCursorMove,
+            onCommitPrimaryOrSpace = onCommitPrimaryOrSpace,
+            onEnter = onEnter,
+        )
     }
-        // Optional glide trail overlay: reads glideTrailPointsState ONLY inside Canvas draw scope
-        // so gliding draws at 120Hz with zero keycap recompositions; points are dropped on release.
-        if (glideTrailEnabled) {
+        // Single overlay Canvas for glide trail + key preview bubble:
+        // two stacked fillMaxSize canvases meant two full-grid layers
+        // invalidated/redrawn on every tap (bubble show/hide) and glide
+        // move. One layer, state read only in draw scope, zero recomposition.
+        if (glideTrailEnabled || keyPreviewEnabled) {
             val trailColor = palette.keyPrimaryAccent.copy(alpha = 0.55f)
             val trailPath = remember { Path() }
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val pts = glideTrailPointsState.value
-                if (pts.size >= 2) {
-                    trailPath.reset()
-                    trailPath.moveTo(pts[0].x, pts[0].y)
-                    for (i in 1 until pts.size) {
-                        trailPath.lineTo(pts[i].x, pts[i].y)
-                    }
-                    drawPath(path = trailPath, color = trailColor, style = Stroke(width = 10f))
-                }
-            }
-        }
-        // Phase 4: Draw-phase 41-key popup preview bubble (ZERO recomposition on key press/release!)
-        if (keyPreviewEnabled) {
             val bubbleBg = palette.keyPrimaryAccent
             val bubbleTextArgb = palette.keyPrimaryOnAccent.toArgb()
             val textPaint = remember(bubbleTextArgb) {
@@ -2188,25 +2099,160 @@ private fun Daqian41KeyboardHost(
                 }
             }
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val b = previewBubbleState.value ?: return@Canvas
-                val bubbleW = (b.widthPx * 1.45f).coerceAtLeast(44.dp.toPx())
-                val bubbleH = 50.dp.toPx()
-                val left = (b.centerX - bubbleW * 0.5f).coerceIn(2.dp.toPx(), (size.width - bubbleW - 2.dp.toPx()).coerceAtLeast(2f))
-                val top = (b.topY - bubbleH - 4.dp.toPx()).coerceAtLeast(2.dp.toPx())
-                drawRoundRect(
-                    color = bubbleBg,
-                    topLeft = Offset(left, top),
-                    size = Size(bubbleW, bubbleH),
-                    cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
-                )
-                textPaint.textSize = 24.sp.toPx()
-                val fm = textPaint.fontMetrics
-                val textY = top + bubbleH * 0.5f - (fm.ascent + fm.descent) * 0.5f
-                drawIntoCanvas { canvas ->
-                    canvas.nativeCanvas.drawText(b.label, left + bubbleW * 0.5f, textY, textPaint)
+                if (glideTrailEnabled) {
+                    val pts = glideTrailPointsState.value
+                    if (pts.size >= 2) {
+                        trailPath.reset()
+                        trailPath.moveTo(pts[0].x, pts[0].y)
+                        for (i in 1 until pts.size) {
+                            trailPath.lineTo(pts[i].x, pts[i].y)
+                        }
+                        drawPath(path = trailPath, color = trailColor, style = Stroke(width = 10f))
+                    }
+                }
+                if (keyPreviewEnabled) {
+                    val b = previewBubbleState.value
+                    if (b != null) {
+                        val bubbleW = (b.widthPx * 1.45f).coerceAtLeast(44.dp.toPx())
+                        val bubbleH = 50.dp.toPx()
+                        val left = (b.centerX - bubbleW * 0.5f).coerceIn(2.dp.toPx(), (size.width - bubbleW - 2.dp.toPx()).coerceAtLeast(2f))
+                        val top = (b.topY - bubbleH - 4.dp.toPx()).coerceAtLeast(2.dp.toPx())
+                        drawRoundRect(
+                            color = bubbleBg,
+                            topLeft = Offset(left, top),
+                            size = Size(bubbleW, bubbleH),
+                            cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
+                        )
+                        textPaint.textSize = 24.sp.toPx()
+                        val fm = textPaint.fontMetrics
+                        val textY = top + bubbleH * 0.5f - (fm.ascent + fm.descent) * 0.5f
+                        drawIntoCanvas { canvas ->
+                            canvas.nativeCanvas.drawText(b.label, left + bubbleW * 0.5f, textY, textPaint)
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+
+/** 41-key action row host: collects only the hasTokens slice. */
+@Composable
+private fun Daqian41ActionRowHost(
+    modifier: Modifier,
+    hGap: Dp,
+    insetFraction: Float,
+    cursorDragging: Boolean,
+    enterActionLabel: String,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    triggerHaptic: () -> Unit,
+    triggerActionHaptic: () -> Unit,
+    onSwitchToNumber: () -> Unit,
+    onSwitchToPunct: () -> Unit,
+    onCommitRawSymbol: (String) -> Unit,
+    onCursorDragStateChange: (Boolean) -> Unit,
+    onCursorMove: (Int) -> Unit,
+    onCommitPrimaryOrSpace: () -> Unit,
+    onEnter: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+
+    // Row 5 (Action Row): 123 | 符 | ， | 空白 (cursor drag) | 。 | ↵/送出
+    val hasTokens41 = hasTokensState(keycapVisualStateFlow)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(modifier),
+        horizontalArrangement = Arrangement.spacedBy(hGap),
+    ) {
+        ActionKeyCap(
+            modifier = Modifier
+                .weight(1.25f)
+                .fillMaxHeight(),
+            label = "123",
+            fontSizeSp = 13f,
+            backgroundColor = palette.keyActionSurface,
+            textColor = palette.textPrimary,
+            insetFraction = insetFraction,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerHaptic,
+            onTap = onSwitchToNumber,
+        )
+        ActionKeyCap(
+            modifier = Modifier
+                .weight(1.0f)
+                .fillMaxHeight(),
+            label = "符",
+            fontSizeSp = 14f,
+            backgroundColor = palette.keyActionSurface,
+            textColor = palette.textPrimary,
+            insetFraction = insetFraction,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerHaptic,
+            onTap = onSwitchToPunct,
+        )
+        ActionKeyCap(
+            modifier = Modifier
+                .weight(1.0f)
+                .fillMaxHeight(),
+            label = "，",
+            fontSizeSp = 17f,
+            backgroundColor = palette.keySurface,
+            textColor = palette.textPrimary,
+            insetFraction = insetFraction,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerHaptic,
+            onTap = { onCommitRawSymbol("，") },
+        )
+        SpaceCursorKeyCap(
+            modifier = Modifier
+                .weight(3.8f)
+                .fillMaxHeight(),
+            label = when {
+                cursorDragging -> "◀ 滑動移標 ▶"
+                hasTokens41 -> "空白 / 一聲"
+                else -> "空白"
+            },
+            insetFraction = insetFraction,
+            allowCursorDrag = !hasTokens41,
+            onTouchDownHaptic = triggerHaptic,
+            onCursorDragStateChange = onCursorDragStateChange,
+            onCursorMove = onCursorMove,
+            onTap = onCommitPrimaryOrSpace,
+        )
+        ActionKeyCap(
+            modifier = Modifier
+                .weight(1.0f)
+                .fillMaxHeight(),
+            label = "。",
+            fontSizeSp = 17f,
+            backgroundColor = palette.keySurface,
+            textColor = palette.textPrimary,
+            insetFraction = insetFraction,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerHaptic,
+            onTap = { onCommitRawSymbol("。") },
+        )
+        val idleEnter = enterActionLabel
+        ActionKeyCap(
+            modifier = Modifier
+                .weight(1.65f)
+                .fillMaxHeight(),
+            label = if (hasTokens41) "送出" else idleEnter,
+            fontSizeSp = when {
+                hasTokens41 -> 14f
+                idleEnter.length >= 3 -> 12.5f
+                idleEnter.length == 2 -> 14f
+                else -> 18f
+            },
+            backgroundColor = palette.keyPrimaryAccent,
+            textColor = palette.keyPrimaryOnAccent,
+            insetFraction = insetFraction,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerActionHaptic,
+            onTap = onEnter,
+        )
     }
 }
 
@@ -2239,22 +2285,12 @@ private fun Daqian41KeyCap(
     onKeyPreviewChange: ((String, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
-    val visualState = keycapVisualStateFlow.collectAsState()
-    val isLegal by remember(label, toneId) {
-        derivedStateOf {
-            val v = visualState.value
-            if (toneId > 0) {
-                !v.hasTokens || (v.validTonesMask and (1 shl (toneId - 1))) != 0
-            } else {
-                BopomofoSymbols.isSymbolBright(v.dimmingMask, label.firstOrNull() ?: ' ')
-            }
-        }
-    }
-    val expandDownward by remember(toneId) {
-        derivedStateOf {
-            toneId > 0 && visualState.value.expectingTone && isLegal
-        }
-    }
+    // Dimming legality is read ONLY inside Daqian41KeyLabel below. Reading it
+    // here recomposed the entire keycap (Box + gesture modifier with its
+    // rememberUpdatedState chain) for every key whose legality flipped —
+    // in 41-key mode that is often 20+ keys per keystroke, the main visual
+    // frame-drop source vs nine-grid's 11 keys. The keycap body now never
+    // reads visual state, so it is skipped on every keystroke.
     val isToneKey = toneId > 0
     val normalBg = if (isToneKey) palette.keyActionSurface else palette.keySurface
     val pressedBg = palette.keySurfacePressed
@@ -2311,8 +2347,19 @@ private fun Daqian41KeyCap(
                 touchCalibrator = touchCalibrator,
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
-                guardDownward = guardDownward && !expandDownward,
-                expandDownward = expandDownward,
+                guardDownward = guardDownward,
+                expandDownwardProvider = remember(toneId, keycapVisualStateFlow) {
+                    {
+                        if (toneId <= 0) {
+                            false
+                        } else {
+                            val v = keycapVisualStateFlow.value
+                            v.expectingTone &&
+                                (!v.hasTokens ||
+                                    (v.validTonesMask and (1 shl (toneId - 1))) != 0)
+                        }
+                    }
+                },
                 rolloverController = rolloverController,
                 palmTouchTracker = palmTouchTracker,
                 rolloverEligible = true,
@@ -2342,19 +2389,46 @@ private fun Daqian41KeyCap(
                     .padding(top = 1.dp, end = 2.5.dp),
             )
         }
-        Text(
-            text = label,
-            color = when {
-                isToneKey && isLegal -> palette.keyPrimaryAccent
-                isLegal -> palette.textPrimary
-                else -> palette.textDimmed
-            },
-            fontSize = if (isToneKey) 17.sp else 16.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            softWrap = false,
+        Daqian41KeyLabel(
+            label = label,
+            toneId = toneId,
+            keycapVisualStateFlow = keycapVisualStateFlow,
         )
     }
+}
+
+/** Leaf label: the only part of a 41-key cap that recomposes on a dimming
+ *  flip, and only when this key's own legality actually changes. */
+@Composable
+private fun Daqian41KeyLabel(
+    label: String,
+    toneId: Int,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+) {
+    val palette = LocalKeyboardPalette.current
+    val visualState = keycapVisualStateFlow.collectAsState()
+    val isLegal by remember(label, toneId, keycapVisualStateFlow) {
+        derivedStateOf {
+            val v = visualState.value
+            if (toneId > 0) {
+                !v.hasTokens || (v.validTonesMask and (1 shl (toneId - 1))) != 0
+            } else {
+                BopomofoSymbols.isSymbolBright(v.dimmingMask, label.firstOrNull() ?: ' ')
+            }
+        }
+    }
+    Text(
+        text = label,
+        color = when {
+            toneId > 0 && isLegal -> palette.keyPrimaryAccent
+            isLegal -> palette.textPrimary
+            else -> palette.textDimmed
+        },
+        fontSize = if (toneId > 0) 17.sp else 16.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        softWrap = false,
+    )
 }
 
 /**
@@ -3138,7 +3212,7 @@ private fun ExpandedCandidateGrid(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (active) palette.keyPrimaryAccent else palette.keyActionSurface)
-                        .clickable {
+                        .instantClickable {
                             triggerHaptic()
                             selectedToneFilter = toneId
                         }
@@ -3158,7 +3232,7 @@ private fun ExpandedCandidateGrid(
                 color = palette.textSecondary,
                 fontSize = 12.sp,
                 modifier = Modifier
-                    .clickable(onClick = onClose)
+                    .instantClickable(onClick = onClose)
                     .padding(horizontal = 6.dp, vertical = 4.dp),
             )
         }
@@ -3242,25 +3316,40 @@ private fun ExpandedCandidatePill(
     onLongPress: (CandidateItem) -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
-    var pressed by remember { mutableStateOf(false) }
+    // Pressed read only in drawBehind: a `var pressed by mutableStateOf`
+    // read in composition recomposed the pill on finger down/up.
+    val pressedState = remember { mutableStateOf(false) }
+    val curItem by rememberUpdatedState(item)
+    val curHaptic by rememberUpdatedState(triggerHaptic)
+    val curTap by rememberUpdatedState(onTap)
+    val curLongPress by rememberUpdatedState(onLongPress)
+    val curPrivate by rememberUpdatedState(isPrivateMode)
+    val onPressedChange = remember { { p: Boolean -> pressedState.value = p } }
+    val handleTap = remember { { curHaptic(); curTap(curItem) } }
+    val handleLongPress = remember {
+        {
+            if (!curPrivate) {
+                curHaptic()
+                curLongPress(curItem)
+            }
+        }
+    }
+    val normalBg = palette.keySurface
+    val pressedBg = palette.keySurfacePressed
 
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(if (pressed) palette.keySurfacePressed else palette.keySurface)
+            .drawBehind {
+                drawRect(if (pressedState.value) pressedBg else normalBg)
+            }
             .candidateTapOrLongPressGesture(
-                itemKey = "exp_${item.text}_${item.consumedTokens}",
-                onPressedChange = { pressed = it },
-                onTap = {
-                    triggerHaptic()
-                    onTap(item)
-                },
-                onLongPress = {
-                    if (!isPrivateMode) {
-                        triggerHaptic()
-                        onLongPress(item)
-                    }
-                },
+                // Slot-stable key: text-based keys restarted the pointerInput
+                // coroutine whenever the candidate at this slot changed.
+                itemKey = "exp_pill",
+                onPressedChange = onPressedChange,
+                onTap = handleTap,
+                onLongPress = handleLongPress,
             )
             .padding(horizontal = horizontalPad, vertical = 8.dp),
     ) {
@@ -4171,7 +4260,10 @@ private fun Modifier.antiSlipInsetGesture(
     onTap: () -> Unit = {},
     onLongPress: (() -> Unit)? = null,
     keyId: String = "",
-    expandDownward: Boolean = false,
+    // Evaluated once at finger-down (not read in composition): the 41-key
+    // tone expansion depends on live visual state, and reading it in the
+    // keycap body recomposed the whole keycap on every dimming flip.
+    expandDownwardProvider: () -> Boolean = { false },
     rolloverController: MultiTouchRolloverController? = null,
     palmTouchTracker: PalmTouchTracker? = null,
     rolloverEligible: Boolean = false,
@@ -4193,7 +4285,7 @@ private fun Modifier.antiSlipInsetGesture(
     val curSwipeDown by rememberUpdatedState(onSwipeDown)
     val curSwipeUp by rememberUpdatedState(onSwipeUp)
     val curGuardDownward by rememberUpdatedState(guardDownward)
-    val curExpandDownward by rememberUpdatedState(expandDownward)
+    val curExpandDownward by rememberUpdatedState(expandDownwardProvider)
     val curGlideEnabled by rememberUpdatedState(glideEnabled)
     val curGlideSequence by rememberUpdatedState(onGlideSequence)
     val curGlideTrail by rememberUpdatedState(onGlideTrailPoint)
@@ -4216,8 +4308,8 @@ private fun Modifier.antiSlipInsetGesture(
             if (disabled) return@awaitEachGesture
             val w = size.width.toFloat().coerceAtLeast(1f)
             val h = size.height.toFloat().coerceAtLeast(1f)
-            val guardDown = curGuardDownward
-            val expandDown = curExpandDownward
+            val expandDown = curExpandDownward()
+            val guardDown = curGuardDownward && !expandDown
             val insetX = w * insetFraction
             val topInsetY = h * insetFraction
             val bottomInsetY = when {
