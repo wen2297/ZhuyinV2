@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -182,6 +184,22 @@ private enum class KeyboardPanelMode {
 }
 
 private val EMPTY_NEXT_WORDS_FLOW: StateFlow<List<String>> = MutableStateFlow(emptyList())
+
+/**
+ * Hot-strip click without ripple: the default ripple runs a ~300ms expanding
+ * animation that keeps redrawing the strip/sidebar on every tap and reads as
+ * visual frame-drop while typing fast. Pressed feedback on real keys is the
+ * instant draw-phase background swap; strip buttons just fire.
+ */
+@Composable
+private fun Modifier.instantClickable(onClick: () -> Unit): Modifier {
+    val interactionSource = remember { MutableInteractionSource() }
+    return this.clickable(
+        interactionSource = interactionSource,
+        indication = null,
+        onClick = onClick,
+    )
+}
 
 /**
  * Layer 1 Lingxi-style minimalist dual-mode (Nine-Grid ⇄ 41-Key Daqian) Zhuyin keyboard UI (Phase 4).
@@ -1016,9 +1034,11 @@ private fun NineGridKeyboardHost(
     onPasteText: (String) -> Unit = onCommitRawSymbol,
 ) {
     val palette = LocalKeyboardPalette.current
-    val visual by keycapVisualStateFlow.collectAsState()
+    // Frame-drop fix: the host does NOT collect keycapVisualState. Collecting
+    // here recomposed the whole grid structure (all rows/modifier chains) on
+    // every keystroke. Leaves below subscribe with derivedStateOf slices, so
+    // only the keycaps/sidebar/action keys whose slice actually changed wake.
     val keyGap = KeyboardLayoutInvariants.KEY_GAP_DP.dp
-    val showHeadSidebar = visual.hasTokens && visual.headSyllables.isNotEmpty()
     // Live key bounds for glide typing; filled during layout only.
     val glideRegistry = remember(layout) { GlideGeometryRegistry() }
 
@@ -1094,30 +1114,15 @@ private fun NineGridKeyboardHost(
         // Lingxi left vertical sidebar: exact legal head syllables for instant
         // disambiguation. The column width is reserved permanently; when idle it
         // shows quick punctuation instead, so keys never resize/shift on compose.
-        if (showHeadSidebar) {
-            LingxiHeadSyllableSidebar(
-                modifier = Modifier
-                    .width(KeyboardLayoutInvariants.headSidebarWidthDp(true).dp)
-                    .fillMaxHeight(),
-                options = visual.headSyllables,
-                triggerHaptic = triggerHaptic,
-                onSelectOption = { opt ->
-                    if (opt.selected) {
-                        onLockHeadSyllable(-1, 0)
-                    } else {
-                        onLockHeadSyllable(opt.syllableId, opt.endToken)
-                    }
-                },
-            )
-        } else {
-            IdleSidebarPunctuation(
-                modifier = Modifier
-                    .width(KeyboardLayoutInvariants.headSidebarWidthDp(false).dp)
-                    .fillMaxHeight(),
-                triggerHaptic = triggerHaptic,
-                onPunctuation = onCommitRawSymbol,
-            )
-        }
+        NineGridSidebarHost(
+            modifier = Modifier
+                .width(KeyboardLayoutInvariants.headSidebarWidthDp(true).dp)
+                .fillMaxHeight(),
+            keycapVisualStateFlow = keycapVisualStateFlow,
+            triggerHaptic = triggerHaptic,
+            onLockHeadSyllable = onLockHeadSyllable,
+            onPunctuation = onCommitRawSymbol,
+        )
 
         Column(
             modifier = Modifier
@@ -1141,7 +1146,6 @@ private fun NineGridKeyboardHost(
                     for (colIdx in 0 until 3) {
                         val spec = layout.gridKeys[colIdx]
                         val bucket = touchCalibrator.bucketForGridCell(0, colIdx)
-                        val dimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, spec.symbols)
                         NineGridKeyCap(
                             modifier = Modifier
                                 .weight(1f)
@@ -1149,7 +1153,7 @@ private fun NineGridKeyboardHost(
                             keySpec = spec,
                             rowIdx = 0,
                             colIdx = colIdx,
-                            keyDimBits = dimBits,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
                             insetFraction = insetFraction,
                             bucket = bucket,
                             rolloverController = rolloverController,
@@ -1194,7 +1198,6 @@ private fun NineGridKeyboardHost(
                     for (colIdx in 3 until 6) {
                         val spec = layout.gridKeys[colIdx]
                         val bucket = touchCalibrator.bucketForGridCell(1, colIdx - 3)
-                        val dimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, spec.symbols)
                         NineGridKeyCap(
                             modifier = Modifier
                                 .weight(1f)
@@ -1202,7 +1205,7 @@ private fun NineGridKeyboardHost(
                             keySpec = spec,
                             rowIdx = 1,
                             colIdx = colIdx - 3,
-                            keyDimBits = dimBits,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
                             insetFraction = insetFraction,
                             bucket = bucket,
                             rolloverController = rolloverController,
@@ -1219,13 +1222,11 @@ private fun NineGridKeyboardHost(
                         )
                     }
                 }
-                SideToneKeyCap(
+                SideToneKeyHost(
                     modifier = Modifier
                         .weight(RIGHT_ACTION_COLUMN_WEIGHT)
                         .fillMaxHeight(),
-                    activeTone = visual.activeTone,
-                    validTonesMask = visual.validTonesMask,
-                    hasTokens = visual.hasTokens,
+                    keycapVisualStateFlow = keycapVisualStateFlow,
                     insetFraction = insetFraction,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
@@ -1249,7 +1250,6 @@ private fun NineGridKeyboardHost(
                     for (colIdx in 6 until 9) {
                         val spec = layout.gridKeys[colIdx]
                         val bucket = touchCalibrator.bucketForGridCell(2, colIdx - 6)
-                        val dimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, spec.symbols)
                         NineGridKeyCap(
                             modifier = Modifier
                                 .weight(1f)
@@ -1257,7 +1257,7 @@ private fun NineGridKeyboardHost(
                             keySpec = spec,
                             rowIdx = 2,
                             colIdx = colIdx - 6,
-                            keyDimBits = dimBits,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
                             insetFraction = insetFraction,
                             bucket = bucket,
                             rolloverController = rolloverController,
@@ -1274,24 +1274,16 @@ private fun NineGridKeyboardHost(
                         )
                     }
                 }
-                ActionKeyCap(
+                ClearOrPeriodKeyHost(
                     modifier = Modifier
                         .weight(RIGHT_ACTION_COLUMN_WEIGHT)
                         .fillMaxHeight(),
-                    label = if (visual.hasTokens) "清空" else "。",
-                    fontSizeSp = if (visual.hasTokens) 15f else 19f,
-                    backgroundColor = palette.keyActionSurface,
-                    textColor = if (visual.hasTokens) palette.textSecondary else palette.textPrimary,
+                    keycapVisualStateFlow = keycapVisualStateFlow,
                     insetFraction = insetFraction,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerHaptic,
-                    onTap = {
-                        if (visual.hasTokens) {
-                            onClearComposing()
-                        } else {
-                            onCommitRawSymbol("。")
-                        }
-                    },
+                    onClearComposing = onClearComposing,
+                    onCommitRawSymbol = onCommitRawSymbol,
                 )
             }
 
@@ -1319,7 +1311,7 @@ private fun NineGridKeyboardHost(
                                 keySpec = k0,
                                 rowIdx = 3,
                                 colIdx = 0,
-                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, k0.symbols),
+                                keycapVisualStateFlow = keycapVisualStateFlow,
                                 insetFraction = insetFraction,
                                 bucket = touchCalibrator.bucketForGridCell(3, 0),
                                 rolloverController = rolloverController,
@@ -1338,13 +1330,9 @@ private fun NineGridKeyboardHost(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight(),
-                                label = when {
-                                    cursorDragging -> "◀ 游標 ▶"
-                                    visual.hasTokens -> "選字"
-                                    else -> "空白"
-                                },
+                                label = spaceKeyLabel(keycapVisualStateFlow, cursorDragging, "◀ 游標 ▶"),
                                 insetFraction = insetFraction,
-                                allowCursorDrag = !visual.hasTokens,
+                                allowCursorDrag = !hasTokensState(keycapVisualStateFlow),
                                 onTouchDownHaptic = triggerHaptic,
                                 onCursorDragStateChange = onCursorDragStateChange,
                                 onCursorMove = onCursorMove,
@@ -1357,7 +1345,7 @@ private fun NineGridKeyboardHost(
                                 keySpec = kv,
                                 rowIdx = 3,
                                 colIdx = 2,
-                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, kv.symbols),
+                                keycapVisualStateFlow = keycapVisualStateFlow,
                                 insetFraction = insetFraction,
                                 bucket = touchCalibrator.bucketForGridCell(3, 2),
                                 rolloverController = rolloverController,
@@ -1382,7 +1370,7 @@ private fun NineGridKeyboardHost(
                                 keySpec = k0,
                                 rowIdx = 3,
                                 colIdx = 0,
-                                keyDimBits = BopomofoSymbols.keyDimBits(visual.dimmingMask, k0.symbols),
+                                keycapVisualStateFlow = keycapVisualStateFlow,
                                 insetFraction = insetFraction,
                                 bucket = touchCalibrator.bucketForGridCell(3, 0),
                                 rolloverController = rolloverController,
@@ -1401,13 +1389,9 @@ private fun NineGridKeyboardHost(
                                 modifier = Modifier
                                     .weight(2f)
                                     .fillMaxHeight(),
-                                label = when {
-                                    cursorDragging -> "◀ 滑動移標 ▶"
-                                    visual.hasTokens -> "選字"
-                                    else -> "空白"
-                                },
+                                label = spaceKeyLabel(keycapVisualStateFlow, cursorDragging, "◀ 滑動移標 ▶"),
                                 insetFraction = insetFraction,
-                                allowCursorDrag = !visual.hasTokens,
+                                allowCursorDrag = !hasTokensState(keycapVisualStateFlow),
                                 onTouchDownHaptic = triggerHaptic,
                                 onCursorDragStateChange = onCursorDragStateChange,
                                 onCursorMove = onCursorMove,
@@ -1419,13 +1403,9 @@ private fun NineGridKeyboardHost(
                                 modifier = Modifier
                                     .weight(3f)
                                     .fillMaxHeight(),
-                                label = when {
-                                    cursorDragging -> "◀ 滑動移標 ▶"
-                                    visual.hasTokens -> "選字"
-                                    else -> "空白"
-                                },
+                                label = spaceKeyLabel(keycapVisualStateFlow, cursorDragging, "◀ 滑動移標 ▶"),
                                 insetFraction = insetFraction,
-                                allowCursorDrag = !visual.hasTokens,
+                                allowCursorDrag = !hasTokensState(keycapVisualStateFlow),
                                 onTouchDownHaptic = triggerHaptic,
                                 onCursorDragStateChange = onCursorDragStateChange,
                                 onCursorMove = onCursorMove,
@@ -1435,20 +1415,12 @@ private fun NineGridKeyboardHost(
                     }
                 }
 
-                val idleEnter = enterActionLabel
-                ActionKeyCap(
+                EnterKeyHost(
                     modifier = Modifier
                         .weight(RIGHT_ACTION_COLUMN_WEIGHT)
                         .fillMaxHeight(),
-                    label = if (visual.hasTokens) "送出" else idleEnter,
-                    fontSizeSp = when {
-                        visual.hasTokens -> 15f
-                        idleEnter.length >= 3 -> 13f
-                        idleEnter.length == 2 -> 15f
-                        else -> 20f
-                    },
-                    backgroundColor = palette.keyPrimaryAccent,
-                    textColor = palette.keyPrimaryOnAccent,
+                    keycapVisualStateFlow = keycapVisualStateFlow,
+                    enterActionLabel = enterActionLabel,
                     insetFraction = insetFraction,
                     disabled = cursorDragging,
                     onTouchDownHaptic = triggerActionHaptic,
@@ -1457,6 +1429,155 @@ private fun NineGridKeyboardHost(
             }
         }
     }
+}
+
+
+/** Leaf slice readers: subscribe to the visual flow but only invalidate when
+ *  the specific slice changes (derivedStateOf), keeping the static grid asleep. */
+@Composable
+private fun hasTokensState(flow: StateFlow<KeycapVisualState>): Boolean {
+    val state = flow.collectAsState()
+    val has by remember(flow) { derivedStateOf { state.value.hasTokens } }
+    return has
+}
+
+@Composable
+private fun spaceKeyLabel(
+    flow: StateFlow<KeycapVisualState>,
+    cursorDragging: Boolean,
+    draggingLabel: String,
+): String {
+    val hasTokens = hasTokensState(flow)
+    return when {
+        cursorDragging -> draggingLabel
+        hasTokens -> "選字"
+        else -> "空白"
+    }
+}
+
+@Composable
+private fun NineGridSidebarHost(
+    modifier: Modifier,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    triggerHaptic: () -> Unit,
+    onLockHeadSyllable: (Int, Int) -> Unit,
+    onPunctuation: (String) -> Unit,
+) {
+    val state = keycapVisualStateFlow.collectAsState()
+    val options by remember(keycapVisualStateFlow) {
+        derivedStateOf {
+            if (state.value.hasTokens) state.value.headSyllables else emptyList()
+        }
+    }
+    if (options.isNotEmpty()) {
+        LingxiHeadSyllableSidebar(
+            modifier = modifier,
+            options = options,
+            triggerHaptic = triggerHaptic,
+            onSelectOption = { opt ->
+                if (opt.selected) {
+                    onLockHeadSyllable(-1, 0)
+                } else {
+                    onLockHeadSyllable(opt.syllableId, opt.endToken)
+                }
+            },
+        )
+    } else {
+        IdleSidebarPunctuation(
+            modifier = modifier,
+            triggerHaptic = triggerHaptic,
+            onPunctuation = onPunctuation,
+        )
+    }
+}
+
+@Composable
+private fun SideToneKeyHost(
+    modifier: Modifier,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    insetFraction: Float,
+    disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
+    onTap: () -> Unit,
+) {
+    val state = keycapVisualStateFlow.collectAsState()
+    val slice by remember(keycapVisualStateFlow) {
+        derivedStateOf {
+            Triple(state.value.activeTone, state.value.validTonesMask, state.value.hasTokens)
+        }
+    }
+    SideToneKeyCap(
+        modifier = modifier,
+        activeTone = slice.first,
+        validTonesMask = slice.second,
+        hasTokens = slice.third,
+        insetFraction = insetFraction,
+        disabled = disabled,
+        onTouchDownHaptic = onTouchDownHaptic,
+        onTap = onTap,
+    )
+}
+
+@Composable
+private fun ClearOrPeriodKeyHost(
+    modifier: Modifier,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    insetFraction: Float,
+    disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
+    onClearComposing: () -> Unit,
+    onCommitRawSymbol: (String) -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    val hasTokens = hasTokensState(keycapVisualStateFlow)
+    val curHas by rememberUpdatedState(hasTokens)
+    val curClear by rememberUpdatedState(onClearComposing)
+    val curRaw by rememberUpdatedState(onCommitRawSymbol)
+    ActionKeyCap(
+        modifier = modifier,
+        label = if (hasTokens) "清空" else "。",
+        fontSizeSp = if (hasTokens) 15f else 19f,
+        backgroundColor = palette.keyActionSurface,
+        textColor = if (hasTokens) palette.textSecondary else palette.textPrimary,
+        insetFraction = insetFraction,
+        disabled = disabled,
+        onTouchDownHaptic = onTouchDownHaptic,
+        onTap = remember {
+            {
+                if (curHas) curClear() else curRaw("。")
+            }
+        },
+    )
+}
+
+@Composable
+private fun EnterKeyHost(
+    modifier: Modifier,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
+    enterActionLabel: String,
+    insetFraction: Float,
+    disabled: Boolean,
+    onTouchDownHaptic: () -> Unit,
+    onTap: () -> Unit,
+) {
+    val palette = LocalKeyboardPalette.current
+    val hasTokens = hasTokensState(keycapVisualStateFlow)
+    ActionKeyCap(
+        modifier = modifier,
+        label = if (hasTokens) "送出" else enterActionLabel,
+        fontSizeSp = when {
+            hasTokens -> 15f
+            enterActionLabel.length >= 3 -> 13f
+            enterActionLabel.length == 2 -> 15f
+            else -> 20f
+        },
+        backgroundColor = palette.keyPrimaryAccent,
+        textColor = palette.keyPrimaryOnAccent,
+        insetFraction = insetFraction,
+        disabled = disabled,
+        onTouchDownHaptic = onTouchDownHaptic,
+        onTap = onTap,
+    )
 }
 
 /**
@@ -1485,7 +1606,7 @@ private fun IdleSidebarPunctuation(
                     .weight(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(palette.keySurface)
-                    .clickable {
+                    .instantClickable {
                         triggerHaptic()
                         onPunctuation(punct)
                     },
@@ -1526,7 +1647,7 @@ private fun LingxiHeadSyllableSidebar(
     ) {
         itemsIndexed(
             items = options,
-            key = { idx, opt -> "${idx}_${opt.syllableId}_${opt.endToken}" },
+            key = { _, opt -> "${opt.syllableId}_${opt.endToken}" },
         ) { _, opt ->
             val currentOpt by rememberUpdatedState(opt)
             val currentSelect by rememberUpdatedState(onSelectOption)
@@ -1538,7 +1659,7 @@ private fun LingxiHeadSyllableSidebar(
                     .background(
                         if (opt.selected) palette.keyPrimaryAccent else palette.keySurface
                     )
-                    .clickable {
+                    .instantClickable {
                         triggerHaptic()
                         currentSelect(currentOpt)
                     },
@@ -1548,7 +1669,7 @@ private fun LingxiHeadSyllableSidebar(
                     text = opt.text,
                     color = if (opt.selected) palette.keyPrimaryOnAccent else palette.textPrimary,
                     fontSize = if (opt.text.length >= 3) 13.sp else 15.sp,
-                    fontWeight = if (opt.selected) FontWeight.Bold else FontWeight.Medium,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -1602,9 +1723,10 @@ private fun Daqian41KeyboardHost(
     onSwitchToPunct: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
-    val visual by keycapVisualStateFlow.collectAsState()
-    val latestVisual = remember { mutableStateOf(KeycapVisualState.EMPTY) }
-    latestVisual.value = visual
+    // Not read in composition: host stays asleep per keystroke; the state
+    // object is only dereferenced inside the tap dispatcher, and each keycap
+    // derives its own isLegal slice.
+    val latestVisual = keycapVisualStateFlow.collectAsState()
     val curExact by rememberUpdatedState(onExactSymbol)
     val curSpatial by rememberUpdatedState(onSpatial41Key)
     val curTone by rememberUpdatedState(onPushTone)
@@ -1738,7 +1860,6 @@ private fun Daqian41KeyboardHost(
                 val bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11)
                 when (key) {
                     is Daqian41Key.Bopomofo -> {
-                        val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, key.symbol)
                         Daqian41KeyCap(
                             modifier = Modifier
                                 .weight(1f)
@@ -1747,10 +1868,9 @@ private fun Daqian41KeyboardHost(
                             colIdx = colIdx,
                             label = key.label,
                             toneId = 0,
-                            isLegal = isLegal,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
                             guardDownward = false,
-                            expandDownward = false,
-                            swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                                    swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                             insetFraction = insetFraction,
                             bucket = bucket,
                             rolloverController = rolloverController,
@@ -1771,9 +1891,6 @@ private fun Daqian41KeyboardHost(
                         )
                     }
                     is Daqian41Key.Tone -> {
-                        val isLegal = !visual.hasTokens ||
-                            (visual.validTonesMask and (1 shl (key.toneId - 1))) != 0
-                        val expandToneDown = visual.expectingTone && isLegal
                         Daqian41KeyCap(
                             modifier = Modifier
                                 .weight(1f)
@@ -1782,9 +1899,8 @@ private fun Daqian41KeyboardHost(
                             colIdx = colIdx,
                             label = key.label,
                             toneId = key.toneId,
-                            isLegal = isLegal,
-                            guardDownward = key.guardDownward && !expandToneDown,
-                            expandDownward = expandToneDown,
+                            keycapVisualStateFlow = keycapVisualStateFlow,
+                            guardDownward = key.guardDownward,
                             swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                             insetFraction = insetFraction,
                             bucket = bucket,
@@ -1819,7 +1935,6 @@ private fun Daqian41KeyboardHost(
             Daqian41Layout.ROW_2.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
                 val bucket = touchCalibrator.bucketForCellFraction(1, 4, colIdx, 10)
-                val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
                 Daqian41KeyCap(
                     modifier = Modifier
                         .weight(1f)
@@ -1828,9 +1943,8 @@ private fun Daqian41KeyboardHost(
                     colIdx = colIdx,
                     label = b.label,
                     toneId = 0,
-                    isLegal = isLegal,
+                    keycapVisualStateFlow = keycapVisualStateFlow,
                     guardDownward = false,
-                    expandDownward = false,
                     swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                     insetFraction = insetFraction,
                     bucket = bucket,
@@ -1863,7 +1977,6 @@ private fun Daqian41KeyboardHost(
             Daqian41Layout.ROW_3.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
                 val bucket = touchCalibrator.bucketForCellFraction(2, 4, colIdx, 10)
-                val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
                 Daqian41KeyCap(
                     modifier = Modifier
                         .weight(1f)
@@ -1872,9 +1985,8 @@ private fun Daqian41KeyboardHost(
                     colIdx = colIdx,
                     label = b.label,
                     toneId = 0,
-                    isLegal = isLegal,
+                    keycapVisualStateFlow = keycapVisualStateFlow,
                     guardDownward = false,
-                    expandDownward = false,
                     swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                     insetFraction = insetFraction,
                     bucket = bucket,
@@ -1907,7 +2019,6 @@ private fun Daqian41KeyboardHost(
             Daqian41Layout.ROW_4.forEachIndexed { colIdx, key ->
                 val b = key as Daqian41Key.Bopomofo
                 val bucket = touchCalibrator.bucketForCellFraction(3, 4, colIdx, 10)
-                val isLegal = BopomofoSymbols.isSymbolBright(visual.dimmingMask, b.symbol)
                 Daqian41KeyCap(
                     modifier = Modifier
                         .weight(1f)
@@ -1916,9 +2027,8 @@ private fun Daqian41KeyboardHost(
                     colIdx = colIdx,
                     label = b.label,
                     toneId = 0,
-                    isLegal = isLegal,
+                    keycapVisualStateFlow = keycapVisualStateFlow,
                     guardDownward = false,
-                    expandDownward = false,
                     swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                     insetFraction = insetFraction,
                     bucket = bucket,
@@ -1952,6 +2062,7 @@ private fun Daqian41KeyboardHost(
         }
 
         // Row 5 (Action Row): 123 | 符 | ， | 空白 (cursor drag) | 。 | ↵/送出
+        val hasTokens41 = hasTokensState(keycapVisualStateFlow)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2003,11 +2114,11 @@ private fun Daqian41KeyboardHost(
                     .fillMaxHeight(),
                 label = when {
                     cursorDragging -> "◀ 滑動移標 ▶"
-                    visual.hasTokens -> "空白 / 一聲"
+                    hasTokens41 -> "空白 / 一聲"
                     else -> "空白"
                 },
                 insetFraction = insetFraction,
-                allowCursorDrag = !visual.hasTokens,
+                allowCursorDrag = !hasTokens41,
                 onTouchDownHaptic = triggerHaptic,
                 onCursorDragStateChange = onCursorDragStateChange,
                 onCursorMove = onCursorMove,
@@ -2031,9 +2142,9 @@ private fun Daqian41KeyboardHost(
                 modifier = Modifier
                     .weight(1.65f)
                     .fillMaxHeight(),
-                label = if (visual.hasTokens) "送出" else idleEnter,
+                label = if (hasTokens41) "送出" else idleEnter,
                 fontSizeSp = when {
-                    visual.hasTokens -> 14f
+                    hasTokens41 -> 14f
                     idleEnter.length >= 3 -> 12.5f
                     idleEnter.length == 2 -> 14f
                     else -> 18f
@@ -2106,9 +2217,8 @@ private fun Daqian41KeyCap(
     colIdx: Int,
     label: String,
     toneId: Int,
-    isLegal: Boolean,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     guardDownward: Boolean,
-    expandDownward: Boolean,
     swipeEnglishDigitsEnabled: Boolean,
     insetFraction: Float,
     bucket: Int,
@@ -2129,6 +2239,22 @@ private fun Daqian41KeyCap(
     onKeyPreviewChange: ((String, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
+    val visualState = keycapVisualStateFlow.collectAsState()
+    val isLegal by remember(label, toneId) {
+        derivedStateOf {
+            val v = visualState.value
+            if (toneId > 0) {
+                !v.hasTokens || (v.validTonesMask and (1 shl (toneId - 1))) != 0
+            } else {
+                BopomofoSymbols.isSymbolBright(v.dimmingMask, label.firstOrNull() ?: ' ')
+            }
+        }
+    }
+    val expandDownward by remember(toneId) {
+        derivedStateOf {
+            toneId > 0 && visualState.value.expectingTone && isLegal
+        }
+    }
     val isToneKey = toneId > 0
     val normalBg = if (isToneKey) palette.keyActionSurface else palette.keySurface
     val pressedBg = palette.keySurfacePressed
@@ -2185,7 +2311,7 @@ private fun Daqian41KeyCap(
                 touchCalibrator = touchCalibrator,
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
-                guardDownward = guardDownward,
+                guardDownward = guardDownward && !expandDownward,
                 expandDownward = expandDownward,
                 rolloverController = rolloverController,
                 palmTouchTracker = palmTouchTracker,
@@ -2224,7 +2350,7 @@ private fun Daqian41KeyCap(
                 else -> palette.textDimmed
             },
             fontSize = if (isToneKey) 17.sp else 16.sp,
-            fontWeight = if (isLegal) FontWeight.Medium else FontWeight.Normal,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             softWrap = false,
         )
@@ -2315,7 +2441,7 @@ private fun SingleLineComposingBar(
                                     Modifier
                                 }
                             )
-                            .clickable { onSegmentTap(seg) }
+                            .instantClickable { onSegmentTap(seg) }
                             .padding(horizontal = 4.dp, vertical = 2.dp),
                     ) {
                         Text(
@@ -2367,7 +2493,7 @@ private fun SingleLineComposingBar(
                 maxLines = 1,
                 modifier = Modifier
                     .padding(start = 8.dp)
-                    .clickable(onClick = onClear),
+                    .instantClickable(onClick = onClear),
             )
         }
     }
@@ -2402,7 +2528,7 @@ private fun ForgetConfirmStrip(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
                 .background(palette.keyPrimaryAccent)
-                .clickable(onClick = onConfirm)
+                .instantClickable(onClick = onConfirm)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
             Text(
@@ -2417,7 +2543,7 @@ private fun ForgetConfirmStrip(
             color = palette.textSecondary,
             fontSize = 13.sp,
             modifier = Modifier
-                .clickable(onClick = onCancel)
+                .instantClickable(onClick = onCancel)
                 .padding(horizontal = 6.dp, vertical = 6.dp),
         )
     }
@@ -2435,7 +2561,7 @@ private fun ToolbarTextButton(label: String, active: Boolean, onClick: () -> Uni
     Box(
         modifier = Modifier
             .fillMaxHeight()
-            .clickable(onClick = onClick)
+            .instantClickable(onClick = onClick)
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -2476,7 +2602,7 @@ private fun MicToolbarButton(
                 if (listening) palette.keyPrimaryAccent.copy(alpha = 0.18f)
                 else Color.Transparent
             )
-            .clickable(onClick = onMicTap),
+            .instantClickable(onClick = onMicTap),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -2543,8 +2669,22 @@ private fun CandidateStrip(
         }
     }
 
-    // Lazy Top-K expansion when user scrolls near the end of the fast 12-candidate strip
-    val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+    // Lazy Top-K expansion when user scrolls near the end of the fast 12-candidate strip.
+    // derivedStateOf: reading layoutInfo directly in composition recomposed the
+    // whole strip on every layout pass (a second recomposition per keystroke).
+    val lastVisibleIdx by remember {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+    }
+    // Stable forwarding lambdas so unchanged candidate chips are skippable
+    // even though the header recreates its callback lambdas each keystroke.
+    val curCandidateClick by rememberUpdatedState(onCandidateClick)
+    val stableCandidateClick = remember { { item: CandidateItem -> curCandidateClick(item) } }
+    val curCandidateLongPress by rememberUpdatedState(onCandidateLongPress)
+    val stableCandidateLongPress = remember { { item: CandidateItem -> curCandidateLongPress(item) } }
+    val curMicTap by rememberUpdatedState(onMicTap)
+    val stableMicTap = remember { { curMicTap() } }
+    val curToggleExpand by rememberUpdatedState(onToggleExpand)
+    val stableToggleExpand = remember { { curToggleExpand() } }
     LaunchedEffect(lastVisibleIdx, candidates.size) {
         if (candidates.size in 8..16 && lastVisibleIdx >= candidates.size - 3) {
             onExpandCandidates()
@@ -2562,7 +2702,7 @@ private fun CandidateStrip(
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .clickable(onClick = onExitFocusEdit)
+                    .instantClickable(onClick = onExitFocusEdit)
                     .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -2580,7 +2720,7 @@ private fun CandidateStrip(
                     .background(palette.hairlineDivider)
             )
             Spacer(modifier = Modifier.weight(1f))
-            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
+            MicToolbarButton(voiceUiState, isPrivateMode, stableMicTap)
         } else if (candidates.isEmpty() && inlineShortcut != null) {
             // Phase 4: Inline text-shortcut replacement pill (e.g. typing `@@` -> email)
             Row(
@@ -2596,7 +2736,7 @@ private fun CandidateStrip(
                         .clip(RoundedCornerShape(16.dp))
                         .background(palette.keyPrimaryAccent.copy(alpha = 0.16f))
                         .border(1.dp, palette.keyPrimaryAccent, RoundedCornerShape(16.dp))
-                        .clickable { onApplyInlineShortcut(inlineShortcut) }
+                        .instantClickable { onApplyInlineShortcut(inlineShortcut) }
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2615,7 +2755,7 @@ private fun CandidateStrip(
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .clickable { nextWordsDismissed = true }
+                    .instantClickable { nextWordsDismissed = true }
                     .padding(horizontal = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -2651,7 +2791,7 @@ private fun CandidateStrip(
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .clickable { onNextWordClick(word) }
+                            .instantClickable { onNextWordClick(word) }
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -2665,7 +2805,7 @@ private fun CandidateStrip(
                     }
                 }
             }
-            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
+            MicToolbarButton(voiceUiState, isPrivateMode, stableMicTap)
         } else if (candidates.isEmpty()) {
             // Idle toolbar: optional smart clipboard OTP pill + scrollable flagship toolbar + quick punct
             Row(
@@ -2692,7 +2832,7 @@ private fun CandidateStrip(
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
-                            modifier = Modifier.clickable {
+                            modifier = Modifier.instantClickable {
                                 onApplyClipboardSuggestion(clipboardSuggestion)
                             },
                         )
@@ -2701,7 +2841,7 @@ private fun CandidateStrip(
                             color = palette.textSecondary,
                             fontSize = 11.sp,
                             modifier = Modifier
-                                .clickable { onDismissClipboardSuggestion(clipboardSuggestion) }
+                                .instantClickable { onDismissClipboardSuggestion(clipboardSuggestion) }
                                 .padding(horizontal = 2.dp),
                         )
                     }
@@ -2709,7 +2849,7 @@ private fun CandidateStrip(
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .clickable(onClick = onToggle41KeyMode)
+                        .instantClickable(onClick = onToggle41KeyMode)
                         .padding(horizontal = 9.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2761,7 +2901,7 @@ private fun CandidateStrip(
                     active = oneHandedMode != OneHandedMode.OFF,
                     onClick = onToggleOneHandedMode,
                 )
-                MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
+                MicToolbarButton(voiceUiState, isPrivateMode, stableMicTap)
                 quickPuncts.forEach { punct ->
                     Box(
                         modifier = Modifier
@@ -2772,7 +2912,7 @@ private fun CandidateStrip(
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .clickable { onPunctuation(punct) }
+                            .instantClickable { onPunctuation(punct) }
                             .padding(horizontal = 11.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -2790,7 +2930,7 @@ private fun CandidateStrip(
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .clickable(onClick = onExitFocusEdit)
+                        .instantClickable(onClick = onExitFocusEdit)
                         .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2828,7 +2968,7 @@ private fun CandidateStrip(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(palette.keyPrimaryAccent.copy(alpha = 0.14f))
                                 .border(1.dp, palette.keyPrimaryAccent, RoundedCornerShape(12.dp))
-                                .clickable { onApplyZhuyinShortcut(sc) }
+                                .instantClickable { onApplyZhuyinShortcut(sc) }
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2861,12 +3001,12 @@ private fun CandidateStrip(
                         item = item,
                         isPrimary = idx == 0,
                         triggerHaptic = triggerHaptic,
-                        onTap = onCandidateClick,
-                        onLongPress = onCandidateLongPress,
+                        onTap = stableCandidateClick,
+                        onLongPress = stableCandidateLongPress,
                     )
                 }
             }
-            MicToolbarButton(voiceUiState, isPrivateMode, onMicTap)
+            MicToolbarButton(voiceUiState, isPrivateMode, stableMicTap)
             // Right-side expand toggle button 「⌄ / ⌃」
             Box(
                 modifier = Modifier
@@ -2878,7 +3018,7 @@ private fun CandidateStrip(
                 modifier = Modifier
                     .width(42.dp)
                     .fillMaxHeight()
-                    .clickable(onClick = onToggleExpand),
+                    .instantClickable(onClick = stableToggleExpand),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -3471,7 +3611,7 @@ private fun NineGridKeyCap(
     keySpec: KeySpec,
     rowIdx: Int,
     colIdx: Int,
-    keyDimBits: Int,
+    keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     insetFraction: Float,
     bucket: Int,
     rolloverController: MultiTouchRolloverController,
@@ -3490,6 +3630,13 @@ private fun NineGridKeyCap(
     val normalBg = palette.keySurface
     val pressedBg = palette.keySurfacePressed
     val pressedState = remember { mutableStateOf(false) }
+    // Only this key's dim bits wake it; other keys' dimming changes skip it.
+    val visualState = keycapVisualStateFlow.collectAsState()
+    val keyDimBits by remember(keySpec) {
+        derivedStateOf {
+            BopomofoSymbols.keyDimBits(visualState.value.dimmingMask, keySpec.symbols)
+        }
+    }
     val keyId = remember(keySpec.keyByte) { "9g_${keySpec.keyByte}" }
     val onPressedChange = remember { { p: Boolean -> pressedState.value = p } }
     val onTapAt = remember(keySpec, rowIdx, colIdx, bucket, onGridTapAt) {
@@ -3545,7 +3692,9 @@ private fun NineGridKeyCap(
                     text = ch.toString(),
                     color = if (isLegal) palette.textPrimary else palette.textDimmed,
                     fontSize = KeyboardLayoutInvariants.symbolFontSizeSp(keySpec.symbols.length).sp,
-                    fontWeight = if (isLegal) FontWeight.Medium else FontWeight.Normal,
+                    // Fixed weight: Medium<->Normal changed glyph widths and
+                    // re-measured the whole row every keystroke (visible flicker).
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
             }
@@ -3622,7 +3771,7 @@ private fun SideToneKeyCap(
                             else -> palette.textDimmed
                         },
                         fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                     )
                 }

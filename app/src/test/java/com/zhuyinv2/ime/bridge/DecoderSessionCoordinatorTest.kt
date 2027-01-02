@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -655,6 +656,33 @@ class DecoderSessionCoordinatorTest {
         advanceUntilIdle()
         assertTrue(coordinator.nextWordPredictions.value.isEmpty())
 
+        coordinator.close()
+    }
+
+    @Test
+    fun publishSkipsEqualBarAndVisualStates() = runTest {
+        // Frame-drop guard: republishing an unchanged snapshot (e.g. clear on
+        // an already-empty composition) must not swap in new state instances,
+        // or Compose collectors wake for a frame with no visual difference.
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val coordinator = DecoderSessionCoordinator(
+            backend = FakeDecoderBackend(),
+            customDispatcher = dispatcher,
+        )
+        coordinator.clear()
+        advanceUntilIdle()
+        val barBefore = coordinator.candidateBarState.value
+        val visualBefore = coordinator.keycapVisualState.value
+
+        coordinator.clear()
+        advanceUntilIdle()
+        assertSame(barBefore, coordinator.candidateBarState.value)
+        assertSame(visualBefore, coordinator.keycapVisualState.value)
+
+        // A real change still publishes.
+        coordinator.pushFuzzyKey('2')
+        advanceUntilIdle()
+        assertTrue(coordinator.candidateBarState.value !== barBefore)
         coordinator.close()
     }
 }

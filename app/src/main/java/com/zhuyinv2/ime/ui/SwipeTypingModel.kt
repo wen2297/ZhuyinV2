@@ -40,9 +40,16 @@ class GlideGeometryRegistry {
     private val cells = LinkedHashMap<String, GlideCell>(48)
 
     fun register(keyId: String, left: Float, top: Float, right: Float, bottom: Float) {
-        if (right > left && bottom > top) {
-            cells[keyId] = GlideCell(keyId, left, top, right, bottom)
+        if (right <= left || bottom <= top) return
+        // onGloballyPositioned fires on every layout pass; unchanged bounds
+        // must not churn the map (allocation + hash) on the typing hot path.
+        val existing = cells[keyId]
+        if (existing != null && existing.left == left && existing.top == top &&
+            existing.right == right && existing.bottom == bottom
+        ) {
+            return
         }
+        cells[keyId] = GlideCell(keyId, left, top, right, bottom)
     }
 
     fun cell(keyId: String): GlideCell? = cells[keyId]

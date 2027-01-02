@@ -45,7 +45,7 @@ private fun lightKeyboardPalette(accent: Color): KeyboardPalette = KeyboardPalet
     keyPrimaryOnAccent = Color.White,
     textPrimary = Color(0xFF14171F),
     textSecondary = Color(0xFF5A6270),
-    textDimmed = Color(0xFF14171F).copy(alpha = 0.24f),
+    textDimmed = Color(0xFF14171F).copy(alpha = 0.36f),
     hairlineDivider = Color(0xFFDCE1EA),
 )
 
@@ -59,7 +59,7 @@ private fun amoledDarkKeyboardPalette(accent: Color): KeyboardPalette = Keyboard
     keyPrimaryOnAccent = Color(0xFF000000),
     textPrimary = Color(0xFFF4F6FA),
     textSecondary = Color(0xFF9AA3B2),
-    textDimmed = Color(0xFFF4F6FA).copy(alpha = 0.22f),
+    textDimmed = Color(0xFFF4F6FA).copy(alpha = 0.34f),
     hairlineDivider = Color(0xFF262930),
 )
 

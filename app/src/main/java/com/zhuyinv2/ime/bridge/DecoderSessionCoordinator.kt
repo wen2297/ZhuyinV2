@@ -573,8 +573,19 @@ class DecoderSessionCoordinator(
             _nextWordPredictions.value = emptyList()
         }
         _snapshot.value = snap
-        _candidateBarState.value = snap.toCandidateBarState()
-        _keycapVisualState.value = snap.toKeycapVisualState()
+        // Publish only on real change: assigning an equal-but-new state object
+        // still allocates and can wake collectors for a frame with no visual
+        // difference (perceived micro-jank). StateFlow equality would drop the
+        // emission anyway; skipping the assignment keeps instances stable so
+        // Compose skipping sees identical params.
+        val bar = snap.toCandidateBarState()
+        if (bar != _candidateBarState.value) {
+            _candidateBarState.value = bar
+        }
+        val visual = snap.toKeycapVisualState()
+        if (visual != _keycapVisualState.value) {
+            _keycapVisualState.value = visual
+        }
     }
 
     private fun publishIfCurrent(
