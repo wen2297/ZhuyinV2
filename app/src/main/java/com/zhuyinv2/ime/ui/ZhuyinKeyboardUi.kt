@@ -2156,7 +2156,7 @@ private fun Daqian41KeyCap(
     val onSwipeUp = remember(swipeUpText, onRawSymbol) {
         swipeUpText?.let { text -> { onRawSymbol(text) } }
     }
-    val onPressedChange = remember(keyId, label, onKeyPreviewChange) {
+    val onPressedChange: (Boolean) -> Unit = remember(keyId, label, onKeyPreviewChange) {
         { p: Boolean ->
             pressedState.value = p
             onKeyPreviewChange?.invoke(keyId, label, p)
