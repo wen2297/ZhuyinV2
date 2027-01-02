@@ -169,7 +169,7 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 3A (Flagship Fluidity & 41-Key 5-Layer Anti-Mistouch)
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 3B (120Hz Zero-Jank Fluidity Sprint)
 
           - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
           - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
@@ -178,11 +178,11 @@ jobs:
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
           - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 chewing_v4 台灣同音碰撞 Bigram）
-          - **Phase 3A 旗艦升級亮點**:
-            1. **雙拇指多點滾動連打（Multi-Touch Rollover）＋ 掌觸過濾**：以持久化 \`PointerId\` 追蹤多指，第二指落下即刻 Early Commit 前鍵並凍結穩定接觸座標，攔截異常大面積掌觸與系統 \`FLAG_CANCELED\` 鬼鍵。
-            2. **零額外 IPC 左上下文鏡像（\`LeftContextMirror\`）**：優先讀取 \`EditorInfoCompat.getInitialTextBeforeCursor\`，打字與送字全程本機鏡像維護（收斂至 6 字元最佳視窗），僅於游標突變時背景非同步重同步。
-            3. **41 鍵音韻動態隱形熱區（25% SUC）＋ 空間 × 語言聯合解碼**：嚴守視覺—觸控分離鐵律；25% 中心錨點鎖定禁止劫持、嚴格物理鄰居鍵過濾，邊緣偏移送入 Rust 加權音節格（\`log P_SM + λ log P_LM\`）正面瓦解右側韻母欄水平碰撞。
-            4. **個人學習防污染 ＋ 可開關 41 鍵上下滑直出英數**：新增 3 秒退格撤銷回滾、高歧義結尾詞（嗎／吧／啊／呢／喔）雙次記憶門檻，以及設定頁可切換之雙門檻上下滑直出英數手勢。
+          - **Phase 3B 流暢度與零卡頓全套升級**:
+            1. **Compose UI 零重組優化**：全面移除已棄用 \`Modifier.composed\`；所有鍵帽壓下改用 Draw Phase \`drawBehind\` 零重組高亮；41 鍵與九宮格回呼完全穩定化讓未變鍵帽 100% 跳過重組；候選列改用槽位穩定 key 複用協程，組字列常駐不拆樹。
+            2. **\`ZHB1\` 精簡二進位快照 ＋ 兩段式懶載入（\`topK = 12 / 72\`）**：熱路徑僅運算並以 \`ByteBuffer\` 零 \`JSONObject\` 解析前 12 筆候選（封包縮小 10×+、大幅消除 GC 抖動），展開 \`⌄\` 或滑至尾端時才按需拉取 72 筆。
+            3. **41 鍵 O(1) 增量式 DP**：確定性切分與空間加權音節格皆升級為增量推入／退格，長句打字不隨長度 O(N²) 變慢。
+            4. **排程與 Binder IPC 降噪**：解碼執行緒提升至 \`THREAD_PRIORITY_DISPLAY\`、啟動背景預熱 mmap 熱頁（\`warm_up()\`），並以無鎖合併去重確保每幀最多 1 次 \`setComposingText\` Binder IPC，新增 \`jni_parse\` / \`ic_composing\` 分段延遲診斷。
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -190,10 +190,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (Phase 3A)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 3B)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (Phase 3A)" \
+              --title "ZhuyinV2 Latest (Phase 3B)" \
               --notes "$NOTES" \
               --latest
           fi

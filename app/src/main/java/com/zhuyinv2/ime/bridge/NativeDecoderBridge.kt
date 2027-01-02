@@ -67,6 +67,8 @@ interface DecoderBackend {
     fun exportPersonalJson(): String?
     fun importPersonalJson(json: String, replace: Boolean): Int
     fun clear(sessionId: Long, topK: Int): DecodeSnapshot?
+    fun getSnapshot(sessionId: Long, topK: Int): DecodeSnapshot? = null
+    fun warmUp() {}
     fun close()
 
     /** Advance state without decoding a snapshot (burst coalescing).
@@ -229,11 +231,25 @@ object NativeDecoderBridge {
     external fun nativeMutateOnly(handle: Long, op: Int, arg: Int)
 
     @JvmStatic
+    external fun nativeGetSnapshot(handle: Long, sessionId: Long, topK: Int): ByteArray?
+
+    @JvmStatic
+    external fun nativeWarmUp(handle: Long)
+
+    @JvmStatic
     external fun nativeIsLoaded(handle: Long): Boolean
 }
 
 class JniDecoderBackend : DecoderBackend {
     private var handle: Long = 0L
+
+    private fun parseSnapshotBytes(bytes: ByteArray?): DecodeSnapshot? {
+        if (bytes == null || bytes.isEmpty()) return null
+        val t0 = System.nanoTime()
+        val snap = DecodeSnapshot.fromWireBytes(bytes)
+        LatencyRecorder.recordNs(LatencyRecorder.Stage.JNI_PARSE, t0)
+        return snap
+    }
 
     override val isReady: Boolean
         get() = NativeDecoderBridge.libraryLoaded && handle != 0L && NativeDecoderBridge.nativeIsLoaded(handle)
@@ -254,7 +270,7 @@ class JniDecoderBackend : DecoderBackend {
 
     override fun setLayout(layoutId: Int, sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeSetLayout(handle, layoutId, sessionId, topK)
         )
     }
@@ -273,14 +289,14 @@ class JniDecoderBackend : DecoderBackend {
 
     override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativePushFuzzyKey(handle, keyByte, sessionId, topK)
         )
     }
 
     override fun pushExactSymbol(symId: Int, sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativePushExactSymbol(handle, symId, sessionId, topK)
         )
     }
@@ -293,7 +309,7 @@ class JniDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot? {
         if (handle == 0L || count <= 0) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativePushSpatial41(
                 handle,
                 symIds,
@@ -319,7 +335,7 @@ class JniDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot? {
         if (handle == 0L || count <= 0) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativePushSpatialKey(
                 handle,
                 keyBytes,
@@ -344,21 +360,21 @@ class JniDecoderBackend : DecoderBackend {
 
     override fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeCycleTone(handle, sessionId, topK)
         )
     }
 
     override fun pushTone(tone: Int, sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativePushTone(handle, tone, sessionId, topK)
         )
     }
 
     override fun backspace(sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeBackspace(handle, sessionId, topK)
         )
     }
@@ -370,7 +386,7 @@ class JniDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeCommitCandidate(
                 handle,
                 text.toByteArray(Charsets.UTF_8),
@@ -388,7 +404,7 @@ class JniDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeSetFocusSpan(handle, startToken, endToken, sessionId, topK)
         )
     }
@@ -402,7 +418,7 @@ class JniDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeLockSpan(
                 handle,
                 startToken,
@@ -422,7 +438,7 @@ class JniDecoderBackend : DecoderBackend {
         topK: Int,
     ): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeLockHeadSyllable(
                 handle,
                 syllableId,
@@ -435,7 +451,7 @@ class JniDecoderBackend : DecoderBackend {
 
     override fun forgetCandidate(text: String, sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeForgetCandidate(
                 handle,
                 text.toByteArray(Charsets.UTF_8),
@@ -462,9 +478,22 @@ class JniDecoderBackend : DecoderBackend {
 
     override fun clear(sessionId: Long, topK: Int): DecodeSnapshot? {
         if (handle == 0L) return null
-        return DecodeSnapshot.fromUtf8Json(
+        return parseSnapshotBytes(
             NativeDecoderBridge.nativeClear(handle, sessionId, topK)
         )
+    }
+
+    override fun getSnapshot(sessionId: Long, topK: Int): DecodeSnapshot? {
+        if (handle == 0L) return null
+        return parseSnapshotBytes(
+            NativeDecoderBridge.nativeGetSnapshot(handle, sessionId, topK)
+        )
+    }
+
+    override fun warmUp() {
+        if (handle != 0L) {
+            NativeDecoderBridge.nativeWarmUp(handle)
+        }
     }
 
     override fun mutateOnly(op: Int, arg: Int) {

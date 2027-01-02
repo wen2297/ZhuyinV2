@@ -127,3 +127,91 @@ fn push_json_str(out: &mut String, s: &str) {
     }
     out.push('"');
 }
+
+/// Magic header for compact little-endian binary DecodeSnapshot wire format (Phase 3B).
+/// Eliminates `org.json.JSONObject` allocation & GC churn on Android hot keystroke path.
+pub const SNAPSHOT_BINARY_MAGIC: &[u8; 4] = b"ZHB1";
+
+#[inline]
+fn push_len_utf8(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&bytes[..len]);
+}
+
+/// Serialize a `DecodeSnapshot` into compact little-endian binary (`ZHB1`).
+/// Typically ~350–500 bytes for `top_k = 12` (vs ~7 KB JSON) with zero escaping or HashMap overhead.
+pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
+    let est = 64
+        + snap.composing_reading.len()
+        + snap.head_syllables.len() * 16
+        + snap.segments.len() * 24
+        + snap.candidates.len() * 32;
+    let mut out = Vec::with_capacity(est);
+
+    // Fixed 30-byte header
+    out.extend_from_slice(SNAPSHOT_BINARY_MAGIC);
+    out.extend_from_slice(&snap.session_id.to_le_bytes());
+    out.push(snap.layout as u8);
+    out.push(snap.valid_tones_mask);
+    out.push(snap.active_tone);
+    out.push(if snap.expecting_tone { 1u8 } else { 0u8 });
+    out.extend_from_slice(&snap.dimming_mask.to_le_bytes());
+    out.extend_from_slice(&(snap.token_count.min(u16::MAX as usize) as u16).to_le_bytes());
+    let f_start: i16 = snap
+        .focus_start
+        .map(|v| v.min(i16::MAX as usize) as i16)
+        .unwrap_or(-1);
+    let f_end: i16 = snap
+        .focus_end
+        .map(|v| v.min(i16::MAX as usize) as i16)
+        .unwrap_or(-1);
+    out.extend_from_slice(&f_start.to_le_bytes());
+    out.extend_from_slice(&f_end.to_le_bytes());
+
+    // Composing reading
+    push_len_utf8(&mut out, &snap.composing_reading);
+
+    // Head syllables
+    let hs_count = snap.head_syllables.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(hs_count as u16).to_le_bytes());
+    for hs in snap.head_syllables.iter().take(hs_count) {
+        out.extend_from_slice(&hs.syllable_id.to_le_bytes());
+        out.extend_from_slice(&(hs.end_token.min(u16::MAX as usize) as u16).to_le_bytes());
+        out.push(if hs.selected { 1u8 } else { 0u8 });
+        push_len_utf8(&mut out, &hs.text);
+    }
+
+    // Segments
+    let seg_count = snap.segments.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(seg_count as u16).to_le_bytes());
+    for seg in snap.segments.iter().take(seg_count) {
+        out.extend_from_slice(&(seg.start_token.min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&(seg.end_token.min(u16::MAX as usize) as u16).to_le_bytes());
+        out.push(if seg.locked { 1u8 } else { 0u8 });
+        push_len_utf8(&mut out, &seg.text);
+        push_len_utf8(&mut out, &seg.reading);
+    }
+
+    // Candidates
+    let cand_count = snap.candidates.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(cand_count as u16).to_le_bytes());
+    for c in snap.candidates.iter().take(cand_count) {
+        out.extend_from_slice(&(c.start_token.min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&(c.consumed_tokens.min(u16::MAX as usize) as u16).to_le_bytes());
+        let mut flags = 0u8;
+        if c.is_full_sentence {
+            flags |= 1;
+        }
+        if c.is_correction {
+            flags |= 2;
+        }
+        out.push(flags);
+        push_len_utf8(&mut out, &c.text);
+        push_len_utf8(&mut out, &c.reading);
+    }
+
+    out
+}
+

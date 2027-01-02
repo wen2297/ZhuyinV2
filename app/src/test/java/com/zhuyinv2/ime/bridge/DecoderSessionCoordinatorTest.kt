@@ -25,11 +25,29 @@ internal class FakeDecoderBackend : DecoderBackend {
     var mutateOnlyCount: Int = 0
     val spatial41Log = mutableListOf<String>()
     val spatialKeyLog = mutableListOf<String>()
+    val requestedTopKs = mutableListOf<Int>()
     var revertCount: Int = 0
+    var warmUpCount: Int = 0
     var remainingAfterPartialCommit: DecodeSnapshot? = null
 
     override fun initFromFd(fd: Int, offset: Long, length: Long, layoutId: Int): Boolean = true
     override fun initFromPath(path: String, layoutId: Int): Boolean = true
+    override fun warmUp() {
+        warmUpCount++
+    }
+
+    override fun getSnapshot(sessionId: Long, topK: Int): DecodeSnapshot {
+        requestedTopKs.add(topK)
+        val cands = (1..topK.coerceAtMost(24)).map { i ->
+            CandidateItem("詞$i", "ㄘˊ", activeTokenCount.coerceAtLeast(1), i == 1)
+        }
+        return DecodeSnapshot(
+            sessionId = sessionId,
+            composingReading = "expanded-$topK",
+            tokenCount = activeTokenCount,
+            candidates = cands,
+        )
+    }
 
     override fun setLayout(layoutId: Int, sessionId: Long, topK: Int): DecodeSnapshot {
         callLog.add("layout:$layoutId")
@@ -111,6 +129,7 @@ internal class FakeDecoderBackend : DecoderBackend {
 
     override fun pushFuzzyKey(keyByte: Int, sessionId: Long, topK: Int): DecodeSnapshot {
         snapshotDecodeCount++
+        requestedTopKs.add(topK)
         val ch = keyByte.toChar()
         callLog.add("key:$ch:sid=$sessionId")
         activeTokenCount += 1
@@ -492,6 +511,116 @@ class DecoderSessionCoordinatorTest {
         advanceUntilIdle()
         assertTrue(fake.callLog.any { it.startsWith("key:7:") })
         assertEquals(2, fake.spatialKeyLog.size)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun phase3bBinaryWireFormatZhb1RoundTripAndLazyTopKExpansion() = runTest {
+        // 1. Construct a valid ZHB1 compact little-endian binary payload matching Rust snapshot_to_binary
+        val readingBytes = "ㄧㄡ ㄏㄨㄚˋ".toByteArray(Charsets.UTF_8)
+        val headTextBytes = "ㄊㄞ".toByteArray(Charsets.UTF_8)
+        val segTextBytes = "優化".toByteArray(Charsets.UTF_8)
+        val cand1Text = "優化".toByteArray(Charsets.UTF_8)
+        val cand2Text = "演算法".toByteArray(Charsets.UTF_8)
+        val cand2Read = "ㄧㄢˇ ㄙㄨㄢˋ ㄈㄚˇ".toByteArray(Charsets.UTF_8)
+
+        val buf = java.nio.ByteBuffer.allocate(512).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.put('Z'.code.toByte()).put('H'.code.toByte()).put('B'.code.toByte()).put('1'.code.toByte())
+        buf.putLong(77L) // sessionId
+        buf.put(3.toByte()) // layout = DAQIAN_41
+        buf.put(0x1F.toByte()) // validTonesMask
+        buf.put(4.toByte()) // activeTone
+        buf.put(1.toByte()) // flags: expectingTone = true
+        buf.putLong(0x1F_FFFF_FFFFL) // dimmingMask
+        buf.putShort(6.toShort()) // tokenCount
+        buf.putShort(0.toShort()) // focusStart
+        buf.putShort(6.toShort()) // focusEnd
+
+        fun putUtf8(b: ByteArray) {
+            buf.putShort(b.size.toShort())
+            buf.put(b)
+        }
+        putUtf8(readingBytes)
+
+        // 2 head syllables (with 1 duplicate to verify dedup)
+        buf.putShort(2.toShort())
+        repeat(2) {
+            buf.putShort(312.toShort()) // sid
+            buf.putShort(2.toShort()) // endToken
+            buf.put(1.toByte()) // selected = true
+            putUtf8(headTextBytes)
+        }
+
+        // 1 segment
+        buf.putShort(1.toShort())
+        buf.putShort(0.toShort())
+        buf.putShort(6.toShort())
+        buf.put(1.toByte()) // locked = true
+        putUtf8(segTextBytes)
+        putUtf8(readingBytes)
+
+        // 2 candidates (startToken u16 + consumedTokens u16 + flags u8 + text + reading)
+        buf.putShort(2.toShort())
+        buf.putShort(0.toShort()) // startToken
+        buf.putShort(6.toShort()) // consumed
+        buf.put(1.toByte()) // full = true, correction = false
+        putUtf8(cand1Text)
+        putUtf8(readingBytes)
+
+        buf.putShort(2.toShort()) // startToken (segment candidate after locked prefix)
+        buf.putShort(6.toShort()) // consumed
+        buf.put(3.toByte()) // full = true, correction = true
+        putUtf8(cand2Text)
+        putUtf8(cand2Read)
+
+        val wireBytes = ByteArray(buf.position())
+        buf.flip()
+        buf.get(wireBytes)
+
+        val parsed = DecodeSnapshot.fromWireBytes(wireBytes)
+        assertNotNull(parsed)
+        assertEquals(77L, parsed!!.sessionId)
+        assertEquals(3, parsed.layoutId)
+        assertEquals(4, parsed.activeTone)
+        assertTrue(parsed.expectingTone)
+        assertEquals("ㄧㄡ ㄏㄨㄚˋ", parsed.composingReading)
+        assertEquals(6, parsed.tokenCount)
+        assertTrue(parsed.isFocusEditing)
+        assertEquals(1, parsed.headSyllables.size) // deduplicated!
+        assertEquals("ㄊㄞ", parsed.headSyllables[0].text)
+        assertTrue(parsed.headSyllables[0].selected)
+        assertEquals(1, parsed.segments.size)
+        assertEquals("優化", parsed.segments[0].text)
+        assertTrue(parsed.segments[0].locked)
+        assertEquals(2, parsed.candidates.size)
+        assertEquals("優化", parsed.candidates[0].text)
+        assertEquals(0, parsed.candidates[0].startToken)
+        assertTrue(parsed.candidates[0].isFullSentence)
+        assertFalse(parsed.candidates[0].isCorrection)
+        assertEquals("演算法", parsed.candidates[1].text)
+        assertEquals(2, parsed.candidates[1].startToken)
+        assertTrue(parsed.candidates[1].isCorrection)
+
+        // 2. Lazy Top-K expansion: fast keystroke requests topK=12; expandCandidates() requests topK=72
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fake = FakeDecoderBackend()
+        val coordinator = DecoderSessionCoordinator(backend = fake, customDispatcher = dispatcher)
+
+        coordinator.pushFuzzyKey('1')
+        advanceUntilIdle()
+        assertEquals(listOf(DecoderSessionCoordinator.DEFAULT_FAST_TOP_K), fake.requestedTopKs)
+
+        coordinator.expandCandidates()
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                DecoderSessionCoordinator.DEFAULT_FAST_TOP_K,
+                DecoderSessionCoordinator.EXPANDED_TOP_K,
+            ),
+            fake.requestedTopKs,
+        )
+        assertTrue(coordinator.candidateBarState.value.candidates.size > 12)
 
         coordinator.close()
     }

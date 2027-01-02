@@ -4,7 +4,8 @@ use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use zhuyin_core::{
-    snapshot_to_json, DecoderEngine, LayoutId, SpatialChoice, SpatialKeyChoice, StaticLexicon,
+    snapshot_to_binary, DecodeSnapshot, DecoderEngine, LayoutId, SpatialChoice, SpatialKeyChoice,
+    StaticLexicon,
 };
 
 struct NativeHandle {
@@ -13,6 +14,14 @@ struct NativeHandle {
 
 fn to_utf8_byte_array<'local>(env: &JNIEnv<'local>, s: &str) -> jbyteArray {
     match env.byte_array_from_slice(s.as_bytes()) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn to_snapshot_bytes<'local>(env: &JNIEnv<'local>, snap: &DecodeSnapshot) -> jbyteArray {
+    let bytes = snapshot_to_binary(snap);
+    match env.byte_array_from_slice(&bytes) {
         Ok(arr) => arr.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
@@ -114,8 +123,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSe
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.set_layout(LayoutId::from_u8(layout_id as u8));
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -173,8 +182,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.push_fuzzy_key((key_byte & 0xFF) as u8);
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -196,8 +205,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.push_exact_symbol((sym_id & 0xFF) as u8);
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -216,8 +225,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCy
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let _ = h.engine.cycle_tone();
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -237,8 +246,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let _ = h.engine.push_tone((tone & 0xFF) as u8);
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -257,8 +266,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeBa
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let _ = h.engine.pop_token();
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -283,8 +292,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCo
         let text = read_utf8_bytes(&env, &text_utf8).unwrap_or_default();
         h.engine
             .commit_candidate(&text, consumed_tokens.max(0) as usize);
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -313,8 +322,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSe
                 .engine
                 .set_focus_span(start_token as usize, end_token as usize);
         }
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -343,8 +352,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLo
                 .engine
                 .lock_span(start_token as usize, end_token as usize, &text, &reading);
         }
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -373,8 +382,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLo
                 .engine
                 .lock_head_syllable(syllable_id as u16, end_token as usize);
         }
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -397,8 +406,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeFo
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let text = read_utf8_bytes(&env, &text_utf8).unwrap_or_default();
         let _ = h.engine.forget_candidate(&text);
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -464,8 +473,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCl
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.clear();
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -564,8 +573,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         if !choices.is_empty() {
             h.engine.push_spatial_41(&choices);
         }
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -668,8 +677,8 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         if !choices.is_empty() {
             h.engine.push_spatial_key(&choices);
         }
-        let json = snapshot_to_json(&h.engine.snapshot(session_id as u64, top_k.max(1) as usize));
-        to_utf8_byte_array(&env, &json)
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -693,6 +702,44 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeMu
         let choices = read_spatial_key_choices(&env, &key_bytes, &log_probs, count);
         if !choices.is_empty() {
             h.engine.push_spatial_key(&choices);
+        }
+    }));
+}
+
+/// Phase 3B: On-demand snapshot fetch (e.g. expanding from fast topK=12 to full topK=72
+/// only when the user opens the expanded candidate grid or scrolls past the fast strip).
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeGetSnapshot<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Phase 3B: Pre-faults hot mmap pages into RAM off the main thread right after initialization.
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeWarmUp<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle != 0 {
+            let h = unsafe { &*(handle as *const NativeHandle) };
+            h.engine.warm_up();
         }
     }));
 }

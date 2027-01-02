@@ -20,6 +20,8 @@ object LatencyRecorder {
         LAYOUT_SWITCH("layout_switch"),
         CLEAR("clear"),
         STARTUP("startup"),
+        JNI_PARSE("jni_parse"),
+        IC_COMPOSING("ic_composing"),
     }
 
     private const val CAPACITY = 256

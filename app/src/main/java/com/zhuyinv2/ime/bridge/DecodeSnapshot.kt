@@ -2,6 +2,8 @@ package com.zhuyinv2.ime.bridge
 
 import androidx.compose.runtime.Immutable
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 object BopomofoSymbols {
     const val ALL_SYMBOLS: String = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ"
@@ -329,6 +331,143 @@ data class DecodeSnapshot(
 
     companion object {
         val EMPTY = DecodeSnapshot()
+
+        private const val BINARY_MAGIC_0 = 0x5A.toByte() // 'Z'
+        private const val BINARY_MAGIC_1 = 0x48.toByte() // 'H'
+        private const val BINARY_MAGIC_2 = 0x42.toByte() // 'B'
+        private const val BINARY_MAGIC_3 = 0x31.toByte() // '1'
+
+        /**
+         * Parses a JNI snapshot wire payload: automatically uses the zero-GC `ZHB1` binary
+         * decoder when the 4-byte magic matches, and falls back to UTF-8 JSON for legacy/test payloads.
+         */
+        fun fromWireBytes(bytes: ByteArray?): DecodeSnapshot? {
+            if (bytes == null || bytes.isEmpty()) return null
+            if (bytes.size >= 30 &&
+                bytes[0] == BINARY_MAGIC_0 &&
+                bytes[1] == BINARY_MAGIC_1 &&
+                bytes[2] == BINARY_MAGIC_2 &&
+                bytes[3] == BINARY_MAGIC_3
+            ) {
+                return fromBinary(bytes)
+            }
+            return fromUtf8Json(bytes)
+        }
+
+        /**
+         * Zero-JSONObject compact little-endian binary parser matching Rust `snapshot_to_binary` (`ZHB1`).
+         */
+        fun fromBinary(bytes: ByteArray): DecodeSnapshot? = runCatching {
+            if (bytes.size < 30 ||
+                bytes[0] != BINARY_MAGIC_0 ||
+                bytes[1] != BINARY_MAGIC_1 ||
+                bytes[2] != BINARY_MAGIC_2 ||
+                bytes[3] != BINARY_MAGIC_3
+            ) {
+                return@runCatching null
+            }
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            buf.position(4)
+
+            val sessionId = buf.long
+            val layoutId = buf.get().toInt() and 0xFF
+            val validTonesMask = buf.get().toInt() and 0xFF
+            val activeTone = buf.get().toInt() and 0xFF
+            val headerFlags = buf.get().toInt() and 0xFF
+            val expectingTone = (headerFlags and 1) != 0
+            val dimmingMask = buf.long
+            val tokenCount = buf.short.toInt() and 0xFFFF
+            val focusStart = buf.short.toInt()
+            val focusEnd = buf.short.toInt()
+
+            fun readUtf8(): String {
+                val len = buf.short.toInt() and 0xFFFF
+                if (len == 0) return ""
+                val start = buf.position()
+                buf.position(start + len)
+                return String(bytes, start, len, Charsets.UTF_8)
+            }
+
+            val composingReading = readUtf8()
+
+            val hsCount = buf.short.toInt() and 0xFFFF
+            val headList = ArrayList<HeadSyllableOption>(hsCount)
+            if (hsCount > 0) {
+                val seenHeadKeys = HashSet<Long>(hsCount * 2)
+                for (i in 0 until hsCount) {
+                    val sid = buf.short.toInt() and 0xFFFF
+                    val endTok = buf.short.toInt() and 0xFFFF
+                    val selected = buf.get().toInt() != 0
+                    val text = readUtf8()
+                    val dedupKey = (sid.toLong() shl 32) or (endTok.toLong() and 0xFFFF_FFFFL)
+                    if (seenHeadKeys.add(dedupKey)) {
+                        headList.add(
+                            HeadSyllableOption(
+                                syllableId = sid,
+                                text = text,
+                                endToken = endTok,
+                                selected = selected,
+                            )
+                        )
+                    }
+                }
+            }
+
+            val segCount = buf.short.toInt() and 0xFFFF
+            val segments = ArrayList<ComposingSegment>(segCount)
+            for (i in 0 until segCount) {
+                val startTok = buf.short.toInt() and 0xFFFF
+                val endTok = buf.short.toInt() and 0xFFFF
+                val locked = buf.get().toInt() != 0
+                val text = readUtf8()
+                val reading = readUtf8()
+                segments.add(
+                    ComposingSegment(
+                        text = text,
+                        reading = reading,
+                        startToken = startTok,
+                        endToken = endTok,
+                        locked = locked,
+                    )
+                )
+            }
+
+            val candCount = buf.short.toInt() and 0xFFFF
+            val candidates = ArrayList<CandidateItem>(candCount)
+            for (i in 0 until candCount) {
+                val startTok = buf.short.toInt() and 0xFFFF
+                val consumed = buf.short.toInt() and 0xFFFF
+                val flags = buf.get().toInt() and 0xFF
+                val text = readUtf8()
+                val reading = readUtf8()
+                candidates.add(
+                    CandidateItem(
+                        text = text,
+                        reading = reading,
+                        consumedTokens = consumed,
+                        isFullSentence = (flags and 1) != 0,
+                        isCorrection = (flags and 2) != 0,
+                        startToken = startTok,
+                    )
+                )
+            }
+
+            DecodeSnapshot(
+                sessionId = sessionId,
+                layoutId = layoutId,
+                composingReading = composingReading,
+                dimmingMask = dimmingMask,
+                validTonesMask = validTonesMask,
+                activeTone = activeTone,
+                expectingTone = expectingTone,
+                tokenCount = tokenCount,
+                segments = segments,
+                focusStart = focusStart,
+                focusEnd = focusEnd,
+                candidates = candidates,
+                headSyllables = headList,
+            )
+        }.getOrNull()
 
         fun fromUtf8Json(bytes: ByteArray?): DecodeSnapshot? {
             if (bytes == null || bytes.isEmpty()) return null

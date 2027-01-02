@@ -1,6 +1,7 @@
 package com.zhuyinv2.ime.bridge
 
 import android.content.res.AssetManager
+import android.os.Process
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,27 +20,34 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Layer 2 concurrency coordinator (Phase 2.5):
- * - Strictly serializes ALL JNI calls onto a dedicated single-thread CoroutineDispatcher.
+ * Layer 2 concurrency coordinator (Phase 3B):
+ * - Strictly serializes ALL JNI calls onto a dedicated single-thread CoroutineDispatcher
+ *   boosted with `Process.THREAD_PRIORITY_DISPLAY` so Android CFS schedules decodes on performance cores.
+ * - Uses two-stage lazy Top-K (`topK = 12` on the hot keystroke path, on-demand `expandCandidates()`
+ *   fetching `72` only when opening the expanded candidate grid or scrolling to the tail).
  * - Exposes isolated [candidateBarState] and [keycapVisualState] StateFlows so Compose never
  *   recomposes the entire keyboard grid on candidate list updates.
- * - Uses monotonically increasing Session IDs to drop stale decode snapshots while guaranteeing
- *   candidate commit callbacks are NEVER dropped silently.
- * - Performs non-blocking mmap lexicon load and background personal lexicon persistence
- *   (disk I/O runs strictly on Dispatchers.IO off the keystroke hot path).
+ * - Performs non-blocking mmap lexicon load, background hot-page `warmUp()`, and background personal
+ *   lexicon persistence strictly off the main thread.
  */
 class DecoderSessionCoordinator(
     private val backend: DecoderBackend = JniDecoderBackend(),
-    private val topK: Int = 72,
+    private val topK: Int = DEFAULT_FAST_TOP_K,
+    private val expandedTopK: Int = EXPANDED_TOP_K,
     customDispatcher: CoroutineDispatcher? = null,
 ) : Closeable {
 
     private val ownedDispatcher: ExecutorCoroutineDispatcher? =
         if (customDispatcher == null) {
             Executors.newSingleThreadExecutor { runnable ->
-                Thread(runnable, "zhuyin-v2-decoder").apply {
+                Thread({
+                    runCatching {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                    }
+                    runnable.run()
+                }, "zhuyin-v2-decoder").apply {
                     isDaemon = true
-                    priority = Thread.NORM_PRIORITY + 1
+                    priority = Thread.MAX_PRIORITY - 1
                 }
             }.asCoroutineDispatcher()
         } else {
@@ -153,7 +161,7 @@ class DecoderSessionCoordinator(
 
     /**
      * Non-blocking zero-copy mmap initialization directly from APK's uncompressed AssetFileDescriptor,
-     * followed by asynchronous personal lexicon hydration from local app storage if present.
+     * followed by asynchronous hot-page warm-up & personal lexicon hydration off the main thread.
      */
     fun initializeFromAssets(
         assets: AssetManager,
@@ -173,6 +181,10 @@ class DecoderSessionCoordinator(
                     )
                 }
             }.getOrDefault(false)
+            if (ok) {
+                // Pre-fault hot FST/bigram mmap pages off the UI thread so keystroke #1 has zero stutter.
+                backend.warmUp()
+            }
             if (ok && personalLexiconFile != null) {
                 val json = withContext(Dispatchers.IO) {
                     runCatching {
@@ -189,6 +201,22 @@ class DecoderSessionCoordinator(
             }
             if (ok) LatencyRecorder.recordNs(LatencyRecorder.Stage.STARTUP, startupT0)
             _isInitialized.value = ok
+        })
+    }
+
+    /**
+     * Phase 3B lazy candidate expansion: hot keystrokes decode only [topK] (12) candidates for
+     * minimal latency/GC. When the user opens the expanded candidate grid (⌄) or scrolls near the
+     * end of the single-line strip, call this to fetch the full [expandedTopK] (72) list on demand.
+     */
+    fun expandCandidates(onResult: ((DecodeSnapshot) -> Unit)? = null) {
+        val current = _snapshot.value
+        if (current.tokenCount <= 0 || current.candidates.size >= expandedTopK) return
+        val sid = latestSessionId.incrementAndGet()
+        submit(QueuedOp.Action {
+            val t0 = System.nanoTime()
+            val snap = backend.getSnapshot(sid, expandedTopK)
+            publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         })
     }
 
@@ -339,9 +367,10 @@ class DecoderSessionCoordinator(
         onResult: ((DecodeSnapshot) -> Unit)? = null,
     ) {
         val sid = latestSessionId.incrementAndGet()
+        val reqK = if (startToken >= 0 && endToken > startToken) expandedTopK else topK
         submit(QueuedOp.Action {
             val t0 = System.nanoTime()
-            val snap = backend.setFocusSpan(startToken, endToken, sid, topK)
+            val snap = backend.setFocusSpan(startToken, endToken, sid, reqK)
             publishIfCurrent(sid, snap, t0, LatencyRecorder.Stage.KEY_DECODE, onResult)
         })
     }
@@ -541,6 +570,8 @@ class DecoderSessionCoordinator(
     }
 
     companion object {
+        const val DEFAULT_FAST_TOP_K = 12
+        const val EXPANDED_TOP_K = 72
         const val LEXICON_ASSET_NAME = "zhuyin_v2_lexicon.bin"
         const val PERSONAL_LEXICON_FILE_NAME = "personal_lexicon.json"
     }

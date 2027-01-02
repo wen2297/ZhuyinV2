@@ -441,13 +441,11 @@ pub struct DecoderEngine {
     last_committed_word: Option<String>,
     /// Previous `last_committed_word` snapshot so 3-second backspace rollback restores the chain.
     prev_committed_word: Option<String>,
+    /// Phase 3B: Incremental 41-key DP state (tracks whether current DP tables are spatial vs deterministic).
+    dp_41_is_spatial: bool,
+    /// Phase 3B: Cached deterministic 41-key syllables corresponding to current DP tables.
+    dp_41_det_syls: Vec<Deterministic41Syllable>,
     params: DecoderParams,
-    /// True when memo tables were built by the 41-key spatial lattice path
-    /// for exactly the current token prefix. Appending one token then only
-    /// needs DP for the new end position (prefix spans/beam are unchanged),
-    /// instead of rebuilding every position on every keystroke — the full
-    /// rebuild measured ~17.9ms/key desktop vs ~0.7ms exact (2027-01-01).
-    dp_spatial_lattice: bool,
 }
 
 impl DecoderEngine {
@@ -471,19 +469,59 @@ impl DecoderEngine {
             personal: PersonalLexicon::new(),
             last_committed_word: None,
             prev_committed_word: None,
+            dp_41_is_spatial: false,
+            dp_41_det_syls: Vec::with_capacity(16),
             params: DecoderParams::default(),
-            dp_spatial_lattice: false,
         };
         engine.reset_memo_tables();
         engine
     }
 
+    /// Pre-faults hot mmap lexicon pages (FST root, high-frequency syllables, and bigram index)
+    /// into page cache off the UI thread so the very first keystroke has zero cold-start stutter.
+    pub fn warm_up(&self) {
+        let probe_syls = ["ㄊㄞ", "ㄅㄟ", "ㄨㄛ", "ㄋㄧ", "ㄐㄧㄣ", "ㄊㄧㄢ"];
+        for syl in probe_syls {
+            let mut syms = [NONE_SYM; 3];
+            let mut k = 0;
+            for ch in syl.chars() {
+                if let Some(id) = char_to_sym(ch) {
+                    if k < 3 {
+                        syms[k] = id;
+                        k += 1;
+                    }
+                }
+            }
+            let (init, med, fin) = match k {
+                1 => (syms[0], NONE_SYM, NONE_SYM),
+                2 => {
+                    if is_initial(syms[0]) && is_medial(syms[1]) {
+                        (syms[0], syms[1], NONE_SYM)
+                    } else if is_initial(syms[0]) && is_final(syms[1]) {
+                        (syms[0], NONE_SYM, syms[1])
+                    } else {
+                        (NONE_SYM, syms[0], syms[1])
+                    }
+                }
+                _ => (syms[0], syms[1], syms[2]),
+            };
+            if let Some(sid) = self.phonology.lookup_syllable(init, med, fin) {
+                if let Some(node) = self.lexicon.root_child(sid) {
+                    let _ = self.lexicon.node_entry(node, 0);
+                }
+            }
+        }
+        let _ = self.lexicon.bigram_bonus("台北", "車站");
+        let _ = self.lexicon.bigram_bonus("今天", "晚上");
+    }
+
     fn reset_memo_tables(&mut self) {
-        self.dp_spatial_lattice = false;
         self.trie_states.clear();
         self.beam.clear();
         self.syl_spans_ending.clear();
         self.dag_edges_to.clear();
+        self.dp_41_is_spatial = false;
+        self.dp_41_det_syls.clear();
 
         self.trie_states.push(Vec::new());
         self.syl_spans_ending.push(Vec::new());
@@ -952,7 +990,7 @@ impl DecoderEngine {
         }
         if self.layout.id.is_41_key() {
             self.tokens.push(InputToken::ExactSymbol(sym_id));
-            self.append_41_key_token_dp();
+            self.push_token_41_incremental();
         } else {
             self.push_token_nine_grid(InputToken::ExactSymbol(sym_id));
         }
@@ -1007,7 +1045,7 @@ impl DecoderEngine {
             return false;
         }
         self.tokens.push(tok);
-        self.append_41_key_token_dp();
+        self.push_token_41_incremental();
         true
     }
 
@@ -1042,7 +1080,7 @@ impl DecoderEngine {
         }
         if self.layout.id.is_41_key() {
             self.tokens.push(InputToken::Tone(tone));
-            self.append_41_key_token_dp();
+            self.push_token_41_incremental();
         } else {
             self.push_token_nine_grid(InputToken::Tone(tone));
         }
@@ -1094,10 +1132,12 @@ impl DecoderEngine {
                     self.head_syllable_lock = None;
                 }
             }
-            if self.layout.id.is_41_key()
-                && !(self.dp_spatial_lattice && !locks_dropped && self.beam.len() == new_len + 2)
-            {
-                self.rebuild_41_key_dp();
+            if self.layout.id.is_41_key() {
+                if locks_dropped {
+                    self.rebuild_41_key_dp();
+                } else {
+                    self.pop_token_41_incremental();
+                }
             } else {
                 // Spatial lattice prefix tables stay valid after popping
                 // the last token; just drop its position (no full rebuild).
@@ -1752,8 +1792,9 @@ impl DecoderEngine {
 
         // Fast deterministic path: all exact/SUC taps OR deliberate 41-key initial abbreviation
         if !self.has_spatial_41_tokens() || self.lookup_41_key_abbreviation().is_some() {
+            self.dp_41_is_spatial = false;
             let (syls, _) = self.segment_41_key_deterministic();
-            for s in syls {
+            for s in &syls {
                 let valid_mask = self.phonology.valid_tones_mask(s.syllable_id);
                 let tone_mismatch =
                     s.tone_filter != 0 && (valid_mask & (1u8 << (s.tone_filter - 1))) == 0;
@@ -1767,10 +1808,13 @@ impl DecoderEngine {
                 self.syl_spans_ending[s.end].push(span);
                 self.populate_dp_at_pos(s.end, &[span]);
             }
+            self.dp_41_det_syls = syls;
             return;
         }
 
         // Weighted Syllable Lattice path: spatial probability x Bigram LM joint decoding
+        self.dp_41_is_spatial = true;
+        self.dp_41_det_syls.clear();
         for end_pos in 1..=n {
             let spans = self.compute_spatial_41_spans_ending_at(end_pos);
             if !spans.is_empty() {
@@ -1778,32 +1822,123 @@ impl DecoderEngine {
                 self.populate_dp_at_pos(end_pos, &spans);
             }
         }
-        self.dp_spatial_lattice = true;
     }
 
-    /// DP update after appending exactly one 41-key token. When the memo
-    /// tables already hold the spatial lattice for the previous prefix,
-    /// only the new end position is computed; otherwise full rebuild.
-    fn append_41_key_token_dp(&mut self) {
+    /// Phase 3B O(1) incremental 41-key DP step on key push (avoids O(N^2) full rebuild on long sentences).
+    /// Produces bit-for-bit identical DP states to `rebuild_41_key_dp()`.
+    fn push_token_41_incremental(&mut self) {
         let n = self.tokens.len();
-        let incremental = self.dp_spatial_lattice
-            && n >= 1
-            && self.beam.len() == n
-            && self.trie_states.len() == n
-            && self.lookup_41_key_abbreviation().is_none();
-        if !incremental {
+        if n == 0 {
+            self.reset_memo_tables();
+            return;
+        }
+        let want_spatial =
+            self.has_spatial_41_tokens() && self.lookup_41_key_abbreviation().is_none();
+
+        if want_spatial {
+            if self.dp_41_is_spatial && self.syl_spans_ending.len() == n {
+                self.trie_states.push(Vec::new());
+                self.syl_spans_ending.push(Vec::new());
+                self.dag_edges_to.push(Vec::new());
+                self.beam.push(Vec::new());
+                let spans = self.compute_spatial_41_spans_ending_at(n);
+                if !spans.is_empty() {
+                    self.syl_spans_ending[n] = spans.clone();
+                    self.populate_dp_at_pos(n, &spans);
+                }
+                return;
+            }
             self.rebuild_41_key_dp();
             return;
         }
-        self.trie_states.push(Vec::new());
-        self.syl_spans_ending.push(Vec::new());
-        self.dag_edges_to.push(Vec::new());
-        self.beam.push(Vec::new());
-        let spans = self.compute_spatial_41_spans_ending_at(n);
-        if !spans.is_empty() {
-            self.syl_spans_ending[n] = spans.clone();
-            self.populate_dp_at_pos(n, &spans);
+
+        // Deterministic 41-key incremental tail update
+        if !self.dp_41_is_spatial && self.syl_spans_ending.len() == n {
+            self.sync_41_deterministic_incremental(n);
+        } else {
+            self.rebuild_41_key_dp();
         }
+    }
+
+    /// Phase 3B O(1) incremental 41-key DP step on backspace pop.
+    fn pop_token_41_incremental(&mut self) {
+        let n = self.tokens.len();
+        if n == 0 {
+            self.reset_memo_tables();
+            return;
+        }
+        let want_spatial =
+            self.has_spatial_41_tokens() && self.lookup_41_key_abbreviation().is_none();
+
+        if want_spatial && self.dp_41_is_spatial && self.syl_spans_ending.len() == n + 2 {
+            self.trie_states.pop();
+            self.beam.pop();
+            self.syl_spans_ending.pop();
+            self.dag_edges_to.pop();
+            return;
+        }
+
+        if !want_spatial && !self.dp_41_is_spatial && self.syl_spans_ending.len() >= 1 {
+            self.sync_41_deterministic_incremental(n);
+        } else {
+            self.rebuild_41_key_dp();
+        }
+    }
+
+    /// Reuses all unchanged leading syllables' DP/FST/Bigram tables and only re-scores the 1–2
+    /// tail syllables affected by the latest push or pop.
+    fn sync_41_deterministic_incremental(&mut self, n: usize) {
+        let (new_syls, _) = self.segment_41_key_deterministic();
+        let common = self
+            .dp_41_det_syls
+            .iter()
+            .zip(new_syls.iter())
+            .take_while(|(a, b)| {
+                a.start == b.start
+                    && a.end == b.end
+                    && a.syllable_id == b.syllable_id
+                    && a.tone_filter == b.tone_filter
+            })
+            .count();
+
+        let keep_end = if common == 0 {
+            0
+        } else {
+            new_syls[common - 1].end
+        };
+        if keep_end + 1 > self.syl_spans_ending.len() {
+            self.rebuild_41_key_dp();
+            return;
+        }
+
+        self.trie_states.truncate(keep_end + 1);
+        self.syl_spans_ending.truncate(keep_end + 1);
+        self.dag_edges_to.truncate(keep_end + 1);
+        self.beam.truncate(keep_end + 1);
+
+        while self.syl_spans_ending.len() <= n {
+            self.trie_states.push(Vec::new());
+            self.syl_spans_ending.push(Vec::new());
+            self.dag_edges_to.push(Vec::new());
+            self.beam.push(Vec::new());
+        }
+
+        for s in &new_syls[common..] {
+            let valid_mask = self.phonology.valid_tones_mask(s.syllable_id);
+            let tone_mismatch =
+                s.tone_filter != 0 && (valid_mask & (1u8 << (s.tone_filter - 1))) == 0;
+            let span = SylSpan {
+                start: s.start as u16,
+                syllable_id: s.syllable_id,
+                tone_filter: if tone_mismatch { 0 } else { s.tone_filter },
+                tone_mismatch,
+                spatial_log_prob: 0,
+            };
+            self.syl_spans_ending[s.end].push(span);
+            self.populate_dp_at_pos(s.end, &[span]);
+        }
+        self.dp_41_is_spatial = false;
+        self.dp_41_det_syls = new_syls;
     }
 
     /// ------------------------------------------------------------------------

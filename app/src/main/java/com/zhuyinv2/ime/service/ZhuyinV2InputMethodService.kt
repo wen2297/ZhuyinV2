@@ -19,6 +19,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.zhuyinv2.ime.bridge.DecodeSnapshot
 import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
+import com.zhuyinv2.ime.bridge.LatencyRecorder
 import com.zhuyinv2.ime.prefs.ImePreferences
 import com.zhuyinv2.ime.prefs.TouchCalibrator
 import com.zhuyinv2.ime.ui.PalmTouchTracker
@@ -36,13 +37,14 @@ import java.io.File
  * Layer 1 Android InputMethodService hosting Jetpack Compose UI over
  * Layer 2 DecoderSessionCoordinator and Layer 3/4 Rust mmap engine.
  *
- * Phase 2.5 hot-path guarantees:
- * - Isolated StateFlows (`candidateBarState` vs `keycapVisualState`) are passed down to Compose
- *   so keycaps NEVER recompose when candidates refresh.
+ * Phase 3B hot-path guarantees:
+ * - Isolated StateFlows (`candidateBarState` vs `keycapVisualState`) with zero `Modifier.composed`
+ *   and draw-phase press highlight so keycaps never recompose on candidate or press updates.
+ * - Coalesced & deduplicated `setComposingText` Binder IPC with `IC_COMPOSING` latency tracking.
+ * - Zero-IPC local [LeftContextMirror] seeded from `EditorInfoCompat.getInitialTextBeforeCursor`.
  * - Candidate selection commits text synchronously via [CandidateCommitController] +
  *   [SafeInputConnection] so taps are never swallowed or dropped by async Session IDs.
- * - Maintenance I/O (personal lexicon + touch calibration) runs strictly on Dispatchers.IO
- *   on startup and `onFinishInputView`, never on keystroke hot paths.
+ * - Maintenance I/O runs strictly on Dispatchers.IO off the keystroke hot path.
  */
 class ZhuyinV2InputMethodService : InputMethodService() {
 
@@ -66,6 +68,19 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         )
     }
     private var lastMaintenanceRevision: Long = -1L
+    private var lastSentComposingPreview: String? = null
+    private val pendingComposingPreview = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    private val composingFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val composingFlushRunnable = Runnable {
+        composingFlushScheduled.set(false)
+        val preview = pendingComposingPreview.getAndSet(null) ?: return@Runnable
+        val normalized = preview.ifEmpty { null }
+        if (normalized == lastSentComposingPreview) return@Runnable
+        lastSentComposingPreview = normalized
+        val t0 = System.nanoTime()
+        SafeInputConnection.setComposing(currentInputConnection, preview)
+        LatencyRecorder.recordNs(LatencyRecorder.Stage.IC_COMPOSING, t0)
+    }
     private lateinit var personalLexiconFile: File
     private lateinit var touchCalibrationFile: File
     private lateinit var preferences: ImePreferences
@@ -78,6 +93,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
 
     private val editorCommitSink = object : EditorCommitSink {
         override fun commitText(text: CharSequence): Boolean {
+            resetComposingShadow()
             val ok = SafeInputConnection.commitText(currentInputConnection, text)
             if (ok) {
                 leftContextMirror.onCommitted(text, System.currentTimeMillis(), isCandidateCommit = true)
@@ -86,27 +102,39 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             return ok
         }
 
-        override fun setComposing(text: CharSequence): Boolean =
-            SafeInputConnection.setComposing(currentInputConnection, text)
+        override fun setComposing(text: CharSequence): Boolean {
+            val preview = text.toString()
+            lastSentComposingPreview = preview.ifEmpty { null }
+            val t0 = System.nanoTime()
+            val ok = SafeInputConnection.setComposing(currentInputConnection, text)
+            LatencyRecorder.recordNs(LatencyRecorder.Stage.IC_COMPOSING, t0)
+            return ok
+        }
 
         override fun commitAndUpdateComposing(
             committed: CharSequence,
             remainingComposing: CharSequence,
         ): Boolean {
+            resetComposingShadow()
             val ok = SafeInputConnection.commitAndUpdateComposing(
                 currentInputConnection,
                 committed = committed,
                 remainingComposing = remainingComposing,
             )
             if (ok) {
+                if (remainingComposing.isNotEmpty()) {
+                    lastSentComposingPreview = remainingComposing.toString()
+                }
                 leftContextMirror.onCommitted(committed, System.currentTimeMillis(), isCandidateCommit = true)
                 recordCommittedSegment(committed.toString())
             }
             return ok
         }
 
-        override fun finishComposing(): Boolean =
-            SafeInputConnection.finishComposing(currentInputConnection)
+        override fun finishComposing(): Boolean {
+            resetComposingShadow()
+            return SafeInputConnection.finishComposing(currentInputConnection)
+        }
 
         override fun onAfterCommit() {
             pushMirroredLeftContextIfAllowed()
@@ -270,6 +298,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onToggle41KeyMode = {
                             val current = coordinator.snapshot.value
                             if (current.tokenCount > 0) {
+                                resetComposingShadow()
                                 SafeInputConnection.clearComposing(currentInputConnection)
                             }
                             val nextLayout = preferences.toggle41KeyMode()
@@ -279,6 +308,9 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         },
                         onCandidateClick = { candidate ->
                             commitController.onCandidateSelected(candidate)
+                        },
+                        onExpandCandidates = {
+                            coordinator.expandCandidates()
                         },
                         onForgetCandidate = { text ->
                             coordinator.forgetCandidate(text) { updated ->
@@ -316,6 +348,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         },
                         onBackspaceSwipeClear = {
                             if (coordinator.snapshot.value.tokenCount > 0) {
+                                resetComposingShadow()
                                 SafeInputConnection.setComposing(currentInputConnection, "")
                                 coordinator.clear()
                             } else {
@@ -329,6 +362,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onClearComposing = {
+                            resetComposingShadow()
                             SafeInputConnection.setComposing(currentInputConnection, "")
                             coordinator.clear()
                         },
@@ -392,6 +426,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         onPasteText = { text ->
                             // Paste commits without re-recording into history.
                             if (coordinator.snapshot.value.tokenCount > 0) {
+                                resetComposingShadow()
                                 SafeInputConnection.clearComposing(currentInputConnection)
                                 coordinator.clear()
                             }
@@ -457,6 +492,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
             }
         }
 
+        resetComposingShadow()
         val isPrivate = SafeInputConnection.isPrivateEditor(info)
         coordinator.setPrivateMode(isPrivate)
         coordinator.setLayout(settings.layout)
@@ -506,6 +542,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         voiceController.stop()
         // Never auto-commit an unselected composition when the keyboard closes.
+        resetComposingShadow()
         SafeInputConnection.clearComposing(currentInputConnection)
         flushPendingRawHistory()
         coordinator.clear()
@@ -671,12 +708,22 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         )
     }
 
+    private fun resetComposingShadow() {
+        pendingComposingPreview.set(null)
+        composingFlushScheduled.set(false)
+        mainHandler.removeCallbacks(composingFlushRunnable)
+        lastSentComposingPreview = null
+    }
+
+    /**
+     * Phase 3B lock-free coalesced & deduplicated composing sync:
+     * Overwrites the latest preview atomically and schedules at most ONE reusable Runnable on
+     * mainHandler per frame — zero Runnable allocations and at most 1 Binder IPC per UI frame.
+     */
     private fun syncComposingOnMain(snapshot: DecodeSnapshot) {
-        mainHandler.post {
-            SafeInputConnection.setComposing(
-                currentInputConnection,
-                CandidateCommitController.previewForSnapshot(snapshot),
-            )
+        pendingComposingPreview.set(CandidateCommitController.previewForSnapshot(snapshot))
+        if (composingFlushScheduled.compareAndSet(false, true)) {
+            mainHandler.post(composingFlushRunnable)
         }
     }
 }

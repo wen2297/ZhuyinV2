@@ -3,7 +3,7 @@ use crate::layout::{compute_collision_metrics, LayoutId, LayoutMap};
 use crate::lexicon::StaticLexicon;
 use crate::personal_lexicon::{is_ambiguous_ending_word, PersonalLexicon};
 use crate::phonology::{char_to_sym, PhonologyTable, ALL_SYMBOLS_MASK};
-use crate::snapshot_to_json;
+use crate::{snapshot_to_binary, snapshot_to_json, SNAPSHOT_BINARY_MAGIC};
 use crate::syllables_data::{SYLLABLES, SYLLABLE_COUNT};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1280,7 +1280,6 @@ fn test_phase3a_personal_anti_pollution_and_context_window() {
     assert_eq!(engine.left_context(), "台北車站吃晚餐".chars().skip(1).collect::<String>());
 }
 
-
 /// Nine-grid spatial x LM joint decoding (batch 2): edge landings carry the
 /// primary fuzzy key + neighbor keys with Gaussian log-probs into the same
 /// incremental DP; 25% SUC center taps degrade to plain FuzzyKey.
@@ -1629,3 +1628,76 @@ fn test_41key_segment_lock_refocus_and_retype() {
     // Raw composing reading reflects exactly what was typed.
     assert!(snap.composing_reading.contains("ㄇㄧㄥ"));
 }
+
+/// Phase 3B: Compact ZHB1 binary snapshot serialization, 41-key O(1) incremental DP
+/// equivalence (deterministic & spatial, push + backspace pop), and cold-start warm_up.
+#[test]
+fn test_phase3b_binary_snapshot_and_41key_incremental_dp() {
+    let lex = load_real_lexicon();
+    let mut inc = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    inc.warm_up();
+    assert_eq!(inc.token_count(), 0);
+
+    // 1. Long 41-key deterministic sentence incremental typing + backspace + re-type
+    let sentence = "ㄐㄧㄣㄊㄧㄢㄨㄢㄕㄤㄧㄑㄧㄑㄩㄊㄞㄅㄟㄔㄜㄓㄢㄔㄨㄢㄘㄢ";
+    for ch in sentence.chars() {
+        assert!(inc.push_exact_char(ch));
+    }
+    let inc_snap = inc.snapshot(42, 12);
+
+    // Compare against a fresh engine forced to rebuild via set_left_context("") after typing
+    let mut fresh = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+    for ch in sentence.chars() {
+        assert!(fresh.push_exact_char(ch));
+    }
+    // Force full rebuild via set_left_context toggle
+    fresh.set_left_context(" ");
+    fresh.set_left_context("");
+    let fresh_snap = fresh.snapshot(42, 12);
+
+    assert_eq!(inc_snap.composing_reading, fresh_snap.composing_reading);
+    assert_eq!(
+        inc_snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>(),
+        fresh_snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>(),
+        "41-key incremental DP must match full rebuild identically"
+    );
+
+    // Pop 6 tokens (backspace) and re-push: incremental pop must remain consistent
+    for _ in 0..6 {
+        assert!(inc.pop_token());
+    }
+    let popped_snap = inc.snapshot(43, 12);
+    assert!(popped_snap.token_count == inc_snap.token_count - 6);
+    assert!(!popped_snap.candidates.is_empty());
+
+    // 2. Spatial41 incremental push & pop
+    inc.clear();
+    let sym = |c: char| char_to_sym(c).unwrap();
+    inc.push_exact_symbol(sym('ㄐ'));
+    inc.push_exact_symbol(sym('ㄧ'));
+    inc.push_spatial_41(&[
+        SpatialChoice { sym_id: sym('ㄣ'), log_prob_milli: 0 },
+        SpatialChoice { sym_id: sym('ㄢ'), log_prob_milli: -180 },
+    ]);
+    inc.push_exact_symbol(sym('ㄉ'));
+    inc.push_exact_symbol(sym('ㄢ'));
+    let sp_snap = inc.snapshot(44, 12);
+    assert_eq!(sp_snap.candidates.first().map(|c| c.text.as_str()), Some("簡單"));
+    assert!(inc.pop_token());
+    assert!(inc.push_exact_symbol(sym('ㄢ')));
+    assert_eq!(inc.snapshot(45, 12).candidates.first().map(|c| c.text.as_str()), Some("簡單"));
+
+    // 3. Compact binary wire format ZHB1: header magic, flags, and much smaller than JSON
+    let bin = snapshot_to_binary(&inc_snap);
+    let json = snapshot_to_json(&inc_snap);
+    assert_eq!(&bin[0..4], SNAPSHOT_BINARY_MAGIC);
+    assert_eq!(u64::from_le_bytes(bin[4..12].try_into().unwrap()), 42);
+    assert_eq!(bin[12], LayoutId::Daqian41 as u8);
+    assert!(
+        bin.len() * 2 < json.len(),
+        "ZHB1 binary ({} B) should be less than half of JSON ({} B)",
+        bin.len(),
+        json.len()
+    );
+}
+
