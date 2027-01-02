@@ -171,7 +171,7 @@ internal object KeyboardLayoutInvariants {
     val DAQIAN41_BOTTOM_SLOTS: List<String> =
         listOf("?123", "，", "九宮格", "space", "ㄦ", "backspace", "enter")
     val DAQIAN41_BOTTOM_WEIGHTS: List<Float> =
-        listOf(1.35f, 0.85f, 1.25f, 3.1f, 0.85f, 1.15f, 1.45f)
+        listOf(1.35f, 0.8f, 1.25f, 3.1f, 0.9f, 1.15f, 1.45f)
 
     /** Width of one 41-key phonetic key: 10 keys/row, 4dp gaps, 4dp side padding. */
     fun daqian41KeyWidthDp(screenWidthDp: Float): Float =
