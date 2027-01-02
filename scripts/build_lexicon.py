@@ -32,10 +32,10 @@ from collections import defaultdict
 MAGIC = b"ZYV2LEX\0"
 VERSION = 2
 MAX_PHRASE_SYLLABLES = 8
-MAX_CORPUS_BIGRAMS = 150000
+MAX_CORPUS_BIGRAMS = 220000
 # Real-corpus (chewing_v4) bigram ingestion limits. Each shipped record is
 # 12 bytes in the mmap table, so the total cap is also the size budget.
-MAX_PER_PREV_REAL = 40
+MAX_PER_PREV_REAL = 56
 DEFAULT_MAX_TOTAL_BIGRAMS = 300000
 
 INITIALS = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ"
@@ -498,6 +498,84 @@ def build_curated_taiwan_bigrams() -> dict[tuple[str, str], int]:
     return pairs
 
 
+def build_curated_bos_eos_priors() -> dict[tuple[str, str], int]:
+    """Curated Taiwan sentence-start (BOS '^') and sentence-end (EOS '$') priors.
+
+    Stored inside the same v2 sorted (hash, bonus) table with zero format breakage:
+    - BOS resolves homophones at sentence start (e.g. 在/再, 那/哪, 我/喔, 的/得/地).
+    - EOS gently lifts natural Taiwan sentence-final particles during final reranking.
+    """
+    priors: dict[tuple[str, str], int] = {}
+
+    bos_boosts = [
+        ("我", 240), ("你", 220), ("他", 200), ("她", 200),
+        ("我們", 260), ("你們", 240), ("他們", 240),
+        ("這", 200), ("這個", 260), ("這樣", 240), ("那", 220), ("那個", 260), ("哪裡", 240),
+        ("今天", 280), ("明天", 280), ("昨天", 260), ("現在", 280), ("剛剛", 260), ("剛才", 260),
+        ("其實", 280), ("如果", 280), ("因為", 280), ("所以", 280), ("但是", 280), ("不過", 260),
+        ("還是", 240), ("然後", 260), ("而且", 260), ("雖然", 280), ("可是", 260), ("只是", 240),
+        ("請問", 320), ("不好意思", 320), ("對不起", 300), ("謝謝", 300), ("麻煩", 260),
+        ("記得", 260), ("應該", 260), ("可能", 240), ("感覺", 240), ("好像", 240), ("大家", 260),
+        ("最近", 260), ("早上", 240), ("中午", 240), ("下午", 240), ("晚上", 240),
+        ("不要", 260), ("不能", 240), ("不會", 240), ("沒有", 260), ("已經", 260), ("可以", 240),
+        ("怎麼", 260), ("為什麼", 280), ("什麼", 240),
+    ]
+    for w, b in bos_boosts:
+        priors[("^", w)] = b
+
+    # Sentence-initial penalties for pure grammatical particles that shouldn't beat content words
+    bos_penalties = [
+        ("的", -320), ("得", -320), ("地", -260), ("了", -300),
+        ("嗎", -340), ("呢", -320), ("吧", -300), ("啦", -280),
+        ("喔", -220), ("哦", -220), ("嘛", -300), ("而已", -300),
+    ]
+    for w, b in bos_penalties:
+        priors[("^", w)] = b
+
+    eos_boosts = [
+        ("了", 260), ("嗎", 320), ("呢", 320), ("吧", 280), ("啊", 260),
+        ("啦", 260), ("喔", 260), ("哦", 240), ("耶", 240), ("囉", 260),
+        ("嘛", 240), ("而已", 280), ("就好", 260), ("可以", 200), ("不行", 220),
+        ("對吧", 260), ("是吧", 260), ("沒錯", 240), ("謝謝", 220),
+    ]
+    for w, b in eos_boosts:
+        priors[(w, "$")] = b
+
+    return priors
+
+
+def build_curated_skip_bigrams() -> dict[tuple[str, str], int]:
+    """Curated Taiwan skip-bigram (prev2 -> next, skipping 1 word) frames.
+
+    Hashed with separator 0x1e (distinct from normal bigram 0x1f) so 3-word
+    disambiguation frames coexist cleanly inside the same v2 mmap table.
+    """
+    skips: dict[tuple[str, str], int] = {}
+
+    def add_many(p2s: list[str], nxts: list[str], bonus: int):
+        for p2 in p2s:
+            for n in nxts:
+                skips[(p2, n)] = bonus
+
+    add_many(["不", "沒", "沒有", "已經", "快", "快要", "太", "真的", "都"], ["了"], 360)
+    add_many(["有", "會", "能", "可以", "要", "是", "知道", "記得", "喜歡", "覺得"], ["嗎"], 400)
+    add_many(["怎麼", "為什麼", "那", "但", "但是", "可是", "不過", "還"], ["呢"], 380)
+    add_many(["先", "等", "晚點", "之後", "改天", "明天", "下次", "不要", "別"], ["再"], 440)
+    add_many(["還", "都", "一直", "剛", "剛剛", "現在", "正", "目前"], ["在"], 400)
+    add_many(["要", "想", "幫", "去", "來", "一起", "準備"], ["做"], 320)
+    add_many(["寫", "交", "改", "看"], ["作業"], 380)
+    add_many(["比", "甚至"], ["更"], 360)
+    add_many(["越"], ["越"], 420)
+    add_many(["只要", "如果", "要是", "一", "本來", "原本"], ["就"], 360)
+    add_many(["雖然", "儘管"], ["但", "但是", "可是", "不過"], 400)
+    add_many(["因為"], ["所以"], 420)
+    add_many(["不是"], ["就是", "而是"], 400)
+    add_many(["不但", "不僅", "不只"], ["而且", "還", "也"], 380)
+    add_many(["還是", "應該", "大概", "可能", "好"], ["吧"], 320)
+
+    return skips
+
+
 def fnv1a_64(data: bytes) -> int:
     h = 0xCBF29CE484222325
     for b in data:
@@ -508,6 +586,11 @@ def fnv1a_64(data: bytes) -> int:
 
 def hash_bigram(prev_word: str, next_word: str) -> int:
     key = (prev_word + "\x1f" + next_word).encode("utf-8")
+    return fnv1a_64(key)
+
+
+def hash_skip_bigram(prev2_word: str, next_word: str) -> int:
+    key = (prev2_word + "\x1e" + next_word).encode("utf-8")
     return fnv1a_64(key)
 
 
@@ -1020,7 +1103,7 @@ def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str,
                 next_totals[n_str] += sub_w
 
     def is_unigram_uncontested(word: str) -> bool:
-        """True if `word` already dominates its exact reading AND Daqian11 key by >= 8x margin."""
+        """True if `word` already dominates its exact reading AND Daqian11 key by >= 10x margin."""
         d11_k = word_d11.get(word)
         tl_k = word_tl.get(word)
         if not d11_k or not tl_k:
@@ -1029,7 +1112,7 @@ def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str,
             top2 = tbl.get(k)
             if not top2 or top2[0][1] != word:
                 return False
-            if len(top2) >= 2 and top2[0][0] < top2[1][0] * 8:
+            if len(top2) >= 2 and top2[0][0] < top2[1][0] * 10:
                 return False
         return True
 
@@ -1060,8 +1143,7 @@ def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str,
 
     # Merge derived collision bigrams with real-corpus chewing_v4 bigrams
     # (max bonus wins), cap the total by priority, then let curated Taiwan
-    # disambiguation bigrams override (they encode deliberate negative
-    # penalties too, so they are never capped away).
+    # disambiguation bigrams, BOS/EOS priors, and skip-bigrams override.
     merged: dict[tuple[str, str], tuple[int, float]] = {}
     for priority, p_str, n_str, bonus in kept_corpus:
         merged[(p_str, n_str)] = (bonus, priority)
@@ -1077,6 +1159,8 @@ def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str,
             if old is None or bonus > old[0]:
                 merged[pair] = (bonus, max(priority, old[1] if old else 0.0))
     curated = build_curated_taiwan_bigrams()
+    bos_eos = build_curated_bos_eos_priors()
+    skip_bigrams = build_curated_skip_bigrams()
     if len(merged) > max_total_bigrams:
         ranked = sorted(merged.items(), key=lambda kv: -kv[1][1])
         merged = dict(ranked[:max_total_bigrams])
@@ -1085,9 +1169,13 @@ def compile_lexicon(data_dir: str, out_bin: str, rust_syllables_out: str,
         bigram_by_hash[hash_bigram(p_str, n_str)] = bonus
     for (p_str, n_str), bonus in curated.items():
         bigram_by_hash[hash_bigram(p_str, n_str)] = bonus
+    for (p_str, n_str), bonus in bos_eos.items():
+        bigram_by_hash[hash_bigram(p_str, n_str)] = bonus
+    for (p2_str, n_str), bonus in skip_bigrams.items():
+        bigram_by_hash[hash_skip_bigram(p2_str, n_str)] = bonus
     print(
         f"bigrams merged: {len(merged):,} derived+real (cap {max_total_bigrams:,}) "
-        f"+ {len(curated):,} curated overrides",
+        f"+ {len(curated):,} curated + {len(bos_eos):,} BOS/EOS + {len(skip_bigrams):,} skip-bigrams",
         file=sys.stderr,
     )
 

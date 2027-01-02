@@ -43,6 +43,46 @@ interface DecoderBackend {
             mutateOnly(0, keyBytes[0])
         }
     }
+    fun pushSpatial41Packed(
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        val n = count.coerceIn(0, 4)
+        if (n <= 0) return null
+        val ids = IntArray(n) { i -> ((idsPacked ushr (i * 8)) and 0xFFL).toInt() }
+        val probs = IntArray(n) { i -> (((probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt() }
+        return pushSpatial41(ids, probs, n, sessionId, topK)
+    }
+    fun mutateSpatial41PackedOnly(idsPacked: Long, probsPacked: Long, count: Int) {
+        val n = count.coerceIn(0, 4)
+        if (n <= 0) return
+        val ids = IntArray(n) { i -> ((idsPacked ushr (i * 8)) and 0xFFL).toInt() }
+        val probs = IntArray(n) { i -> (((probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt() }
+        mutateSpatial41Only(ids, probs, n)
+    }
+    fun pushSpatialKeyPacked(
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        val n = count.coerceIn(0, 4)
+        if (n <= 0) return null
+        val ids = IntArray(n) { i -> ((idsPacked ushr (i * 8)) and 0xFFL).toInt() }
+        val probs = IntArray(n) { i -> (((probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt() }
+        return pushSpatialKey(ids, probs, n, sessionId, topK)
+    }
+    fun mutateSpatialKeyPackedOnly(idsPacked: Long, probsPacked: Long, count: Int) {
+        val n = count.coerceIn(0, 4)
+        if (n <= 0) return
+        val ids = IntArray(n) { i -> ((idsPacked ushr (i * 8)) and 0xFFL).toInt() }
+        val probs = IntArray(n) { i -> (((probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt() }
+        mutateSpatialKeyOnly(ids, probs, n)
+    }
     fun revertRecentCommit(): Boolean = false
     fun cycleTone(sessionId: Long, topK: Int): DecodeSnapshot?
     fun pushTone(tone: Int, sessionId: Long, topK: Int): DecodeSnapshot?
@@ -158,6 +198,42 @@ object NativeDecoderBridge {
         handle: Long,
         keyBytes: IntArray,
         logProbsMilli: IntArray,
+        count: Int,
+    )
+
+    @JvmStatic
+    external fun nativePushSpatial41Packed(
+        handle: Long,
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeMutateSpatial41PackedOnly(
+        handle: Long,
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+    )
+
+    @JvmStatic
+    external fun nativePushSpatialKeyPacked(
+        handle: Long,
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeMutateSpatialKeyPackedOnly(
+        handle: Long,
+        idsPacked: Long,
+        probsPacked: Long,
         count: Int,
     )
 
@@ -354,6 +430,58 @@ class JniDecoderBackend : DecoderBackend {
     override fun mutateSpatialKeyOnly(keyBytes: IntArray, logProbsMilli: IntArray, count: Int) {
         if (handle != 0L && count > 0) {
             NativeDecoderBridge.nativeMutateSpatialKeyOnly(handle, keyBytes, logProbsMilli, count)
+        }
+    }
+
+    override fun pushSpatial41Packed(
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L || count <= 0) return null
+        return parseSnapshotBytes(
+            NativeDecoderBridge.nativePushSpatial41Packed(
+                handle,
+                idsPacked,
+                probsPacked,
+                count,
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun mutateSpatial41PackedOnly(idsPacked: Long, probsPacked: Long, count: Int) {
+        if (handle != 0L && count > 0) {
+            NativeDecoderBridge.nativeMutateSpatial41PackedOnly(handle, idsPacked, probsPacked, count)
+        }
+    }
+
+    override fun pushSpatialKeyPacked(
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        sessionId: Long,
+        topK: Int,
+    ): DecodeSnapshot? {
+        if (handle == 0L || count <= 0) return null
+        return parseSnapshotBytes(
+            NativeDecoderBridge.nativePushSpatialKeyPacked(
+                handle,
+                idsPacked,
+                probsPacked,
+                count,
+                sessionId,
+                topK,
+            )
+        )
+    }
+
+    override fun mutateSpatialKeyPackedOnly(idsPacked: Long, probsPacked: Long, count: Int) {
+        if (handle != 0L && count > 0) {
+            NativeDecoderBridge.nativeMutateSpatialKeyPackedOnly(handle, idsPacked, probsPacked, count)
         }
     }
 

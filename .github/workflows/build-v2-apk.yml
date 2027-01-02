@@ -169,7 +169,7 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 4 (Flagship Usability Suite)
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 5 (Precision, Intelligence & Speed Upgrade)
 
           - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
           - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
@@ -177,14 +177,11 @@ jobs:
           - **Zero-Internet Verified**: \`aapt2 dump permissions\` 通過，無 \`INTERNET\` 權限
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
-          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 chewing_v4 台灣同音碰撞 Bigram）
-          - **Phase 4 集各家所長日常體驗大升級（延續 Phase 3B 120Hz 零卡頓架構）**:
-            1. **送字後下一詞聯想（Next-Word Prediction）**：結合 Rust 個人 Bigram 習慣與台灣日常會話表，送字後直接於候選列浮出下一詞連點組句（密碼／無痕欄嚴格停用）。
-            2. **欄位智慧自動切換 ＋ 動態 Enter 動作鍵**：依 \`InputType\` 自動切數字盤／英文盤（Email 顯示 \`@\`/\`.com\`、網址顯示 \`/\`/\`.com\`），Enter 依欄位動態顯示「搜尋／傳送／前往／完成／下一欄」。
-            3. **剪貼簿 2 分鐘智慧膠囊（OTP 驗證碼一鍵貼上）**：剛複製的驗證碼／連結自動浮現於頂部工具列一鍵貼上。
-            4. **成對括號自動入內 ＋ 本機替代文字／快捷片語**：\`「」\`、\`（）\`、\`『』\`、\`""\`、\`【】\` 送出後游標自動落於中間；設定頁可自訂 \`@@\`、\`載具\` 等本機簡碼即時展開。
-            5. **大螢幕單手模式（84% 寬度＋左右翻轉／還原全寬）** 與 **文字編輯微調面板（方向鍵＋選取／全選／複製／剪下／貼上／行首／行尾）**。
-            6. **41 鍵繪製層預覽氣泡（零重組）**、**震動三段強度＋系統原生按鍵音**、**英文頂部數字列＋雙擊空白補 \`. \`**、**Emoji 最近使用＋台灣顏文字**、以及**工具列一鍵繁 ⇄ 簡輸出**。
+          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含擴充 chewing_v4 碰撞 Bigram、BOS/EOS 句界先驗與 Skip-Bigram）
+          - **Phase 5 三大核心全面強化（手指正確度 × 選字智慧 × 反應速度）**:
+            1. **手指正確度升級**：\`TouchCalibrator\` v2 支援分模式細粒度校正（41 鍵 4×5／九宮格 4×3／全寬與左右單手獨立 Profile ＋階層退回）、Welford 線上個人離散度 \`σx/σy\` 動態縮放高斯寬度、上字確認後才記帳（退格即時丟棄誤觸樣本）、以及內部鍵縫不吞鍵（改交 Spatial×LM 仲裁，外框維持薄邊框防掌觸）。
+            2. **選字程度升級**：詞庫擴充至 22 萬語料 Bigram ＋ 台灣句首（BOS）／句尾（EOS）先驗 ＋ 3 詞 Skip-Bigram 框架；Rust DP 新增「Bigram 保送通道」避免高撞音字被 Unigram 截斷；41 鍵新增「非法漏介音自動補救（如 \`ㄐㄢ\`→\`ㄐㄧㄢ\`、\`ㄒㄤ\`→\`ㄒㄧㄤ\`）」並將安全聲母縮寫擴充至 68 組。
+            3. **反應速度升級**：新增 Android ART Baseline Profile（\`baseline-prof.txt\`）消除冷啟 JIT 卡頓；空間觸控資料位元打包進兩個 \`Long\` 零配置直穿 JNI；Rust \`snapshot()\` 與 JNI 全面採用 \`FxHashSet\` 與可重用序列化緩衝區；\`CandidateStrip\` 改用 \`snapshotFlow\`（滑動 0 重組）且鍵帽全面以 \`onPlaced\` 取代 \`onGloballyPositioned\`。
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -192,10 +189,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (Phase 4)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 5)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (Phase 4)" \
+              --title "ZhuyinV2 Latest (Phase 5)" \
               --notes "$NOTES" \
               --latest
           fi

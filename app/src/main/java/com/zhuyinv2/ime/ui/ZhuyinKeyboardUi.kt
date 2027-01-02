@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -41,6 +42,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,10 +57,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -287,8 +291,24 @@ fun ZhuyinKeyboardRoot(
     onSpatial41Key: (IntArray, IntArray, Int) -> Unit = { symIds, _, count ->
         if (count > 0 && symIds.isNotEmpty()) onExactSymbol(symIds[0])
     },
+    onSpatial41Packed: (Long, Long, Int) -> Unit = { idsPacked, probsPacked, count ->
+        val n = count.coerceIn(0, 4)
+        if (n > 0) {
+            val ids = IntArray(n) { i -> ((idsPacked ushr (i * 8)) and 0xFFL).toInt() }
+            val probs = IntArray(n) { i -> (((probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt() }
+            onSpatial41Key(ids, probs, n)
+        }
+    },
     onSpatialKey: (IntArray, IntArray, Int) -> Unit = { keyBytes, _, count ->
         if (count > 0 && keyBytes.isNotEmpty()) onFuzzyKey(keyBytes[0].toChar())
+    },
+    onSpatialKeyPacked: (Long, Long, Int) -> Unit = { idsPacked, probsPacked, count ->
+        val n = count.coerceIn(0, 4)
+        if (n > 0) {
+            val ids = IntArray(n) { i -> ((idsPacked ushr (i * 8)) and 0xFFL).toInt() }
+            val probs = IntArray(n) { i -> (((probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt() }
+            onSpatialKey(ids, probs, n)
+        }
     },
     onPushTone: (Int) -> Unit,
     /** Glide-sequence tone: queued unconditionally (snapshot may lag the burst). */
@@ -584,10 +604,17 @@ fun ZhuyinKeyboardRoot(
                     )
                 }
                 KeyboardPanelMode.ZHUYIN -> {
+                    val oneHandedCode = when (oneHandedMode) {
+                        OneHandedMode.LEFT -> 1
+                        OneHandedMode.RIGHT -> 2
+                        OneHandedMode.OFF -> 0
+                    }
+                    val calibrationProfile = touchCalibrator.profileFor(layout.is41Key, oneHandedCode)
                     if (layout.is41Key) {
                         Daqian41KeyboardHost(
                             gridHeight = gridHeight,
                             insetFraction = insetFraction,
+                            calibrationProfile = calibrationProfile,
                             keyPreviewEnabled = keyPreviewEnabled,
                             keyDimmingEnabled = keyDimmingEnabled,
                             enterActionLabel = enterActionLabel,
@@ -606,9 +633,9 @@ fun ZhuyinKeyboardRoot(
                                 pendingForgetCandidate = null
                                 onExactSymbol(symId)
                             },
-                            onSpatial41Key = { symIds, logProbsMilli, count ->
+                            onSpatial41Packed = { idsPacked, probsPacked, count ->
                                 pendingForgetCandidate = null
-                                onSpatial41Key(symIds, logProbsMilli, count)
+                                onSpatial41Packed(idsPacked, probsPacked, count)
                             },
                             onPushTone = { toneId ->
                                 pendingForgetCandidate = null
@@ -649,6 +676,7 @@ fun ZhuyinKeyboardRoot(
                             layout = layout,
                             gridHeight = gridHeight,
                             insetFraction = insetFraction,
+                            calibrationProfile = calibrationProfile,
                             enterActionLabel = enterActionLabel,
                             swipeTypingEnabled = swipeTypingEnabled,
                             rolloverController = rolloverController,
@@ -664,10 +692,10 @@ fun ZhuyinKeyboardRoot(
                                 pendingForgetCandidate = null
                                 onFuzzyKey(keyByte)
                             },
-                            onSpatialKey = { keyBytes, logProbsMilli, count ->
+                            onSpatialKeyPacked = { idsPacked, probsPacked, count ->
                                 exactPickerKey = null
                                 pendingForgetCandidate = null
-                                onSpatialKey(keyBytes, logProbsMilli, count)
+                                onSpatialKeyPacked(idsPacked, probsPacked, count)
                             },
                             onLongPressKey = { spec ->
                                 exactPickerKey = spec
@@ -1023,11 +1051,14 @@ private fun ExpandedCandidateGridHost(
  * Isolated Nine-Grid keyboard host collecting ONLY [keycapVisualStateFlow].
  * Displays the Lingxi left vertical head-syllable lock sidebar during composition.
  */
+private val LocalCalibrationProfile = staticCompositionLocalOf { -1 }
+
 @Composable
 private fun NineGridKeyboardHost(
     layout: KeyboardLayout,
     gridHeight: Dp,
     insetFraction: Float,
+    calibrationProfile: Int = -1,
     enterActionLabel: String = "↵",
     swipeTypingEnabled: Boolean = true,
     rolloverController: MultiTouchRolloverController,
@@ -1039,7 +1070,7 @@ private fun NineGridKeyboardHost(
     triggerHaptic: () -> Unit,
     triggerActionHaptic: () -> Unit = triggerHaptic,
     onFuzzyKey: (Char) -> Unit,
-    onSpatialKey: (IntArray, IntArray, Int) -> Unit,
+    onSpatialKeyPacked: (Long, Long, Int) -> Unit,
     onLongPressKey: (KeySpec) -> Unit,
     onLockHeadSyllable: (Int, Int) -> Unit,
     onCycleTone: () -> Unit,
@@ -1069,14 +1100,19 @@ private fun NineGridKeyboardHost(
     val glideRegistry = remember(layout) { GlideGeometryRegistry() }
 
     // Nine-grid spatial x LM: SUC center taps stay plain fuzzy keys; only
-    // edge landings emit a neighbor-key distribution into Rust.
-    // Remembered once per (layout, touchCalibrator) for zero per-keystroke lambda churn.
+    // edge landings emit a bit-packed neighbor-key distribution into Rust.
+    // Remembered once per (layout, touchCalibrator, calibrationProfile) for zero lambda churn.
     val curFuzzy by rememberUpdatedState(onFuzzyKey)
-    val curSpatialKey by rememberUpdatedState(onSpatialKey)
+    val curSpatialKeyPacked by rememberUpdatedState(onSpatialKeyPacked)
     val curLongPressKey by rememberUpdatedState(onLongPressKey)
     val dispatchNineGridTap: (KeySpec, Int, Int, Int, Float, Float, Float, Float) -> Unit =
-        remember(layout, touchCalibrator) {
+        remember(layout, touchCalibrator, calibrationProfile) {
             { spec, rowIdx, colIdx, bucket, stableX, stableY, keyW, keyH ->
+                val fineCell = if (bucket >= 0) {
+                    touchCalibrator.fineCellForNineGrid(rowIdx, colIdx)
+                } else {
+                    -1
+                }
                 when (
                     val res = NineGridSpatialModel.resolve(
                         layout = layout,
@@ -1089,11 +1125,13 @@ private fun NineGridKeyboardHost(
                         keyHeight = keyH,
                         touchCalibrator = touchCalibrator,
                         bucket = bucket,
+                        profile = if (bucket >= 0) calibrationProfile else -1,
+                        fineCell = fineCell,
                     )
                 ) {
                     is SpatialKeyResolution.Exact -> curFuzzy(res.keyByte)
                     is SpatialKeyResolution.Distribution ->
-                        curSpatialKey(res.keyBytes, res.logProbsMilli, res.count)
+                        curSpatialKeyPacked(res.idsPacked, res.probsPacked, res.count)
                 }
             }
         }
@@ -1130,6 +1168,7 @@ private fun NineGridKeyboardHost(
         }
     }
 
+    CompositionLocalProvider(LocalCalibrationProfile provides calibrationProfile) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1455,6 +1494,7 @@ private fun NineGridKeyboardHost(
             }
         }
     }
+    }
 }
 
 
@@ -1721,6 +1761,7 @@ private data class KeyPreviewBubble(
 private fun Daqian41KeyboardHost(
     gridHeight: Dp,
     insetFraction: Float,
+    calibrationProfile: Int = -1,
     keyPreviewEnabled: Boolean = true,
     keyDimmingEnabled: Boolean = true,
     enterActionLabel: String = "↵",
@@ -1736,7 +1777,7 @@ private fun Daqian41KeyboardHost(
     triggerHaptic: () -> Unit,
     triggerActionHaptic: () -> Unit = triggerHaptic,
     onExactSymbol: (Int) -> Unit,
-    onSpatial41Key: (IntArray, IntArray, Int) -> Unit,
+    onSpatial41Packed: (Long, Long, Int) -> Unit,
     onPushTone: (Int) -> Unit,
     onGlideTone: (Int) -> Unit = onPushTone,
     onBackspace: () -> Unit,
@@ -1756,7 +1797,7 @@ private fun Daqian41KeyboardHost(
     // own isLegal slice. (collectAsState here kept a collector coroutine
     // waking on every emission for no composition reader.)
     val curExact by rememberUpdatedState(onExactSymbol)
-    val curSpatial by rememberUpdatedState(onSpatial41Key)
+    val curSpatialPacked by rememberUpdatedState(onSpatial41Packed)
     val curTone by rememberUpdatedState(onPushTone)
     val curGlideTone by rememberUpdatedState(onGlideTone)
     val curRaw by rememberUpdatedState(onCommitRawSymbol)
@@ -1765,9 +1806,14 @@ private fun Daqian41KeyboardHost(
 
     // Single shared stable dispatcher for all 41 keys — ZERO per-key lambda allocations per keystroke!
     val dispatchPhoneticTap: (Int, Int, Int, Float, Float, Float, Float) -> Unit =
-        remember(touchCalibrator) {
+        remember(touchCalibrator, calibrationProfile) {
             { rowIdx, colIdx, bucket, stableX, stableY, keyW, keyH ->
                 val v = keycapVisualStateFlow.value
+                val fineCell = if (bucket >= 0) {
+                    touchCalibrator.fineCellFor41Key(rowIdx, colIdx, 10)
+                } else {
+                    -1
+                }
                 when (
                     val res = Daqian41SpatialModel.resolvePhoneticTouch(
                         row = rowIdx,
@@ -1781,12 +1827,14 @@ private fun Daqian41KeyboardHost(
                         expectingTone = v.expectingTone,
                         touchCalibrator = touchCalibrator,
                         bucket = bucket,
+                        profile = if (bucket >= 0) calibrationProfile else -1,
+                        fineCell = fineCell,
                     )
                 ) {
                     is Spatial41Resolution.ExactSuc -> curExact(res.symId)
                     is Spatial41Resolution.RedirectTone -> curTone(res.toneId)
                     is Spatial41Resolution.SpatialDistribution ->
-                        curSpatial(res.symIds, res.logProbsMilli, res.count)
+                        curSpatialPacked(res.idsPacked, res.probsPacked, res.count)
                 }
             }
         }
@@ -1863,11 +1911,12 @@ private fun Daqian41KeyboardHost(
     // Same total height as nine-grid/panels so toggling never jumps.
     val fullHeight = gridHeight
 
+    CompositionLocalProvider(LocalCalibrationProfile provides calibrationProfile) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(fullHeight)
-            .onGloballyPositioned { coords ->
+            .onPlaced { coords ->
                 glideHostOriginState.value = coords.positionInRoot()
             },
     ) {
@@ -2161,6 +2210,7 @@ private fun Daqian41KeyboardHost(
             }
         }
     }
+    }
 }
 
 
@@ -2330,6 +2380,10 @@ private fun Daqian41KeyCap(
     onKeyPreviewChange: ((String, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
+    val calibrationProfile = LocalCalibrationProfile.current
+    val fineCell = remember(rowIdx, colIdx, touchCalibrator) {
+        touchCalibrator.fineCellFor41Key(rowIdx, colIdx, 10)
+    }
     // Dimming legality is read ONLY inside Daqian41KeyLabel below. Reading it
     // here recomposed the entire keycap (Box + gesture modifier with its
     // rememberUpdatedState chain) for every key whose legality flipped —
@@ -2372,7 +2426,7 @@ private fun Daqian41KeyCap(
 
     Box(
         modifier = modifier
-            .onGloballyPositioned { coords ->
+            .onPlaced { coords ->
                 if ((glideEnabled || keyPreviewEnabled) && glideRegistry != null) {
                     val origin = coords.positionInRoot()
                     glideRegistry.register(
@@ -2389,6 +2443,10 @@ private fun Daqian41KeyCap(
                 keyId = keyId,
                 insetFraction = insetFraction,
                 bucket = bucket,
+                profile = calibrationProfile,
+                fineCell = fineCell,
+                isOuterLeftEdge = colIdx == 0,
+                isOuterRightEdge = colIdx == 9,
                 touchCalibrator = touchCalibrator,
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
@@ -2792,14 +2850,8 @@ private fun CandidateStrip(
         }
     }
 
-    // Lazy Top-K expansion when user scrolls near the end of the fast 12-candidate strip.
-    // derivedStateOf: reading layoutInfo directly in composition recomposed the
-    // whole strip on every layout pass (a second recomposition per keystroke).
-    val lastVisibleIdx by remember {
-        derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
-    }
-    // Stable forwarding lambdas so unchanged candidate chips are skippable
-    // even though the header recreates its callback lambdas each keystroke.
+    // Lazy Top-K expansion via snapshotFlow inside LaunchedEffect — ZERO CandidateStrip
+    // recomposition while scrolling the horizontal candidate strip!
     val curCandidateClick by rememberUpdatedState(onCandidateClick)
     val stableCandidateClick = remember { { item: CandidateItem -> curCandidateClick(item) } }
     val curCandidateLongPress by rememberUpdatedState(onCandidateLongPress)
@@ -2808,9 +2860,17 @@ private fun CandidateStrip(
     val stableMicTap = remember { { curMicTap() } }
     val curToggleExpand by rememberUpdatedState(onToggleExpand)
     val stableToggleExpand = remember { { curToggleExpand() } }
-    LaunchedEffect(lastVisibleIdx, candidates.size) {
-        if (candidates.size in 8..16 && lastVisibleIdx >= candidates.size - 3) {
-            onExpandCandidates()
+    val curExpandCandidates by rememberUpdatedState(onExpandCandidates)
+    LaunchedEffect(listState, candidates.size) {
+        val count = candidates.size
+        if (count in 8..16) {
+            snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+                .distinctUntilChanged()
+                .collect { lastVisibleIdx ->
+                    if (lastVisibleIdx >= count - 3) {
+                        curExpandCandidates()
+                    }
+                }
         }
     }
 
@@ -3765,6 +3825,10 @@ private fun NineGridKeyCap(
     onGlideSequence: ((List<String>) -> Unit)? = null,
 ) {
     val palette = LocalKeyboardPalette.current
+    val calibrationProfile = LocalCalibrationProfile.current
+    val fineCell = remember(rowIdx, colIdx, touchCalibrator) {
+        touchCalibrator.fineCellForNineGrid(rowIdx, colIdx)
+    }
     val normalBg = palette.keySurface
     val pressedBg = palette.keySurfacePressed
     val pressedState = remember { mutableStateOf(false) }
@@ -3786,7 +3850,7 @@ private fun NineGridKeyCap(
 
     Box(
         modifier = modifier
-            .onGloballyPositioned { coords ->
+            .onPlaced { coords ->
                 if (glideEnabled && glideRegistry != null) {
                     val origin = coords.positionInRoot()
                     glideRegistry.register(
@@ -3803,6 +3867,10 @@ private fun NineGridKeyCap(
                 keyId = keyId,
                 insetFraction = insetFraction,
                 bucket = bucket,
+                profile = calibrationProfile,
+                fineCell = fineCell,
+                isOuterLeftEdge = false,
+                isOuterRightEdge = false,
                 touchCalibrator = touchCalibrator,
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
@@ -4312,6 +4380,10 @@ private fun Modifier.antiSlipInsetGesture(
     onTap: () -> Unit = {},
     onLongPress: (() -> Unit)? = null,
     keyId: String = "",
+    profile: Int = -1,
+    fineCell: Int = -1,
+    isOuterLeftEdge: Boolean = true,
+    isOuterRightEdge: Boolean = true,
     // Evaluated once at finger-down (not read in composition): the 41-key
     // tone expansion depends on live visual state, and reading it in the
     // keycap body recomposed the whole keycap on every dimming flip.
@@ -4345,6 +4417,10 @@ private fun Modifier.antiSlipInsetGesture(
     return this.pointerInput(
         insetFraction,
         bucket,
+        profile,
+        fineCell,
+        isOuterLeftEdge,
+        isOuterRightEdge,
         isPrivateMode,
         disabled,
         rolloverController,
@@ -4373,18 +4449,28 @@ private fun Modifier.antiSlipInsetGesture(
             val rawX = down.position.x
             val rawY = down.position.y
             val adjX = if (touchCalibrator != null && bucket >= 0) {
-                touchCalibrator.adjustX(bucket, rawX, w)
+                touchCalibrator.adjustX(profile, fineCell, bucket, rawX, w)
             } else {
                 rawX
             }
             val adjY = if (touchCalibrator != null && bucket >= 0) {
-                touchCalibrator.adjustY(bucket, rawY, h)
+                touchCalibrator.adjustY(profile, fineCell, bucket, rawY, h)
             } else {
                 rawY
             }
 
-            // Enforce invisible hitbox inset on spatially calibrated touch-down point
-            if (adjX < insetX || adjX > w - insetX || adjY < topInsetY || adjY > h - bottomInsetY) {
+            // Phase 5 Gap Boundary Rescue:
+            // - Spatial phonetic keys (`curTapAt != null`): keep outer screen-bezel rejection
+            //   (prevents thin-bezel / curved-edge palm mistouches), but NEVER swallow taps on
+            //   interior key-to-key seams — pass them to Spatial41/NineGridSpatialModel so the
+            //   2D Gaussian × LM resolves straddled borders instead of dropping a keystroke!
+            // - Non-spatial action keys: keep full 4-side invisible hitbox inset.
+            val hasSpatialResolver = curTapAt != null
+            val rejectLeft = (!hasSpatialResolver || isOuterLeftEdge) && adjX < insetX
+            val rejectRight = (!hasSpatialResolver || isOuterRightEdge) && adjX > w - insetX
+            val rejectTop = !hasSpatialResolver && adjY < topInsetY
+            val rejectBottom = (!hasSpatialResolver || guardDown) && adjY > h - bottomInsetY
+            if (rejectLeft || rejectRight || rejectTop || rejectBottom) {
                 return@awaitEachGesture
             }
 
@@ -4416,7 +4502,9 @@ private fun Modifier.antiSlipInsetGesture(
                 if (touchCalibrator != null && bucket >= 0) {
                     val dxNorm = (stableX - w * 0.5f) / w
                     val dyNorm = (stableY - h * 0.5f) / h
-                    touchCalibrator.recordTap(bucket, dxNorm, dyNorm, isPrivateMode)
+                    // Phase 5 committed-only calibration: stage now, discard on backspace,
+                    // learn only after the user confirms text.
+                    touchCalibrator.stageTap(profile, fineCell, bucket, dxNorm, dyNorm, isPrivateMode)
                 }
                 val tapAt = curTapAt
                 if (tapAt != null) {

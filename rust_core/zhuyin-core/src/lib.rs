@@ -141,15 +141,18 @@ fn push_len_utf8(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&bytes[..len]);
 }
 
-/// Serialize a `DecodeSnapshot` into compact little-endian binary (`ZHB1`).
-/// Typically ~350–500 bytes for `top_k = 12` (vs ~7 KB JSON) with zero escaping or HashMap overhead.
-pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
+/// Serialize a `DecodeSnapshot` into compact little-endian binary (`ZHB1`),
+/// reusing the caller-provided buffer to avoid per-keystroke heap reallocations.
+pub fn snapshot_into_binary(snap: &DecodeSnapshot, out: &mut Vec<u8>) {
+    out.clear();
     let est = 64
         + snap.composing_reading.len()
         + snap.head_syllables.len() * 16
         + snap.segments.len() * 24
         + snap.candidates.len() * 32;
-    let mut out = Vec::with_capacity(est);
+    if out.capacity() < est {
+        out.reserve(est - out.capacity());
+    }
 
     // Fixed 30-byte header
     out.extend_from_slice(SNAPSHOT_BINARY_MAGIC);
@@ -172,7 +175,7 @@ pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
     out.extend_from_slice(&f_end.to_le_bytes());
 
     // Composing reading
-    push_len_utf8(&mut out, &snap.composing_reading);
+    push_len_utf8(out, &snap.composing_reading);
 
     // Head syllables
     let hs_count = snap.head_syllables.len().min(u16::MAX as usize);
@@ -181,7 +184,7 @@ pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
         out.extend_from_slice(&hs.syllable_id.to_le_bytes());
         out.extend_from_slice(&(hs.end_token.min(u16::MAX as usize) as u16).to_le_bytes());
         out.push(if hs.selected { 1u8 } else { 0u8 });
-        push_len_utf8(&mut out, &hs.text);
+        push_len_utf8(out, &hs.text);
     }
 
     // Segments
@@ -191,8 +194,8 @@ pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
         out.extend_from_slice(&(seg.start_token.min(u16::MAX as usize) as u16).to_le_bytes());
         out.extend_from_slice(&(seg.end_token.min(u16::MAX as usize) as u16).to_le_bytes());
         out.push(if seg.locked { 1u8 } else { 0u8 });
-        push_len_utf8(&mut out, &seg.text);
-        push_len_utf8(&mut out, &seg.reading);
+        push_len_utf8(out, &seg.text);
+        push_len_utf8(out, &seg.reading);
     }
 
     // Candidates
@@ -209,10 +212,16 @@ pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
             flags |= 2;
         }
         out.push(flags);
-        push_len_utf8(&mut out, &c.text);
-        push_len_utf8(&mut out, &c.reading);
+        push_len_utf8(out, &c.text);
+        push_len_utf8(out, &c.reading);
     }
+}
 
+/// Serialize a `DecodeSnapshot` into compact little-endian binary (`ZHB1`).
+/// Typically ~350–500 bytes for `top_k = 12` (vs ~7 KB JSON) with zero escaping or HashMap overhead.
+pub fn snapshot_to_binary(snap: &DecodeSnapshot) -> Vec<u8> {
+    let mut out = Vec::new();
+    snapshot_into_binary(snap, &mut out);
     out
 }
 

@@ -170,6 +170,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
 
         override fun onAfterCommit() {
+            touchCalibrator.commitStagedTaps(coordinator.privateMode.value)
             pushMirroredLeftContextIfAllowed()
         }
     }
@@ -410,8 +411,18 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 syncComposingOnMain(updated)
                             }
                         },
+                        onSpatial41Packed = { idsPacked, probsPacked, count ->
+                            coordinator.pushSpatial41Packed(idsPacked, probsPacked, count) { updated ->
+                                syncComposingOnMain(updated)
+                            }
+                        },
                         onSpatialKey = { keyBytes, logProbsMilli, count ->
                             coordinator.pushSpatialKey(keyBytes, logProbsMilli, count) { updated ->
+                                syncComposingOnMain(updated)
+                            }
+                        },
+                        onSpatialKeyPacked = { idsPacked, probsPacked, count ->
+                            coordinator.pushSpatialKeyPacked(idsPacked, probsPacked, count) { updated ->
                                 syncComposingOnMain(updated)
                             }
                         },
@@ -459,6 +470,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                                 resetComposingShadow()
                                 SafeInputConnection.clearComposing(currentInputConnection)
                             }
+                            touchCalibrator.clearStagedTaps()
                             val nextLayout = preferences.toggle41KeyMode()
                             coordinator.setLayout(nextLayout) { updated ->
                                 syncComposingOnMain(updated)
@@ -488,10 +500,13 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         },
                         onBackspace = {
                             if (coordinator.snapshot.value.tokenCount > 0) {
+                                // Discard the most recent staged touch offset so mistouches never pollute calibration
+                                touchCalibrator.discardLastStagedTap()
                                 coordinator.backspace { updated ->
                                     syncComposingOnMain(updated)
                                 }
                             } else {
+                                touchCalibrator.clearStagedTaps()
                                 SafeInputConnection.deleteBackwardWhenNotComposing(
                                     currentInputConnection
                                 )
@@ -505,6 +520,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onBackspaceSwipeClear = {
+                            touchCalibrator.clearStagedTaps()
                             if (coordinator.snapshot.value.tokenCount > 0) {
                                 resetComposingShadow()
                                 SafeInputConnection.setComposing(currentInputConnection, "")
@@ -520,6 +536,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                             }
                         },
                         onClearComposing = {
+                            touchCalibrator.clearStagedTaps()
                             resetComposingShadow()
                             SafeInputConnection.setComposing(currentInputConnection, "")
                             coordinator.clear()
@@ -665,6 +682,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         }
 
         resetComposingShadow()
+        touchCalibrator.clearStagedTaps()
         recentRawTyped.setLength(0)
         inlineShortcutState.value = null
         val isPrivate = SafeInputConnection.isPrivateEditor(info)
@@ -728,6 +746,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
         voiceController.stop()
         // Never auto-commit an unselected composition when the keyboard closes.
         resetComposingShadow()
+        touchCalibrator.clearStagedTaps()
         SafeInputConnection.clearComposing(currentInputConnection)
         flushPendingRawHistory()
         recentRawTyped.setLength(0)

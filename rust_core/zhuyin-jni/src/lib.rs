@@ -4,12 +4,13 @@ use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use zhuyin_core::{
-    snapshot_to_binary, DecodeSnapshot, DecoderEngine, LayoutId, SpatialChoice, SpatialKeyChoice,
+    snapshot_into_binary, DecodeSnapshot, DecoderEngine, LayoutId, SpatialChoice, SpatialKeyChoice,
     StaticLexicon,
 };
 
 struct NativeHandle {
     engine: DecoderEngine,
+    snapshot_buf: Vec<u8>,
 }
 
 fn to_utf8_byte_array<'local>(env: &JNIEnv<'local>, s: &str) -> jbyteArray {
@@ -19,9 +20,13 @@ fn to_utf8_byte_array<'local>(env: &JNIEnv<'local>, s: &str) -> jbyteArray {
     }
 }
 
-fn to_snapshot_bytes<'local>(env: &JNIEnv<'local>, snap: &DecodeSnapshot) -> jbyteArray {
-    let bytes = snapshot_to_binary(snap);
-    match env.byte_array_from_slice(&bytes) {
+fn to_snapshot_bytes<'local>(
+    env: &JNIEnv<'local>,
+    snap: &DecodeSnapshot,
+    buf: &mut Vec<u8>,
+) -> jbyteArray {
+    snapshot_into_binary(snap, buf);
+    match env.byte_array_from_slice(buf) {
         Ok(arr) => arr.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
@@ -53,7 +58,10 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCr
                 Ok(lexicon) => {
                     let engine =
                         DecoderEngine::new(Arc::new(lexicon), LayoutId::from_u8(layout_id as u8));
-                    let boxed = Box::new(NativeHandle { engine });
+                    let boxed = Box::new(NativeHandle {
+                        engine,
+                        snapshot_buf: Vec::with_capacity(1024),
+                    });
                     Box::into_raw(boxed) as jlong
                 }
                 Err(_) => 0,
@@ -84,7 +92,10 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCr
             Ok(lexicon) => {
                 let engine =
                     DecoderEngine::new(Arc::new(lexicon), LayoutId::from_u8(layout_id as u8));
-                let boxed = Box::new(NativeHandle { engine });
+                let boxed = Box::new(NativeHandle {
+                    engine,
+                    snapshot_buf: Vec::with_capacity(1024),
+                });
                 Box::into_raw(boxed) as jlong
             }
             Err(_) => 0,
@@ -124,7 +135,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSe
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.set_layout(LayoutId::from_u8(layout_id as u8));
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -183,7 +194,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.push_fuzzy_key((key_byte & 0xFF) as u8);
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -206,7 +217,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.push_exact_symbol((sym_id & 0xFF) as u8);
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -226,7 +237,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCy
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let _ = h.engine.cycle_tone();
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -247,7 +258,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let _ = h.engine.push_tone((tone & 0xFF) as u8);
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -267,7 +278,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeBa
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let _ = h.engine.pop_token();
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -293,7 +304,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCo
         h.engine
             .commit_candidate(&text, consumed_tokens.max(0) as usize);
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -323,7 +334,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeSe
                 .set_focus_span(start_token as usize, end_token as usize);
         }
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -353,7 +364,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLo
                 .lock_span(start_token as usize, end_token as usize, &text, &reading);
         }
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -383,7 +394,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeLo
                 .lock_head_syllable(syllable_id as u16, end_token as usize);
         }
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -407,7 +418,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeFo
         let text = read_utf8_bytes(&env, &text_utf8).unwrap_or_default();
         let _ = h.engine.forget_candidate(&text);
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -474,7 +485,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeCl
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         h.engine.clear();
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -574,7 +585,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
             h.engine.push_spatial_41(&choices);
         }
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -678,7 +689,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePu
             h.engine.push_spatial_key(&choices);
         }
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -724,7 +735,7 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeGe
         }
         let h = unsafe { &mut *(handle as *mut NativeHandle) };
         let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
-        to_snapshot_bytes(&env, &snap)
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -771,4 +782,160 @@ pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePr
         to_utf8_byte_array(&env, &joined)
     }))
     .unwrap_or(std::ptr::null_mut())
+}
+
+#[inline]
+fn unpack_spatial_41(ids_packed: jlong, probs_packed: jlong, count: jint) -> ([SpatialChoice; 4], usize) {
+    let mut out = [SpatialChoice {
+        sym_id: 0,
+        log_prob_milli: 0,
+    }; 4];
+    let n = count.clamp(0, 4) as usize;
+    let ids = ids_packed as u64;
+    let probs = probs_packed as u64;
+    let mut valid = 0usize;
+    for i in 0..n {
+        let sym = ((ids >> (i * 8)) & 0xFF) as u8;
+        let lp = ((probs >> (i * 16)) & 0xFFFF) as u16 as i16;
+        if sym < 37 {
+            out[valid] = SpatialChoice {
+                sym_id: sym,
+                log_prob_milli: lp.min(0),
+            };
+            valid += 1;
+        }
+    }
+    (out, valid)
+}
+
+#[inline]
+fn unpack_spatial_key(
+    ids_packed: jlong,
+    probs_packed: jlong,
+    count: jint,
+) -> ([SpatialKeyChoice; 4], usize) {
+    let mut out = [SpatialKeyChoice {
+        key_byte: 0,
+        log_prob_milli: 0,
+    }; 4];
+    let n = count.clamp(0, 4) as usize;
+    let ids = ids_packed as u64;
+    let probs = probs_packed as u64;
+    let mut valid = 0usize;
+    for i in 0..n {
+        let kb = ((ids >> (i * 8)) & 0xFF) as u8;
+        let lp = ((probs >> (i * 16)) & 0xFFFF) as u16 as i16;
+        if kb < 128 {
+            out[valid] = SpatialKeyChoice {
+                key_byte: kb,
+                log_prob_milli: lp.min(0),
+            };
+            valid += 1;
+        }
+    }
+    (out, valid)
+}
+
+/// Phase 5: Zero-allocation bit-packed 41-key spatial touch push (up to 4 choices in two jlongs).
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePushSpatial41Packed<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ids_packed: jlong,
+    probs_packed: jlong,
+    count: jint,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let (choices, n) = unpack_spatial_41(ids_packed, probs_packed, count);
+        if n > 0 {
+            h.engine.push_spatial_41(&choices[..n]);
+        }
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeMutateSpatial41PackedOnly<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ids_packed: jlong,
+    probs_packed: jlong,
+    count: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let (choices, n) = unpack_spatial_41(ids_packed, probs_packed, count);
+        if n > 0 {
+            h.engine.push_spatial_41(&choices[..n]);
+        }
+    }));
+}
+
+/// Phase 5: Zero-allocation bit-packed nine-grid spatial touch push (up to 4 choices in two jlongs).
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativePushSpatialKeyPacked<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ids_packed: jlong,
+    probs_packed: jlong,
+    count: jint,
+    session_id: jlong,
+    top_k: jint,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let (choices, n) = unpack_spatial_key(ids_packed, probs_packed, count);
+        if n > 0 {
+            h.engine.push_spatial_key(&choices[..n]);
+        }
+        let snap = h.engine.snapshot(session_id as u64, top_k.max(1) as usize);
+        to_snapshot_bytes(&env, &snap, &mut h.snapshot_buf)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zhuyinv2_ime_bridge_NativeDecoderBridge_nativeMutateSpatialKeyPackedOnly<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ids_packed: jlong,
+    probs_packed: jlong,
+    count: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return;
+        }
+        let h = unsafe { &mut *(handle as *mut NativeHandle) };
+        let (choices, n) = unpack_spatial_key(ids_packed, probs_packed, count);
+        if n > 0 {
+            h.engine.push_spatial_key(&choices[..n]);
+        }
+    }));
 }

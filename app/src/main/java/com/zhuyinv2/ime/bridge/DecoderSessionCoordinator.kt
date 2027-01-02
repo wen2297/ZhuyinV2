@@ -315,6 +315,50 @@ class DecoderSessionCoordinator(
     }
 
     /**
+     * Phase 5: Zero-allocation bit-packed 41-key spatial touch dispatch (no IntArray copies).
+     */
+    fun pushSpatial41Packed(
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        if (count <= 0) return
+        if (count == 1) {
+            pushExactSymbol((idsPacked and 0xFFL).toInt(), onResult)
+            return
+        }
+        submitCustomSpeculative(
+            mutate = { backend.mutateSpatial41PackedOnly(idsPacked, probsPacked, count) },
+            stage = LatencyRecorder.Stage.KEY_DECODE,
+            decode = { sid -> backend.pushSpatial41Packed(idsPacked, probsPacked, count, sid, topK) },
+            onResult = onResult,
+        )
+    }
+
+    /**
+     * Phase 5: Zero-allocation bit-packed nine-grid spatial touch dispatch (no IntArray copies).
+     */
+    fun pushSpatialKeyPacked(
+        idsPacked: Long,
+        probsPacked: Long,
+        count: Int,
+        onResult: ((DecodeSnapshot) -> Unit)? = null,
+    ) {
+        if (count <= 0) return
+        if (count == 1) {
+            pushFuzzyKey((idsPacked and 0xFFL).toInt().toChar(), onResult)
+            return
+        }
+        submitCustomSpeculative(
+            mutate = { backend.mutateSpatialKeyPackedOnly(idsPacked, probsPacked, count) },
+            stage = LatencyRecorder.Stage.KEY_DECODE,
+            decode = { sid -> backend.pushSpatialKeyPacked(idsPacked, probsPacked, count, sid, topK) },
+            onResult = onResult,
+        )
+    }
+
+    /**
      * Phase 3A anti-pollution guard: rolls back the most recent personal-lexicon learning
      * transaction if the user backspaced it within 3 seconds of committing.
      */

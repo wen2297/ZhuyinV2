@@ -22,11 +22,16 @@ sealed interface Spatial41Resolution {
      * Touch landed outside the 25% SUC center rectangle — emit center + up to 3 immediate
      * physical neighbors with normalized 2D Gaussian spatial log-probabilities (milli-log10)
      * into Rust's Weighted Syllable Lattice (`log P_SM + lambda * log P_LM`).
+     *
+     * Phase 5: carries pre-packed `idsPacked` & `probsPacked` (64-bit primitive longs) for
+     * zero-allocation JNI transfer while preserving `symIds`/`logProbsMilli` for legacy callers.
      */
     data class SpatialDistribution(
         val symIds: IntArray,
         val logProbsMilli: IntArray,
         val count: Int,
+        val idsPacked: Long = packSpatialIds(symIds, count),
+        val probsPacked: Long = packSpatialProbs(logProbsMilli, count),
     ) : Spatial41Resolution
 
     /**
@@ -35,6 +40,27 @@ sealed interface Spatial41Resolution {
      * while the Row 2 symbol is phonologically illegal, invisibly resolve to that tone key.
      */
     data class RedirectTone(val toneId: Int) : Spatial41Resolution
+}
+
+/** Zero-allocation bit-packer for up to 4 byte IDs (symId or ASCII keyByte) into a single Long. */
+fun packSpatialIds(ids: IntArray, count: Int): Long {
+    var packed = 0L
+    val n = count.coerceIn(0, 4)
+    for (i in 0 until n) {
+        packed = packed or ((ids[i].toLong() and 0xFFL) shl (i * 8))
+    }
+    return packed
+}
+
+/** Zero-allocation bit-packer for up to 4 signed 16-bit milli-log10 penalties into a single Long. */
+fun packSpatialProbs(probs: IntArray, count: Int): Long {
+    var packed = 0L
+    val n = count.coerceIn(0, 4)
+    for (i in 0 until n) {
+        val clamped = probs[i].coerceIn(Short.MIN_VALUE.toInt(), 0)
+        packed = packed or ((clamped.toLong() and 0xFFFFL) shl (i * 16))
+    }
+    return packed
 }
 
 enum class VerticalSwipeDirection {
@@ -235,6 +261,8 @@ object Daqian41SpatialModel {
         expectingTone: Boolean,
         touchCalibrator: TouchCalibrator? = null,
         bucket: Int = -1,
+        profile: Int = -1,
+        fineCell: Int = -1,
     ): Spatial41Resolution {
         val centerCell = cellAt(row, col)
         val centerBopomofo = centerCell?.key as? Daqian41Key.Bopomofo
@@ -243,12 +271,12 @@ object Daqian41SpatialModel {
         val w = keyWidth.coerceAtLeast(1f)
         val h = keyHeight.coerceAtLeast(1f)
         val adjX = if (touchCalibrator != null && bucket >= 0) {
-            touchCalibrator.adjustX(bucket, rawX, w)
+            touchCalibrator.adjustX(profile, fineCell, bucket, rawX, w)
         } else {
             rawX
         }
         val adjY = if (touchCalibrator != null && bucket >= 0) {
-            touchCalibrator.adjustY(bucket, rawY, h)
+            touchCalibrator.adjustY(profile, fineCell, bucket, rawY, h)
         } else {
             rawY
         }
@@ -270,75 +298,114 @@ object Daqian41SpatialModel {
         // Row 1's 4 tone keys (ˇ ˋ ˊ ˙) invisibly extend slightly downward into the top 24% rim
         // of Row 2 keys directly beneath them when that Row 2 key is phonologically illegal.
         if (expectingTone && row == 1 && normLocalY < 0.24f && !centerLegal) {
-            val toneNbr = neighbors
-                .asSequence()
-                .filter { it.row == 0 && it.key is Daqian41Key.Tone }
-                .filter {
-                    val t = it.key as Daqian41Key.Tone
-                    (validTonesMask and (1 shl (t.toneId - 1))) != 0
+            var bestTone: KeyCell? = null
+            var bestToneDx = Float.MAX_VALUE
+            for (i in neighbors.indices) {
+                val cand = neighbors[i]
+                if (cand.row != 0) continue
+                val t = cand.key as? Daqian41Key.Tone ?: continue
+                if ((validTonesMask and (1 shl (t.toneId - 1))) == 0) continue
+                val dx = abs(boardX - cand.cx)
+                if (dx < bestToneDx) {
+                    bestToneDx = dx
+                    bestTone = cand
                 }
-                .minByOrNull { abs(boardX - it.cx) }
-            if (toneNbr != null && abs(boardX - toneNbr.cx) <= toneNbr.width * 0.65f) {
-                return Spatial41Resolution.RedirectTone((toneNbr.key as Daqian41Key.Tone).toneId)
+            }
+            if (bestTone != null && bestToneDx <= bestTone.width * 0.65f) {
+                return Spatial41Resolution.RedirectTone((bestTone.key as Daqian41Key.Tone).toneId)
             }
         }
 
-        // Guardrail 2: Neighbor Key Filtering — strictly consider ONLY center + immediate physical neighbors.
-        val scored = ArrayList<Pair<Int, Int>>(neighbors.size + 1)
+        // Adaptive Gaussian width from personal TouchCalibrator variance (1.0f until calibrated)
+        val effSigmaX = if (touchCalibrator != null && bucket >= 0) {
+            SIGMA_X * touchCalibrator.sigmaScaleX(profile, fineCell, bucket)
+        } else {
+            SIGMA_X
+        }
+        val effSigmaY = if (touchCalibrator != null && bucket >= 0) {
+            SIGMA_Y * touchCalibrator.sigmaScaleY(profile, fineCell, bucket)
+        } else {
+            SIGMA_Y
+        }
+        val invTwoSigmaXSq = -0.5f / (effSigmaX * effSigmaX)
+        val invTwoSigmaYSq = -0.5f / (effSigmaY * effSigmaY)
 
         fun scoreCell(cell: KeyCell, isCenter: Boolean): Int {
             val b = cell.key as Daqian41Key.Bopomofo
             val dxN = (boardX - cell.cx) / cell.width
             val dyN = (boardY - cell.cy)
-            // 2D Gaussian natural log-likelihood -> milli-log10
-            val natLog = -0.5f * ((dxN * dxN) / (SIGMA_X * SIGMA_X) + (dyN * dyN) / (SIGMA_Y * SIGMA_Y))
+            val natLog = dxN * dxN * invTwoSigmaXSq + dyN * dyN * invTwoSigmaYSq
             var milli = ((natLog / LN10) * 1000f).roundToInt()
             if (BopomofoSymbols.isSymbolBright(dimmingMask, b.symbol)) {
                 milli += PHONOLOGICAL_LEGAL_PRIOR_MILLI
             }
             if (isCenter) {
-                // Slight prior favoring the tapped key's own cell on ties
                 milli += 35
             }
             return milli
         }
 
+        // Guardrail 2: Neighbor Key Filtering — strictly consider ONLY center + immediate physical
+        // neighbors. Track top-3 neighbors in scalar registers (zero ArrayList / Pair boxing).
         val centerScore = scoreCell(centerCell, isCenter = true)
-        scored.add(centerBopomofo.symId to centerScore)
-        for (nbr in neighbors) {
+        var maxScore = centerScore
+        var top0Id = -1; var top0Score = Int.MIN_VALUE
+        var top1Id = -1; var top1Score = Int.MIN_VALUE
+        var top2Id = -1; var top2Score = Int.MIN_VALUE
+
+        for (i in neighbors.indices) {
+            val nbr = neighbors[i]
             val b = nbr.key as? Daqian41Key.Bopomofo ?: continue
-            scored.add(b.symId to scoreCell(nbr, isCenter = false))
+            val sc = scoreCell(nbr, isCenter = false)
+            if (sc > maxScore) maxScore = sc
+            if (sc > top0Score) {
+                top2Id = top1Id; top2Score = top1Score
+                top1Id = top0Id; top1Score = top0Score
+                top0Id = b.symId; top0Score = sc
+            } else if (sc > top1Score) {
+                top2Id = top1Id; top2Score = top1Score
+                top1Id = b.symId; top1Score = sc
+            } else if (sc > top2Score) {
+                top2Id = b.symId; top2Score = sc
+            }
         }
 
-        // Keep center at index 0 for raw display continuity, and append up to 3 closest physical
-        // neighbors sorted by spatial+phonological score within the relative penalty budget.
-        val maxScore = scored.maxOf { it.second }
         val centerSym = centerBopomofo.symId
         val centerRel = (centerScore - maxScore).coerceIn(MAX_SPATIAL_PENALTY_MILLI, 0)
-
-        val sortedNbrs = scored
-            .drop(1)
-            .sortedByDescending { it.second }
 
         val symIds = IntArray(MAX_SPATIAL_CHOICES)
         val logProbs = IntArray(MAX_SPATIAL_CHOICES)
         symIds[0] = centerSym
         logProbs[0] = centerRel
+        var idsPacked = centerSym.toLong() and 0xFFL
+        var probsPacked = centerRel.toLong() and 0xFFFFL
         var count = 1
 
-        for ((symId, rawScore) in sortedNbrs) {
-            if (count >= MAX_SPATIAL_CHOICES) break
+        fun maybeAppend(id: Int, rawScore: Int) {
+            if (id < 0 || count >= MAX_SPATIAL_CHOICES) return
             val rel = rawScore - maxScore
-            if (rel < MAX_SPATIAL_PENALTY_MILLI) continue
-            symIds[count] = symId
-            logProbs[count] = rel.coerceAtMost(0)
+            if (rel < MAX_SPATIAL_PENALTY_MILLI) return
+            val clamped = rel.coerceAtMost(0)
+            symIds[count] = id
+            logProbs[count] = clamped
+            idsPacked = idsPacked or ((id.toLong() and 0xFFL) shl (count * 8))
+            probsPacked = probsPacked or ((clamped.toLong() and 0xFFFFL) shl (count * 16))
             count++
         }
+        maybeAppend(top0Id, top0Score)
+        maybeAppend(top1Id, top1Score)
+        maybeAppend(top2Id, top2Score)
 
         if (count == 1) {
             return Spatial41Resolution.ExactSuc(centerSym)
         }
-        return Spatial41Resolution.SpatialDistribution(symIds, logProbs, count)
+        return Spatial41Resolution.SpatialDistribution(
+            symIds = symIds,
+            logProbsMilli = logProbs,
+            count = count,
+            idsPacked = idsPacked,
+            probsPacked = probsPacked,
+        )
     }
 
     /** Utility used in tests to compute log10-based relative penalty cleanly. */

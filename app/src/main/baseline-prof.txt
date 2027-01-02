@@ -1,0 +1,26 @@
+# ZhuyinV2 ART Baseline Profile (Phase 5)
+# Pre-compiles hot IME startup, Compose rendering, touch resolution, and JNI decode paths
+# on Android 13-17 (HyperOS 4 / ART) to eliminate cold-start JIT frame drops.
+
+HSPLcom/zhuyinv2/ime/service/ZhuyinV2InputMethodService;->**(**)**
+HSPLcom/zhuyinv2/ime/service/SafeInputConnection;->**(**)**
+HSPLcom/zhuyinv2/ime/service/CandidateCommitController;->**(**)**
+HSPLcom/zhuyinv2/ime/service/LeftContextMirror;->**(**)**
+HSPLcom/zhuyinv2/ime/service/KeyboardViewLifecycleOwner;->**(**)**
+
+HSPLcom/zhuyinv2/ime/bridge/NativeDecoderBridge;->**(**)**
+HSPLcom/zhuyinv2/ime/bridge/JniDecoderBackend;->**(**)**
+HSPLcom/zhuyinv2/ime/bridge/DecoderSessionCoordinator;->**(**)**
+HSPLcom/zhuyinv2/ime/bridge/DecodeSnapshot$Companion;->**(**)**
+HSPLcom/zhuyinv2/ime/bridge/BopomofoSymbols;->**(**)**
+
+HSPLcom/zhuyinv2/ime/prefs/TouchCalibrator;->**(**)**
+HSPLcom/zhuyinv2/ime/prefs/ImePreferences;->**(**)**
+
+HSPLcom/zhuyinv2/ime/ui/Daqian41SpatialModel;->**(**)**
+HSPLcom/zhuyinv2/ime/ui/NineGridSpatialModel;->**(**)**
+HSPLcom/zhuyinv2/ime/ui/MultiTouchRolloverController;->**(**)**
+HSPLcom/zhuyinv2/ime/ui/PalmTouchTracker;->**(**)**
+HSPLcom/zhuyinv2/ime/ui/ZhuyinKeyboardUiKt;->**(**)**
+HSPLcom/zhuyinv2/ime/ui/GlideGeometryRegistry;->**(**)**
+HSPLcom/zhuyinv2/ime/ui/GlideTracker;->**(**)**

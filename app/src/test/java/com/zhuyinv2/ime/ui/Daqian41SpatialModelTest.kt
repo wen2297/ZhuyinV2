@@ -138,4 +138,28 @@ class Daqian41SpatialModelTest {
         // Very slow drift (> 480ms) rejected
         assertEquals(VerticalSwipeDirection.NONE, SwipeGestureGate.evaluate(dxDp = 2f, dyDp = 32f, durationMs = 600L))
     }
+
+    @Test
+    fun phase5BitPackedSpatialDistributionMatchesRawArraysExactly() {
+        val res = Daqian41SpatialModel.resolvePhoneticTouch(
+            row = 0,
+            col = 9, // ㄢ
+            rawX = 2f, // off-center left edge toward ㄞ
+            rawY = 50f,
+            keyWidth = 100f,
+            keyHeight = 100f,
+            dimmingMask = -1L,
+            validTonesMask = 0x1F,
+            expectingTone = false,
+        )
+        assertTrue("Expected SpatialDistribution on off-center edge tap", res is Spatial41Resolution.SpatialDistribution)
+        val dist = res as Spatial41Resolution.SpatialDistribution
+        assertTrue("Expected >= 2 spatial choices", dist.count >= 2)
+        for (i in 0 until dist.count) {
+            val unpackedId = ((dist.idsPacked ushr (i * 8)) and 0xFFL).toInt()
+            val unpackedProb = (((dist.probsPacked ushr (i * 16)) and 0xFFFFL).toShort()).toInt()
+            assertEquals("slot $i id mismatch", dist.symIds[i], unpackedId)
+            assertEquals("slot $i prob mismatch", dist.logProbsMilli[i], unpackedProb)
+        }
+    }
 }

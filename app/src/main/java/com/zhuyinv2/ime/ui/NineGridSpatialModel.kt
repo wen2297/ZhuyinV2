@@ -26,6 +26,8 @@ sealed interface SpatialKeyResolution {
         val keyBytes: IntArray,
         val logProbsMilli: IntArray,
         val count: Int,
+        val idsPacked: Long = packSpatialIds(keyBytes, count),
+        val probsPacked: Long = packSpatialProbs(logProbsMilli, count),
     ) : SpatialKeyResolution
 }
 
@@ -92,16 +94,18 @@ object NineGridSpatialModel {
         keyHeight: Float,
         touchCalibrator: TouchCalibrator? = null,
         bucket: Int = -1,
+        profile: Int = -1,
+        fineCell: Int = -1,
     ): SpatialKeyResolution {
         val w = keyWidth.coerceAtLeast(1f)
         val h = keyHeight.coerceAtLeast(1f)
         val adjX = if (touchCalibrator != null && bucket >= 0) {
-            touchCalibrator.adjustX(bucket, rawX, w)
+            touchCalibrator.adjustX(profile, fineCell, bucket, rawX, w)
         } else {
             rawX
         }
         val adjY = if (touchCalibrator != null && bucket >= 0) {
-            touchCalibrator.adjustY(bucket, rawY, h)
+            touchCalibrator.adjustY(profile, fineCell, bucket, rawY, h)
         } else {
             rawY
         }
@@ -116,40 +120,89 @@ object NineGridSpatialModel {
         val boardX = col + (adjX / w).coerceIn(0f, 1f)
         val boardY = row + (adjY / h).coerceIn(0f, 1f)
 
+        val effSigmaX = if (touchCalibrator != null && bucket >= 0) {
+            SIGMA_X * touchCalibrator.sigmaScaleX(profile, fineCell, bucket)
+        } else {
+            SIGMA_X
+        }
+        val effSigmaY = if (touchCalibrator != null && bucket >= 0) {
+            SIGMA_Y * touchCalibrator.sigmaScaleY(profile, fineCell, bucket)
+        } else {
+            SIGMA_Y
+        }
+        val invTwoSigmaXSq = -0.5f / (effSigmaX * effSigmaX)
+        val invTwoSigmaYSq = -0.5f / (effSigmaY * effSigmaY)
+
         fun scoreCell(cellRow: Int, cellCol: Int, isPrimary: Boolean): Int {
             val dxN = boardX - (cellCol + 0.5f)
             val dyN = boardY - (cellRow + 0.5f)
-            val natLog = -0.5f * ((dxN * dxN) / (SIGMA_X * SIGMA_X) +
-                (dyN * dyN) / (SIGMA_Y * SIGMA_Y))
+            val natLog = dxN * dxN * invTwoSigmaXSq + dyN * dyN * invTwoSigmaYSq
             var milli = ((natLog / LN10) * 1000f).roundToInt()
             if (isPrimary) milli += PRIMARY_PRIOR_MILLI
             return milli
         }
 
         val primaryScore = scoreCell(row, col, isPrimary = true)
-        // Guardrail 2: neighbor filtering — ONLY immediate physical neighbors.
-        val neighborScores = physicalNeighbors(layout, row, col)
-            .map { it.keyByte to scoreCell(it.row, it.col, isPrimary = false) }
-            .sortedByDescending { it.second }
+        var maxScore = primaryScore
+        var top0Code = -1; var top0Score = Int.MIN_VALUE
+        var top1Code = -1; var top1Score = Int.MIN_VALUE
+        var top2Code = -1; var top2Score = Int.MIN_VALUE
 
-        val maxScore = maxOf(primaryScore, neighborScores.firstOrNull()?.second ?: primaryScore)
+        // Guardrail 2: neighbor filtering — ONLY immediate physical neighbors (zero boxing).
+        val allCells = cellsFor(layout)
+        for (i in allCells.indices) {
+            val c = allCells[i]
+            if (c.row == row && c.col == col) continue
+            if (abs(c.row - row) > 1 || abs(c.col - col) > 1) continue
+            val sc = scoreCell(c.row, c.col, isPrimary = false)
+            if (sc > maxScore) maxScore = sc
+            val code = c.keyByte.code
+            if (sc > top0Score) {
+                top2Code = top1Code; top2Score = top1Score
+                top1Code = top0Code; top1Score = top0Score
+                top0Code = code; top0Score = sc
+            } else if (sc > top1Score) {
+                top2Code = top1Code; top2Score = top1Score
+                top1Code = code; top1Score = sc
+            } else if (sc > top2Score) {
+                top2Code = code; top2Score = sc
+            }
+        }
+
+        val primaryCode = primaryKey.code
+        val primaryRel = (primaryScore - maxScore).coerceIn(MAX_SPATIAL_PENALTY_MILLI, 0)
         val keyBytes = IntArray(MAX_SPATIAL_CHOICES)
         val logProbs = IntArray(MAX_SPATIAL_CHOICES)
-        keyBytes[0] = primaryKey.code
-        logProbs[0] = (primaryScore - maxScore).coerceIn(MAX_SPATIAL_PENALTY_MILLI, 0)
+        keyBytes[0] = primaryCode
+        logProbs[0] = primaryRel
+        var idsPacked = primaryCode.toLong() and 0xFFL
+        var probsPacked = primaryRel.toLong() and 0xFFFFL
         var count = 1
-        for ((keyByte, rawScore) in neighborScores) {
-            if (count >= MAX_SPATIAL_CHOICES) break
+
+        fun maybeAppend(code: Int, rawScore: Int) {
+            if (code < 0 || count >= MAX_SPATIAL_CHOICES) return
             val rel = rawScore - maxScore
-            if (rel < MAX_SPATIAL_PENALTY_MILLI) continue
-            keyBytes[count] = keyByte.code
-            logProbs[count] = rel.coerceAtMost(0)
+            if (rel < MAX_SPATIAL_PENALTY_MILLI) return
+            val clamped = rel.coerceAtMost(0)
+            keyBytes[count] = code
+            logProbs[count] = clamped
+            idsPacked = idsPacked or ((code.toLong() and 0xFFL) shl (count * 8))
+            probsPacked = probsPacked or ((clamped.toLong() and 0xFFFFL) shl (count * 16))
             count++
         }
+        maybeAppend(top0Code, top0Score)
+        maybeAppend(top1Code, top1Score)
+        maybeAppend(top2Code, top2Score)
 
         if (count == 1) {
             return SpatialKeyResolution.Exact(primaryKey)
         }
-        return SpatialKeyResolution.Distribution(keyBytes, logProbs, count)
+        return SpatialKeyResolution.Distribution(
+            keyBytes = keyBytes,
+            logProbsMilli = logProbs,
+            count = count,
+            idsPacked = idsPacked,
+            probsPacked = probsPacked,
+        )
     }
 }

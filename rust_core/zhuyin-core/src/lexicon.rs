@@ -199,19 +199,29 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
 }
 
 #[inline]
-fn hash_bigram_pair(prev: &str, next: &str) -> u64 {
+fn hash_pair_with_sep(a: &str, sep: u8, b: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in prev.as_bytes() {
-        h ^= b as u64;
+    for &byte in a.as_bytes() {
+        h ^= byte as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    h ^= 0x1fu64;
+    h ^= sep as u64;
     h = h.wrapping_mul(0x100000001b3);
-    for &b in next.as_bytes() {
-        h ^= b as u64;
+    for &byte in b.as_bytes() {
+        h ^= byte as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[inline]
+fn hash_bigram_pair(prev: &str, next: &str) -> u64 {
+    hash_pair_with_sep(prev, 0x1f, next)
+}
+
+#[inline]
+fn hash_skip_bigram_pair(prev2: &str, next: &str) -> u64 {
+    hash_pair_with_sep(prev2, 0x1e, next)
 }
 
 impl StaticLexicon {
@@ -348,14 +358,8 @@ impl StaticLexicon {
         self.bigrams_count
     }
 
-    /// Zero-copy O(log M) binary search in the v2 collision bigram table.
-    /// Returns signed milli-log10 bonus/penalty (0 if pair is absent).
     #[inline]
-    pub fn bigram_bonus(&self, prev: &str, next: &str) -> i32 {
-        if self.bigrams_count == 0 || prev.is_empty() || next.is_empty() {
-            return 0;
-        }
-        let target = hash_bigram_pair(prev, next);
+    fn lookup_bigram_hash(&self, target: u64) -> i32 {
         let buf = self.storage.as_bytes();
         let mut lo = 0usize;
         let mut hi = self.bigrams_count;
@@ -372,6 +376,43 @@ impl StaticLexicon {
             }
         }
         0
+    }
+
+    /// Zero-copy O(log M) binary search in the v2 collision bigram table.
+    /// Returns signed milli-log10 bonus/penalty (0 if pair is absent).
+    #[inline]
+    pub fn bigram_bonus(&self, prev: &str, next: &str) -> i32 {
+        if self.bigrams_count == 0 || prev.is_empty() || next.is_empty() {
+            return 0;
+        }
+        self.lookup_bigram_hash(hash_bigram_pair(prev, next))
+    }
+
+    /// Zero-copy O(log M) sentence-start (BOS) prior for `word`.
+    #[inline]
+    pub fn bos_bonus(&self, word: &str) -> i32 {
+        if self.bigrams_count == 0 || word.is_empty() {
+            return 0;
+        }
+        self.lookup_bigram_hash(hash_bigram_pair("^", word))
+    }
+
+    /// Zero-copy O(log M) sentence-end (EOS) prior for `word`.
+    #[inline]
+    pub fn eos_bonus(&self, word: &str) -> i32 {
+        if self.bigrams_count == 0 || word.is_empty() {
+            return 0;
+        }
+        self.lookup_bigram_hash(hash_bigram_pair(word, "$"))
+    }
+
+    /// Zero-copy O(log M) skip-bigram (prev2 -> next, skipping 1 word) bonus.
+    #[inline]
+    pub fn skip_bigram_bonus(&self, prev2: &str, next: &str) -> i32 {
+        if self.bigrams_count == 0 || prev2.is_empty() || next.is_empty() {
+            return 0;
+        }
+        self.lookup_bigram_hash(hash_skip_bigram_pair(prev2, next))
     }
 
     #[inline]
@@ -504,6 +545,82 @@ impl StaticLexicon {
                 });
                 found += 1;
                 if found >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Phase 5 DP Bigram Fast-Lane: collects the top `base_limit` entries by unigram score,
+    /// then scans up to `scan_limit` deeper tone-matching entries in the same node and rescues
+    /// up to `rescue_limit` entries where `should_rescue(text)` returns true (e.g. strong
+    /// bigram match against an active preceding word or personal lexicon boost).
+    pub fn collect_matching_entries_with_rescue<'a, F>(
+        &'a self,
+        node_id: u32,
+        req_tones: &[u8],
+        base_limit: usize,
+        scan_limit: usize,
+        rescue_limit: usize,
+        mut should_rescue: F,
+        out: &mut Vec<LexiconEntry<'a>>,
+    ) where
+        F: FnMut(&str) -> bool,
+    {
+        let Some((_, _, e_off, e_cnt)) = self.node_meta(node_id) else {
+            return;
+        };
+        if e_cnt == 0 || e_off + e_cnt > self.entries_count {
+            return;
+        }
+        let buf = self.storage.as_bytes();
+        let mut matched = 0usize;
+        let mut rescued = 0usize;
+        let max_matched = base_limit + scan_limit;
+        for i in 0..e_cnt {
+            let pos = self.entries_off + (e_off + i) * ENTRY_RECORD_SIZE;
+            let tones_packed = read_u32_le(buf, pos + 4);
+            let mut tone_ok = true;
+            for (t_idx, &req) in req_tones.iter().enumerate() {
+                if req != 0 && (((tones_packed >> (3 * t_idx)) & 0x7) as u8) != req {
+                    tone_ok = false;
+                    break;
+                }
+            }
+            if !tone_ok {
+                continue;
+            }
+            let text_off = read_u32_le(buf, pos) as usize;
+            let text_len = read_u16_le(buf, pos + 8) as usize;
+            let score = read_i16_le(buf, pos + 10);
+            if text_off + text_len > self.strings_len {
+                continue;
+            }
+            let start = self.strings_off + text_off;
+            let Ok(text) = std::str::from_utf8(&buf[start..start + text_len]) else {
+                continue;
+            };
+            if matched < base_limit {
+                out.push(LexiconEntry {
+                    text,
+                    tones_packed,
+                    score,
+                });
+                matched += 1;
+            } else {
+                matched += 1;
+                if rescue_limit > 0 && rescued < rescue_limit && should_rescue(text) {
+                    out.push(LexiconEntry {
+                        text,
+                        tones_packed,
+                        score,
+                    });
+                    rescued += 1;
+                    if rescued >= rescue_limit {
+                        break;
+                    }
+                }
+                if matched >= max_matched {
                     break;
                 }
             }

@@ -137,7 +137,7 @@ const YEN_K_PATHS: usize = 5;
 
 /// Safe Super-Zhuyin initial abbreviations — STRICTLY enabled ONLY in 41-key mode (`Daqian41`).
 /// Strictly disabled in all nine-grid modes to avoid polluting fuzzy keystrokes.
-const ABBREV_41KEY: [(&str, &str, &str); 20] = [
+const ABBREV_41KEY: [(&str, &str, &str); 68] = [
     ("ㄋㄏ", "你好", "ㄋㄧˇ ㄏㄠˇ"),
     ("ㄅㄓㄉ", "不知道", "ㄅㄨˋ ㄓ ㄉㄠˋ"),
     ("ㄇㄍㄒ", "沒關係", "ㄇㄟˊ ㄍㄨㄢ ㄒㄧ"),
@@ -158,6 +158,54 @@ const ABBREV_41KEY: [(&str, &str, &str); 20] = [
     ("ㄊㄅ", "台北", "ㄊㄞˊ ㄅㄟˇ"),
     ("ㄊㄨ", "台灣", "ㄊㄞˊ ㄨㄢ"),
     ("ㄕㄐ", "手機", "ㄕㄡˇ ㄐㄧ"),
+    ("ㄅㄎㄑ", "不客氣", "ㄅㄨˊ ㄎㄜˋ ㄑㄧˋ"),
+    ("ㄇㄅㄈ", "沒辦法", "ㄇㄟˊ ㄅㄢˋ ㄈㄚˇ"),
+    ("ㄇㄕㄇ", "沒什麼", "ㄇㄟˊ ㄕㄜˊ ㄇㄜ˙"),
+    ("ㄉㄧㄒ", "等一下", "ㄉㄥˇ ㄧˊ ㄒㄧㄚˋ"),
+    ("ㄓㄉㄇ", "真的嗎", "ㄓㄣ ㄉㄜ˙ ㄇㄚ˙"),
+    ("ㄓㄉ", "知道", "ㄓ ㄉㄠˋ"),
+    ("ㄅㄏ", "不會", "ㄅㄨˊ ㄏㄨㄟˋ"),
+    ("ㄎㄋ", "可能", "ㄎㄜˇ ㄋㄥˊ"),
+    ("ㄐㄉ", "覺得", "ㄐㄩㄝˊ ㄉㄜ˙"),
+    ("ㄒㄗ", "現在", "ㄒㄧㄢˋ ㄗㄞˋ"),
+    ("ㄨㄇ", "我們", "ㄨㄛˇ ㄇㄣ˙"),
+    ("ㄋㄇ", "你們", "ㄋㄧˇ ㄇㄣ˙"),
+    ("ㄊㄇ", "他們", "ㄊㄚ ㄇㄣ˙"),
+    ("ㄗㄐ", "自己", "ㄗˋ ㄐㄧˇ"),
+    ("ㄉㄐ", "大家", "ㄉㄚˋ ㄐㄧㄚ"),
+    ("ㄏㄒ", "好像", "ㄏㄠˇ ㄒㄧㄤˋ"),
+    ("ㄑㄕ", "其實", "ㄑㄧˊ ㄕˊ"),
+    ("ㄖㄍ", "如果", "ㄖㄨˊ ㄍㄨㄛˇ"),
+    ("ㄙㄧ", "所以", "ㄙㄨㄛˇ ㄧˇ"),
+    ("ㄉㄕ", "但是", "ㄉㄢˋ ㄕˋ"),
+    ("ㄅㄍ", "不過", "ㄅㄨˊ ㄍㄨㄛˋ"),
+    ("ㄏㄕ", "還是", "ㄏㄞˊ ㄕˋ"),
+    ("ㄖㄏ", "然後", "ㄖㄢˊ ㄏㄡˋ"),
+    ("ㄅㄧ", "不要", "ㄅㄨˊ ㄧㄠˋ"),
+    ("ㄅㄧㄉ", "不一定", "ㄅㄨˋ ㄧˊ ㄉㄧㄥˋ"),
+    ("ㄧㄉ", "一定", "ㄧˊ ㄉㄧㄥˋ"),
+    ("ㄇㄧ", "沒有", "ㄇㄟˊ ㄧㄡˇ"),
+    ("ㄓㄧ", "這樣", "ㄓㄜˋ ㄧㄤˋ"),
+    ("ㄋㄧ", "那樣", "ㄋㄚˋ ㄧㄤˋ"),
+    ("ㄍㄐ", "感覺", "ㄍㄢˇ ㄐㄩㄝˊ"),
+    ("ㄨㄊ", "問題", "ㄨㄣˋ ㄊㄧˊ"),
+    ("ㄈㄈ", "方法", "ㄈㄤ ㄈㄚˇ"),
+    ("ㄒㄊ", "系統", "ㄒㄧˋ ㄊㄨㄥˇ"),
+    ("ㄕㄉ", "設定", "ㄕㄜˋ ㄉㄧㄥˋ"),
+    ("ㄍㄒ", "更新", "ㄍㄥ ㄒㄧㄣ"),
+    ("ㄐㄇ", "介面", "ㄐㄧㄝˋ ㄇㄧㄢˋ"),
+    ("ㄔㄎ", "觸控", "ㄔㄨˋ ㄎㄨㄥˋ"),
+    ("ㄅㄈ", "備份", "ㄅㄟˋ ㄈㄣˋ"),
+    ("ㄔㄕ", "超商", "ㄔㄠ ㄕㄤ"),
+    ("ㄉㄋ", "電腦", "ㄉㄧㄢˋ ㄋㄠˇ"),
+    ("ㄐㄆ", "鍵盤", "ㄐㄧㄢˋ ㄆㄢˊ"),
+    ("ㄍㄗ", "工作", "ㄍㄨㄥ ㄗㄨㄛˋ"),
+    ("ㄍㄙ", "公司", "ㄍㄨㄥ ㄙ"),
+    ("ㄆㄧ", "朋友", "ㄆㄥˊ ㄧㄡˇ"),
+    ("ㄐㄔ", "檢查", "ㄐㄧㄢˇ ㄔㄚˊ"),
+    ("ㄑㄖ", "確認", "ㄑㄩㄝˋ ㄖㄣˋ"),
+    ("ㄊㄌ", "討論", "ㄊㄠˇ ㄌㄨㄣˋ"),
+    ("ㄐㄏ", "計畫", "ㄐㄧˋ ㄏㄨㄚˋ"),
 ];
 
 /// Single spatial candidate from a 41-key non-SUC touch point (primary key + up to 3 physical neighbors).
@@ -1453,10 +1501,36 @@ impl DecoderEngine {
         self.phonology.lookup_syllable(init, med, fin)
     }
 
+    /// Phase 5: Phonological missing-medial remediation for 41-key fast typing.
+    /// ONLY triggers on 2-symbol `(initial, final)` pairs that are strictly ILLEGAL
+    /// without a medial (e.g., `ㄐㄢ` -> `ㄐㄧㄢ`, `ㄒㄤ` -> `ㄒㄧㄤ`, `ㄐㄠ` -> `ㄐㄧㄠ`),
+    /// so every legal 2-symbol syllable (`ㄉㄢ`, `ㄍㄠ`, `ㄕㄤ`, etc.) is 100% untouched.
+    fn match_missing_medial_syllable(&self, slice: &[InputToken]) -> Option<u16> {
+        if slice.len() != 2 {
+            return None;
+        }
+        let s0 = slice[0].primary_symbol()?;
+        let s1 = slice[1].primary_symbol()?;
+        if !is_initial(s0) || !is_final(s1) {
+            return None;
+        }
+        if self.phonology.lookup_syllable(s0, NONE_SYM, s1).is_some() {
+            return None;
+        }
+        // Try standard Mandarin medials: ㄧ (21), ㄨ (22), ㄩ (23)
+        for med in [21u8, 22u8, 23u8] {
+            if let Some(sid) = self.phonology.lookup_syllable(s0, med, s1) {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
     /// Deterministic longest-valid-syllable segmentation for 41-key mode.
     /// Never splits a valid contiguous 2-3 symbol syllable (e.g. `ㄕㄨㄣ` is always `順`),
-    /// respects explicit `Tone` hard anchors, and remediates disordered 2-3 symbol clusters
-    /// (`ㄛㄨˇ` -> `ㄨㄛˇ`, `ㄠㄏˇ` -> `ㄏㄠˇ`).
+    /// respects explicit `Tone` hard anchors, remediates disordered 2-3 symbol clusters
+    /// (`ㄛㄨˇ` -> `ㄨㄛˇ`, `ㄠㄏˇ` -> `ㄏㄠˇ`), and rescues illegal missing-medial pairs
+    /// (`ㄐㄢ` -> `ㄐㄧㄢ`, `ㄒㄤ` -> `ㄒㄧㄤ`).
     fn segment_41_key_deterministic(&self) -> (Vec<Deterministic41Syllable>, usize) {
         let n = self.tokens.len();
         let mut out = Vec::new();
@@ -1468,7 +1542,8 @@ impl DecoderEngine {
                 continue;
             }
 
-            // 1. Check if a Tone anchor sits 1..3 tokens ahead: try canonical order first, then disordered remediation!
+            // 1. Check if a Tone anchor sits 1..3 tokens ahead: try canonical order first,
+            //    then disordered remediation, then illegal missing-medial remediation.
             let mut matched_before_tone = false;
             for len in (1..=3usize).rev() {
                 if i + len < n && matches!(self.tokens[i + len], InputToken::Tone(_)) {
@@ -1480,6 +1555,7 @@ impl DecoderEngine {
                         if let Some(sid) = self
                             .match_exact_ordered_syllable(slice)
                             .or_else(|| self.match_exact_disordered_syllable(slice))
+                            .or_else(|| self.match_missing_medial_syllable(slice))
                         {
                             out.push(Deterministic41Syllable {
                                 start: i,
@@ -1531,6 +1607,14 @@ impl DecoderEngine {
                             }
                         }
                     }
+                }
+            }
+
+            // 4. If no ordered or disordered match was found (e.g. bare illegal palatal + final `ㄐㄢ` / `ㄒㄤ`),
+            //    rescue via missing-medial remediation so fast typing never stalls.
+            if chosen.is_none() && i + 2 <= n {
+                if let Some(sid) = self.match_missing_medial_syllable(&self.tokens[i..i + 2]) {
+                    chosen = Some((2, sid));
                 }
             }
 
@@ -1750,6 +1834,15 @@ impl DecoderEngine {
                             && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
                         let tf = if tm { 0 } else { tone_filter };
                         insert_span(start as u16, sid, tf, tm, -120);
+                    } else if let Some(sid) =
+                        self.match_missing_medial_syllable(&self.tokens[start..start + 2])
+                    {
+                        // Missing-medial rescue (e.g. ㄐㄢ -> ㄐㄧㄢ) with conservative penalty
+                        let valid_tones = self.phonology.valid_tones_mask(sid);
+                        let tm = tone_filter != 0
+                            && (valid_tones & (1u8 << (tone_filter - 1))) == 0;
+                        let tf = if tm { 0 } else { tone_filter };
+                        insert_span(start as u16, sid, tf, tm, -320);
                     }
                 }
                 3 => {
@@ -2501,21 +2594,82 @@ impl DecoderEngine {
             }
             new_trie_states = deduped;
 
+            // Phase 5 DP Bigram Fast-Lane: cache top-4 distinct preceding words per phrase_start
+            // so crowded single-syllable nodes (> 8 homophones) can rescue lower-unigram words
+            // that have a strong corpus bigram (>= 350) or personal boost.
+            let mut prev_words_cache: Vec<(usize, Vec<&str>)> = Vec::with_capacity(8);
             let mut matched_entries: Vec<LexiconEntry<'_>> =
-                Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP);
+                Vec::with_capacity(MAX_ENTRIES_PER_NODE_DP + 4);
             for st in &new_trie_states {
-                if self.span_violates_lock(st.phrase_start as usize, end_pos) {
+                let pstart = st.phrase_start as usize;
+                if self.span_violates_lock(pstart, end_pos) {
                     continue;
                 }
                 matched_entries.clear();
-                self.lexicon.collect_matching_entries(
-                    st.node_id,
-                    &st.req_tones[..st.syl_len as usize],
-                    MAX_ENTRIES_PER_NODE_DP,
-                    &mut matched_entries,
-                );
+                let should_scan_rescue =
+                    st.syl_len == 1 && self.lexicon.node_entries_count(st.node_id) > MAX_ENTRIES_PER_NODE_DP;
+                if should_scan_rescue {
+                    let cache_idx = match prev_words_cache.iter().position(|(s, _)| *s == pstart) {
+                        Some(i) => i,
+                        None => {
+                            let mut pws: Vec<&str> = Vec::with_capacity(4);
+                            if pstart == 0 {
+                                if !self.private_mode && !self.left_context.is_empty() {
+                                    for len_idx in (0..4).rev() {
+                                        let tail = self.left_context_tails[len_idx].as_str();
+                                        if !tail.is_empty() && !pws.contains(&tail) {
+                                            pws.push(tail);
+                                            if pws.len() >= 4 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for node in self.beam[pstart].iter().take(16) {
+                                    let w = &*node.phrase_text;
+                                    if !w.is_empty() && !pws.contains(&w) {
+                                        pws.push(w);
+                                        if pws.len() >= 4 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            prev_words_cache.push((pstart, pws));
+                            prev_words_cache.len() - 1
+                        }
+                    };
+                    let pws = &prev_words_cache[cache_idx].1;
+                    self.lexicon.collect_matching_entries_with_rescue(
+                        st.node_id,
+                        &st.req_tones[..st.syl_len as usize],
+                        MAX_ENTRIES_PER_NODE_DP,
+                        24,
+                        4,
+                        |word| {
+                            if !self.private_mode && self.personal.effective_boost(word) > 0 {
+                                return true;
+                            }
+                            for &pw in pws {
+                                if self.lexicon.bigram_bonus(pw, word) >= 350 {
+                                    return true;
+                                }
+                            }
+                            false
+                        },
+                        &mut matched_entries,
+                    );
+                } else {
+                    self.lexicon.collect_matching_entries(
+                        st.node_id,
+                        &st.req_tones[..st.syl_len as usize],
+                        MAX_ENTRIES_PER_NODE_DP,
+                        &mut matched_entries,
+                    );
+                }
                 self.collect_edges(
-                    st.phrase_start as usize,
+                    pstart,
                     end_pos,
                     st.syl_len,
                     &st.syl_ids,
@@ -2778,9 +2932,31 @@ impl DecoderEngine {
         for &prev_idx in prev_indices {
             let prev_node = &self.beam[start][prev_idx];
             let bigram_bonus = if start == 0 {
-                self.compute_left_context_bigram(&edge.text)
+                let left_bg = self.compute_left_context_bigram(&edge.text);
+                if left_bg != 0 {
+                    left_bg
+                } else if self.left_context.is_empty() {
+                    self.scale_bigram(self.lexicon.bos_bonus(&edge.text))
+                } else {
+                    0
+                }
             } else {
-                self.compute_bigram_bonus(&prev_node.phrase_text, &edge.text)
+                let direct_bg = self.compute_bigram_bonus(&prev_node.phrase_text, &edge.text);
+                let skip_bg = if prev_node.prev_pos > 0 {
+                    let prev2_pos = prev_node.prev_pos as usize;
+                    let prev2_idx = prev_node.prev_beam_idx as usize;
+                    if let Some(prev2_node) = self.beam.get(prev2_pos).and_then(|b| b.get(prev2_idx)) {
+                        self.scale_bigram(
+                            self.lexicon
+                                .skip_bigram_bonus(&prev2_node.phrase_text, &edge.text),
+                        )
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                direct_bg + skip_bg
             };
             let total_score = prev_node.score + edge.base_step_score + bigram_bonus;
             let surface_hash = fnv1a_extend(prev_node.surface_hash, edge.text.as_bytes());
@@ -2845,7 +3021,7 @@ impl DecoderEngine {
         let mut synthetics: Vec<DagPhraseEdge> = Vec::new();
 
         let mut accepted: Vec<(i32, Vec<PathEdge>)> = Vec::with_capacity(k_capped);
-        let mut accepted_texts: HashSet<String> = HashSet::with_capacity(k_capped * 2);
+        let mut accepted_texts: FxHashSet<String> = FxHashSet::default();
 
         let top_segs = self.reconstruct_segments(n, 0);
         let mut top_edges: Vec<PathEdge> = Vec::with_capacity(top_segs.len());
@@ -2878,7 +3054,7 @@ impl DecoderEngine {
         accepted.push((self.beam[n][0].score, top_edges));
 
         let mut pool_b: Vec<(i32, Vec<PathEdge>)> = Vec::new();
-        let mut pool_b_texts: HashSet<String> = HashSet::new();
+        let mut pool_b_texts: FxHashSet<String> = FxHashSet::default();
         let mut bigram_cache: FxHashMap<(&str, &str), i32> = FxHashMap::default();
         let mut left_cache: FxHashMap<&str, i32> = FxHashMap::default();
         let mut spur_dp: Vec<Vec<SpurNode<'_>>> = Vec::new();
@@ -2973,6 +3149,28 @@ impl DecoderEngine {
                 .collect();
             accepted_texts.insert(surf);
             accepted.push(best);
+        }
+
+        // Apply gentle sentence-end (EOS) prior only to multi-segment final paths so
+        // mid-sentence beam states stay completely unpolluted while sentence-final
+        // particles (了/嗎/呢/吧/啊) win cleanly at sentence end.
+        let mut any_eos = false;
+        for (score, edges) in &mut accepted {
+            if edges.len() >= 2 {
+                if let Some(&last_pe) = edges.last() {
+                    let eos = self.scale_bigram(
+                        self.lexicon
+                            .eos_bonus(&self.path_edge(&synthetics, last_pe).text),
+                    );
+                    if eos != 0 {
+                        *score += eos;
+                        any_eos = true;
+                    }
+                }
+            }
+        }
+        if any_eos {
+            accepted.sort_by(|a, b| b.0.cmp(&a.0));
         }
 
         accepted
@@ -3286,7 +3484,7 @@ impl DecoderEngine {
 
     fn find_conservative_neighbor_correction(
         &self,
-        already_seen: &HashSet<String>,
+        already_seen: &FxHashSet<String>,
     ) -> Option<Candidate> {
         let n = self.tokens.len();
         if !(2..=9).contains(&n)
@@ -3393,7 +3591,7 @@ impl DecoderEngine {
     fn lookup_direct_full_phrase_for_tokens(
         &self,
         toks: &[InputToken],
-        already_seen: &HashSet<String>,
+        already_seen: &FxHashSet<String>,
     ) -> Option<(i32, String, String)> {
         let n = toks.len();
         let mut states: Vec<Vec<(u32, u8, [u16; MAX_PHRASE_SYLLABLES], [u8; MAX_PHRASE_SYLLABLES])>> =
@@ -3763,7 +3961,7 @@ impl DecoderEngine {
         };
 
         let mut candidates: Vec<Candidate> = Vec::with_capacity(limit);
-        let mut seen_texts: HashSet<String> = HashSet::with_capacity(limit * 2);
+        let mut seen_texts: FxHashSet<String> = FxHashSet::default();
         // First token not covered by a lock (segment-lock anchor).
         let anchor = (0..n)
             .find(|&i| !self.locks.iter().any(|l| i >= l.start_token && i < l.end_token))

@@ -1748,3 +1748,68 @@ fn test_phase4_next_word_prediction_personal_curated_and_privacy() {
     assert!(engine.predict_next_words("台北", 8).is_empty());
 }
 
+/// Phase 5: 41-key illegal missing-medial remediation (e.g. ㄐㄢ -> ㄐㄧㄢ, ㄒㄤ -> ㄒㄧㄤ),
+/// expanded safe 41-key abbreviations, and zero-allocation reusable ZHB1 buffer parity.
+#[test]
+fn test_phase5_missing_medial_expanded_abbrev_and_reusable_binary_buf() {
+    let lex = load_real_lexicon();
+    let mut engine = DecoderEngine::new(Arc::clone(&lex), LayoutId::Daqian41);
+
+    // 1. Missing-medial rescue on strictly illegal palatal + final (ㄐㄢ -> ㄐㄧㄢ)
+    for ch in "ㄐㄢ".chars() {
+        engine.push_exact_symbol(char_to_sym(ch).unwrap());
+    }
+    let snap = engine.snapshot(1, 12);
+    assert!(
+        snap.candidates.iter().any(|c| matches!(c.text.as_str(), "見" | "建" | "間" | "件" | "健" | "簡")),
+        "Expected missing-medial rescue for ㄐㄢ -> ㄐㄧㄢ, got {:?}",
+        snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // Missing-medial rescue on ㄒㄤ -> ㄒㄧㄤ
+    engine.clear();
+    for ch in "ㄒㄤ".chars() {
+        engine.push_exact_symbol(char_to_sym(ch).unwrap());
+    }
+    let snap_xiang = engine.snapshot(2, 12);
+    assert!(
+        snap_xiang.candidates.iter().any(|c| matches!(c.text.as_str(), "想" | "像" | "向" | "相" | "鄉" | "香")),
+        "Expected missing-medial rescue for ㄒㄤ -> ㄒㄧㄤ, got {:?}",
+        snap_xiang.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. Expanded safe 41-key abbreviations (ㄅㄎㄑ -> 不客氣, ㄉㄧㄒ -> 等一下, ㄐㄆ -> 鍵盤)
+    for (abbr, expected) in [("ㄅㄎㄑ", "不客氣"), ("ㄉㄧㄒ", "等一下"), ("ㄐㄆ", "鍵盤")] {
+        engine.clear();
+        for ch in abbr.chars() {
+            engine.push_exact_symbol(char_to_sym(ch).unwrap());
+        }
+        let s = engine.snapshot(3, 12);
+        assert!(
+            s.candidates.iter().any(|c| c.text == expected),
+            "Expected 41-key abbreviation {abbr} -> {expected}, got {:?}",
+            s.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    // 3. Reusable ZHB1 binary buffer produces byte-for-byte identical output across repeated calls
+    let mut reuse_buf = Vec::with_capacity(64);
+    let snap_a = engine.snapshot(42, 12);
+    crate::snapshot_into_binary(&snap_a, &mut reuse_buf);
+    assert_eq!(reuse_buf, crate::snapshot_to_binary(&snap_a));
+
+    engine.clear();
+    for ch in "ㄐㄧㄣㄊㄧㄢ".chars() {
+        engine.push_exact_symbol(char_to_sym(ch).unwrap());
+    }
+    let snap_b = engine.snapshot(43, 12);
+    crate::snapshot_into_binary(&snap_b, &mut reuse_buf);
+    assert_eq!(reuse_buf, crate::snapshot_to_binary(&snap_b));
+
+    // 4. Zero-copy BOS/EOS/skip-bigram lookups never panic even on older v2 lexicons
+    let _ = lex.bos_bonus("我");
+    let _ = lex.eos_bonus("嗎");
+    let _ = lex.skip_bigram_bonus("不", "了");
+}
+
+
