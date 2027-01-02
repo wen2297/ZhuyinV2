@@ -75,19 +75,19 @@ object SwipeGestureGate {
 
 /**
  * Standard Taiwan Daqian 41-key vertical swipe table:
- * - Row 1 swipe down -> digits `1–0`, `-` ; swipe up -> shifted symbols `!@#$%^&*()_`
+ * - Row 1 swipe down -> digits `1–0` ; swipe up -> shifted symbols `!@#$%^&*()`
  * - Rows 2–4 swipe down -> lowercase QWERTY English ; swipe up -> uppercase English / symbols
  */
 object Daqian41SwipeMap {
     private val DOWN_ROWS: Array<Array<String>> = arrayOf(
-        arrayOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"),
+        arrayOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         arrayOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
         arrayOf("a", "s", "d", "f", "g", "h", "j", "k", "l", ";"),
         arrayOf("z", "x", "c", "v", "b", "n", "m", ",", ".", "/"),
     )
 
     private val UP_ROWS: Array<Array<String>> = arrayOf(
-        arrayOf("!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_"),
+        arrayOf("!", "@", "#", "$", "%", "^", "&", "*", "(", ")"),
         arrayOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"),
         arrayOf("A", "S", "D", "F", "G", "H", "J", "K", "L", ":"),
         arrayOf("Z", "X", "C", "V", "B", "N", "M", "<", ">", "?"),
@@ -122,7 +122,6 @@ object Daqian41SpatialModel {
         val cy: Float,
     )
 
-    private const val ROW4_TOTAL_WEIGHT = 11.35f // 10 phonetic keys (1f each) + Backspace (1.35f)
     private const val SIGMA_X = 0.56f
     private const val SIGMA_Y = 0.62f
     private const val LN10 = 2.3025851f
@@ -141,7 +140,9 @@ object Daqian41SpatialModel {
         val grid = Array(4) { arrayOfNulls<KeyCell>(11) }
 
         Daqian41Layout.ALL_ROWS.forEachIndexed { r, rowKeys ->
-            val totalWeight = if (r == 3) ROW4_TOTAL_WEIGHT else rowKeys.size.toFloat()
+            // All four phonetic rows are 10 keys now (ㄦ and backspace moved
+            // to the bottom action row), so geometry is uniform per row.
+            val totalWeight = rowKeys.size.toFloat()
             val w = 1f / totalWeight
             rowKeys.forEachIndexed { c, key ->
                 val left = c * w

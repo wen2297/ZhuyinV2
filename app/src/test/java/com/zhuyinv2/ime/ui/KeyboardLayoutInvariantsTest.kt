@@ -2,6 +2,7 @@ package com.zhuyinv2.ime.ui
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import com.zhuyinv2.ime.bridge.Daqian41Layout
 import org.junit.Test
 
 /**
@@ -78,6 +79,36 @@ class KeyboardLayoutInvariantsTest {
         )
         assertEquals(listOf("extra0", "space"), KeyboardLayoutInvariants.bottomRowSlots(1))
         assertEquals(listOf("space"), KeyboardLayoutInvariants.bottomRowSlots(0))
+    }
+
+    @Test
+    fun `41-key gboard-style bottom row slots weights and width budget`() {
+        // 2027-01-02 user screenshot: ?123 | ， | 九宮格 | 注音(space) | ㄦ | ⌫ | ↵
+        assertEquals(
+            listOf("?123", "，", "九宮格", "space", "ㄦ", "backspace", "enter"),
+            KeyboardLayoutInvariants.DAQIAN41_BOTTOM_SLOTS,
+        )
+        assertEquals(10f, KeyboardLayoutInvariants.DAQIAN41_BOTTOM_WEIGHTS.sum(), 0.001f)
+        // ㄦ moved out of row 1; every phonetic row is 10 keys, no squeezed row.
+        assertTrue(Daqian41Layout.ALL_ROWS.all { it.size == 10 })
+        assertEquals('ㄦ', Daqian41Layout.BOTTOM_ER.symbol)
+        assertTrue(Daqian41Layout.ALL_ROWS.flatten().none { it.label == "ㄦ" })
+        for (screen in listOf(360f, 393f, 412f)) {
+            val key = KeyboardLayoutInvariants.daqian41KeyWidthDp(screen)
+            // Wider than the old 11-key row 1 (3dp gaps): (screen-8-30)/11.
+            assertTrue("screen=$screen key=$key", key > (screen - 38f) / 11f)
+            // Bottom space is the widest slot; ㄦ/， still finger-sized.
+            val space = KeyboardLayoutInvariants.daqian41BottomKeyWidthDp(screen, 3)
+            val er = KeyboardLayoutInvariants.daqian41BottomKeyWidthDp(screen, 4)
+            assertTrue(space > key * 2.5f)
+            assertTrue("screen=$screen er=$er", er >= 28f)
+            // Slots + gaps + padding exactly fill the screen width.
+            val total = (0 until 7).sumOf {
+                KeyboardLayoutInvariants.daqian41BottomKeyWidthDp(screen, it).toDouble()
+            } + 6 * KeyboardLayoutInvariants.DAQIAN41_H_GAP_DP +
+                2 * KeyboardLayoutInvariants.DAQIAN41_H_PADDING_DP
+            assertEquals(screen.toDouble(), total, 0.01)
+        }
     }
 
     @Test

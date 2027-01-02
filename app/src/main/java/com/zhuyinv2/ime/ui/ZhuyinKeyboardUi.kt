@@ -161,6 +161,29 @@ internal object KeyboardLayoutInvariants {
         else -> listOf("space")
     }
 
+    // ---- 41-key Gboard-style layout (2027-01-02 user screenshot) ----
+    // Concept borrowed, no code/assets copied: ㄦ + backspace move to the
+    // bottom row, all four phonetic rows become 10 keys, gaps/corners grow.
+    const val DAQIAN41_H_GAP_DP = 4
+    const val DAQIAN41_V_GAP_DP = 6
+    const val DAQIAN41_KEY_CORNER_DP = 10
+    const val DAQIAN41_H_PADDING_DP = 4
+    val DAQIAN41_BOTTOM_SLOTS: List<String> =
+        listOf("?123", "，", "九宮格", "space", "ㄦ", "backspace", "enter")
+    val DAQIAN41_BOTTOM_WEIGHTS: List<Float> =
+        listOf(1.35f, 0.85f, 1.25f, 3.1f, 0.85f, 1.15f, 1.45f)
+
+    /** Width of one 41-key phonetic key: 10 keys/row, 4dp gaps, 4dp side padding. */
+    fun daqian41KeyWidthDp(screenWidthDp: Float): Float =
+        (screenWidthDp - 2 * DAQIAN41_H_PADDING_DP - 9 * DAQIAN41_H_GAP_DP) / 10f
+
+    /** Width of bottom-row slot [index] under the same gap/padding budget. */
+    fun daqian41BottomKeyWidthDp(screenWidthDp: Float, index: Int): Float {
+        val avail = screenWidthDp - 2 * DAQIAN41_H_PADDING_DP -
+            (DAQIAN41_BOTTOM_SLOTS.size - 1) * DAQIAN41_H_GAP_DP
+        return avail * DAQIAN41_BOTTOM_WEIGHTS[index] / DAQIAN41_BOTTOM_WEIGHTS.sum()
+    }
+
     fun symbolFontSizeSp(symbolCount: Int): Float = when {
         symbolCount >= 5 -> 13.5f
         symbolCount == 4 -> 17.5f
@@ -617,6 +640,7 @@ fun ZhuyinKeyboardRoot(
                             onCommitRawSymbol = onCommitRawSymbol,
                             onSwitchToNumber = { panelMode = KeyboardPanelMode.NUMBER_PAD },
                             onSwitchToPunct = { panelMode = KeyboardPanelMode.PUNCTUATION_PAD },
+                            onToggle41KeyMode = onToggle41KeyMode,
                         )
                     } else {
                         NineGridKeyboardHost(
@@ -1721,6 +1745,7 @@ private fun Daqian41KeyboardHost(
     onCommitRawSymbol: (String) -> Unit,
     onSwitchToNumber: () -> Unit,
     onSwitchToPunct: () -> Unit,
+    onToggle41KeyMode: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
     // Not collected: host stays asleep per keystroke; the dispatcher reads
@@ -1765,8 +1790,8 @@ private fun Daqian41KeyboardHost(
     val stableToneDispatch: (Int) -> Unit = remember { { toneId -> curTone(toneId) } }
     val stableRawDispatch: (String) -> Unit = remember { { text -> curRaw(text) } }
 
-    val hGap = 3.dp
-    val vGap = 5.dp
+    val hGap = KeyboardLayoutInvariants.DAQIAN41_H_GAP_DP.dp
+    val vGap = KeyboardLayoutInvariants.DAQIAN41_V_GAP_DP.dp
     // Live key bounds for glide typing & draw-phase key preview popup; filled during layout only.
     val glideRegistry = remember { GlideGeometryRegistry() }
     // Optional glide trail & key preview bubble (41-key only). Read ONLY inside Canvas draw scope
@@ -1849,7 +1874,7 @@ private fun Daqian41KeyboardHost(
             .padding(horizontal = 4.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(vGap),
     ) {
-        // Row 1 (11 keys): ㄅ ㄉ ˇ ˋ ㄓ ˊ ˙ ㄚ ㄞ ㄢ ㄦ
+        // Row 1 (10 keys): ㄅ ㄉ ˇ ˋ ㄓ ˊ ˙ ㄚ ㄞ ㄢ (ㄦ moved to bottom row)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1857,7 +1882,7 @@ private fun Daqian41KeyboardHost(
             horizontalArrangement = Arrangement.spacedBy(hGap),
         ) {
             Daqian41Layout.ROW_1.forEachIndexed { colIdx, key ->
-                val bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 11)
+                val bucket = touchCalibrator.bucketForCellFraction(0, 4, colIdx, 10)
                 when (key) {
                     is Daqian41Key.Bopomofo -> {
                         Daqian41KeyCap(
@@ -2009,7 +2034,7 @@ private fun Daqian41KeyboardHost(
             }
         }
 
-        // Row 4 (10 keys + Backspace): ㄈ ㄌ ㄏ ㄒ ㄖ ㄙ ㄩ ㄝ ㄡ ㄥ + ⌫
+        // Row 4 (10 keys): ㄈ ㄌ ㄏ ㄒ ㄖ ㄙ ㄩ ㄝ ㄡ ㄥ (⌫ moved to bottom row, keys widen)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2049,16 +2074,6 @@ private fun Daqian41KeyboardHost(
                     onKeyPreviewChange = onKeyPreviewChange,
                 )
             }
-            BackspaceActionKeyCap(
-                modifier = Modifier
-                    .weight(1.35f)
-                    .fillMaxHeight(),
-                insetFraction = insetFraction,
-                disabled = cursorDragging,
-                onTouchDownHaptic = triggerHaptic,
-                onTap = onBackspace,
-                onSwipeLeft = onBackspaceSwipeClear,
-            )
         }
 
         // Row 5 in its own host: hasTokens flips (first key / commit) must
@@ -2074,6 +2089,10 @@ private fun Daqian41KeyboardHost(
             triggerActionHaptic = triggerActionHaptic,
             onSwitchToNumber = onSwitchToNumber,
             onSwitchToPunct = onSwitchToPunct,
+            onToggle41KeyMode = onToggle41KeyMode,
+            onErTap = { curExact(Daqian41Layout.BOTTOM_ER.symId) },
+            onBackspace = onBackspace,
+            onBackspaceSwipeClear = onBackspaceSwipeClear,
             onCommitRawSymbol = onCommitRawSymbol,
             onCursorDragStateChange = onCursorDragStateChange,
             onCursorMove = onCursorMove,
@@ -2137,7 +2156,11 @@ private fun Daqian41KeyboardHost(
 }
 
 
-/** 41-key action row host: collects only the hasTokens slice. */
+/** 41-key bottom row host: collects only the hasTokens slice.
+ *  Gboard-style concept (2027-01-02): ?123 | ， | 九宮格 | 注音(space) | ㄦ | ⌫ | ↵
+ *  Weights sum to 10.0 (see KeyboardLayoutInvariants.DAQIAN41_BOTTOM_WEIGHTS)
+ *  so the row shares the phonetic rows' width budget; total height is the
+ *  same gridHeight as nine-grid, toggling never jumps. */
 @Composable
 private fun Daqian41ActionRowHost(
     modifier: Modifier,
@@ -2150,6 +2173,10 @@ private fun Daqian41ActionRowHost(
     triggerActionHaptic: () -> Unit,
     onSwitchToNumber: () -> Unit,
     onSwitchToPunct: () -> Unit,
+    onToggle41KeyMode: () -> Unit,
+    onErTap: () -> Unit,
+    onBackspace: () -> Unit,
+    onBackspaceSwipeClear: () -> Unit,
     onCommitRawSymbol: (String) -> Unit,
     onCursorDragStateChange: (Boolean) -> Unit,
     onCursorMove: (Int) -> Unit,
@@ -2157,88 +2184,96 @@ private fun Daqian41ActionRowHost(
     onEnter: () -> Unit,
 ) {
     val palette = LocalKeyboardPalette.current
-
-    // Row 5 (Action Row): 123 | 符 | ， | 空白 (cursor drag) | 。 | ↵/送出
     val hasTokens41 = hasTokensState(keycapVisualStateFlow)
+    val w = KeyboardLayoutInvariants.DAQIAN41_BOTTOM_WEIGHTS
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .then(modifier),
         horizontalArrangement = Arrangement.spacedBy(hGap),
     ) {
+        // ?123: tap = number pad, long-press = punctuation pad (符 entrance
+        // also stays in the toolbar, so nothing is lost vs the old 符 key).
         ActionKeyCap(
-            modifier = Modifier
-                .weight(1.25f)
-                .fillMaxHeight(),
-            label = "123",
+            modifier = Modifier.weight(w[0]).fillMaxHeight(),
+            label = "?123",
             fontSizeSp = 13f,
             backgroundColor = palette.keyActionSurface,
             textColor = palette.textPrimary,
             insetFraction = insetFraction,
+            cornerDp = 12,
             disabled = cursorDragging,
             onTouchDownHaptic = triggerHaptic,
             onTap = onSwitchToNumber,
+            onLongPress = onSwitchToPunct,
         )
         ActionKeyCap(
-            modifier = Modifier
-                .weight(1.0f)
-                .fillMaxHeight(),
-            label = "符",
-            fontSizeSp = 14f,
-            backgroundColor = palette.keyActionSurface,
-            textColor = palette.textPrimary,
-            insetFraction = insetFraction,
-            disabled = cursorDragging,
-            onTouchDownHaptic = triggerHaptic,
-            onTap = onSwitchToPunct,
-        )
-        ActionKeyCap(
-            modifier = Modifier
-                .weight(1.0f)
-                .fillMaxHeight(),
+            modifier = Modifier.weight(w[1]).fillMaxHeight(),
             label = "，",
             fontSizeSp = 17f,
             backgroundColor = palette.keySurface,
             textColor = palette.textPrimary,
             insetFraction = insetFraction,
+            cornerDp = 12,
             disabled = cursorDragging,
             onTouchDownHaptic = triggerHaptic,
             onTap = { onCommitRawSymbol("，") },
         )
+        // Layout switch in the bottom row (globe-key position in the
+        // reference); the toolbar duplicate is hidden in 41-key mode.
+        ActionKeyCap(
+            modifier = Modifier.weight(w[2]).fillMaxHeight(),
+            label = "九宮格",
+            fontSizeSp = 12.5f,
+            backgroundColor = palette.keyActionSurface,
+            textColor = palette.keyPrimaryAccent,
+            insetFraction = insetFraction,
+            cornerDp = 12,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerHaptic,
+            onTap = onToggle41KeyMode,
+        )
         SpaceCursorKeyCap(
-            modifier = Modifier
-                .weight(3.8f)
-                .fillMaxHeight(),
+            modifier = Modifier.weight(w[3]).fillMaxHeight(),
             label = when {
                 cursorDragging -> "◀ 滑動移標 ▶"
                 hasTokens41 -> "空白 / 一聲"
-                else -> "空白"
+                else -> "注音"
             },
             insetFraction = insetFraction,
+            cornerDp = 12,
             allowCursorDrag = !hasTokens41,
             onTouchDownHaptic = triggerHaptic,
             onCursorDragStateChange = onCursorDragStateChange,
             onCursorMove = onCursorMove,
             onTap = onCommitPrimaryOrSpace,
         )
+        // ㄦ as a real phonetic key in the bottom row (exact symbol dispatch).
         ActionKeyCap(
-            modifier = Modifier
-                .weight(1.0f)
-                .fillMaxHeight(),
-            label = "。",
+            modifier = Modifier.weight(w[4]).fillMaxHeight(),
+            label = "ㄦ",
             fontSizeSp = 17f,
             backgroundColor = palette.keySurface,
             textColor = palette.textPrimary,
             insetFraction = insetFraction,
+            cornerDp = 12,
             disabled = cursorDragging,
             onTouchDownHaptic = triggerHaptic,
-            onTap = { onCommitRawSymbol("。") },
+            onTap = onErTap,
+        )
+        // Backspace moved down from row 4; hold-to-repeat + left-swipe clear kept.
+        BackspaceActionKeyCap(
+            modifier = Modifier.weight(w[5]).fillMaxHeight(),
+            insetFraction = insetFraction,
+            cornerDp = 12,
+            disabled = cursorDragging,
+            onTouchDownHaptic = triggerHaptic,
+            onTap = onBackspace,
+            onSwipeLeft = onBackspaceSwipeClear,
         )
         val idleEnter = enterActionLabel
         ActionKeyCap(
-            modifier = Modifier
-                .weight(1.65f)
-                .fillMaxHeight(),
+            modifier = Modifier.weight(w[6]).fillMaxHeight(),
             label = if (hasTokens41) "送出" else idleEnter,
             fontSizeSp = when {
                 hasTokens41 -> 14f
@@ -2249,6 +2284,7 @@ private fun Daqian41ActionRowHost(
             backgroundColor = palette.keyPrimaryAccent,
             textColor = palette.keyPrimaryOnAccent,
             insetFraction = insetFraction,
+            cornerDp = 24,
             disabled = cursorDragging,
             onTouchDownHaptic = triggerActionHaptic,
             onTap = onEnter,
@@ -2336,7 +2372,7 @@ private fun Daqian41KeyCap(
                     )
                 }
             }
-            .clip(RoundedCornerShape(7.dp))
+            .clip(RoundedCornerShape(KeyboardLayoutInvariants.DAQIAN41_KEY_CORNER_DP.dp))
             .drawBehind {
                 drawRect(if (pressedState.value) pressedBg else normalBg)
             }
@@ -2920,7 +2956,7 @@ private fun CandidateStrip(
                         )
                     }
                 }
-                Box(
+                if (!is41KeyMode || panelMode != KeyboardPanelMode.ZHUYIN) Box(
                     modifier = Modifier
                         .fillMaxHeight()
                         .instantClickable(onClick = onToggle41KeyMode)
@@ -2935,7 +2971,7 @@ private fun CandidateStrip(
                         maxLines = 1,
                     )
                 }
-                ToolbarTextButton(
+                if (!is41KeyMode || panelMode != KeyboardPanelMode.ZHUYIN) ToolbarTextButton(
                     label = if (panelMode == KeyboardPanelMode.NUMBER_PAD) "注音" else "123",
                     active = panelMode == KeyboardPanelMode.NUMBER_PAD,
                     onClick = onToggleNumberPad,
@@ -3878,6 +3914,7 @@ private fun SpaceCursorKeyCap(
     modifier: Modifier,
     label: String,
     insetFraction: Float,
+    cornerDp: Int = 10,
     allowCursorDrag: Boolean,
     onTouchDownHaptic: () -> Unit,
     onCursorDragStateChange: (Boolean) -> Unit,
@@ -3896,7 +3933,7 @@ private fun SpaceCursorKeyCap(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(cornerDp.dp))
             .drawBehind {
                 drawRect(if (pressedState.value) pressedBg else normalBg)
             }
@@ -4010,6 +4047,7 @@ internal object BackspaceRepeatPolicy {
 private fun BackspaceActionKeyCap(
     modifier: Modifier,
     insetFraction: Float,
+    cornerDp: Int = 10,
     disabled: Boolean,
     onTouchDownHaptic: () -> Unit,
     onTap: () -> Unit,
@@ -4026,7 +4064,7 @@ private fun BackspaceActionKeyCap(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(cornerDp.dp))
             .drawBehind {
                 drawRect(if (pressedState.value) pressedBg else normalBg)
             }
@@ -4122,6 +4160,7 @@ private fun ActionKeyCap(
     backgroundColor: Color,
     textColor: Color,
     insetFraction: Float,
+    cornerDp: Int = 10,
     fontSizeSp: Float = 15f,
     disabled: Boolean = false,
     onTouchDownHaptic: () -> Unit,
@@ -4135,7 +4174,7 @@ private fun ActionKeyCap(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(cornerDp.dp))
             .drawBehind {
                 drawRect(if (pressedState.value) pressedBg else backgroundColor)
             }

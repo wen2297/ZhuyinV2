@@ -63,7 +63,8 @@ sealed interface Daqian41Key {
 }
 
 /**
- * Standard Taiwan Daqian 41-key full Bopomofo keyboard layout (37 phonetic symbols + 4 tone keys).
+ * Standard Taiwan Daqian 41-key full Bopomofo keyboard layout (37 phonetic symbols + 4 tone keys;
+ * ㄦ sits in the bottom action row, see [BOTTOM_ER]).
  * Row 1 contains the 4 tone keys (ˇ ˋ ˊ ˙) with downward anti-mis-touch protection.
  */
 object Daqian41Layout {
@@ -78,7 +79,6 @@ object Daqian41Layout {
         Daqian41Key.Bopomofo('ㄚ'),
         Daqian41Key.Bopomofo('ㄞ'),
         Daqian41Key.Bopomofo('ㄢ'),
-        Daqian41Key.Bopomofo('ㄦ'),
     )
     val ROW_2: List<Daqian41Key> = listOf(
         Daqian41Key.Bopomofo('ㄆ'),
@@ -116,6 +116,11 @@ object Daqian41Layout {
         Daqian41Key.Bopomofo('ㄡ'),
         Daqian41Key.Bopomofo('ㄥ'),
     )
+
+    /** ㄦ lives in the bottom action row (Gboard-style layout concept,
+     *  2027-01-02 user screenshot): row 1 drops to 10 keys like rows 2-4,
+     *  so every phonetic row is the same width and no row is squeezed. */
+    val BOTTOM_ER: Daqian41Key.Bopomofo = Daqian41Key.Bopomofo('ㄦ')
 
     val ALL_ROWS: List<List<Daqian41Key>> = listOf(ROW_1, ROW_2, ROW_3, ROW_4)
 }

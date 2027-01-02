@@ -56,7 +56,8 @@ class Daqian41SpatialModelTest {
         }
 
         // Touching upper-left edge of 'ㄣ' (row 1, col 9) outside SUC emits SpatialDistribution
-        // containing ONLY immediate neighbors (e.g. 'ㄢ', 'ㄟ', 'ㄦ', 'ㄤ') — NEVER distant keys like 'ㄅ'!
+        // containing ONLY immediate neighbors (e.g. 'ㄢ', 'ㄟ', 'ㄤ') — NEVER distant keys like 'ㄅ'!
+        // (ㄦ moved to the bottom row 2027-01-02, so it is no longer a row-1 neighbor.)
         val boSymId = BopomofoSymbols.symbolIndex('ㄅ')
         val anSymId = BopomofoSymbols.symbolIndex('ㄢ')
         val enSymId = BopomofoSymbols.symbolIndex('ㄣ')
