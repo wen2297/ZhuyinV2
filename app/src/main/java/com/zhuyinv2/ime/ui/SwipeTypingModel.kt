@@ -121,47 +121,9 @@ class GlideTracker(
         return true
     }
 
-    fun clear() = cells.clear()
-}
-
-class GlideTracker(
-    private val cells: List<GlideCell>,
-    startKeyId: String,
-    startX: Float,
-    startY: Float,
-) {
-    private val sequence = ArrayList<String>(8)
-    private var prevX = startX
-    private var prevY = startY
-
-    init {
-        sequence.add(startKeyId)
-    }
-
-    /** True once at least one neighbour has been deep-entered. */
-    val isGlide: Boolean get() = sequence.size >= 2
-
-    fun sequenceSnapshot(): List<String> = ArrayList(sequence)
-
-    /**
-     * Feed one move sample (root coordinates).
-     * @return true if this sample appended a new key to the sequence.
-     */
-    fun onMove(x: Float, y: Float): Boolean {
-        val fromX = prevX
-        val fromY = prevY
-        prevX = x
-        prevY = y
-        val cell = cells.firstOrNull { it.contains(x, y) } ?: return false
-        if (cell.keyId == sequence.last()) return false
-        if (!deepEntered(cell, fromX, fromY, x, y)) return false
-        if (sequence.size >= MAX_SEQUENCE_KEYS) return false
-        sequence.add(cell.keyId)
-        return true
-    }
-
     fun clear() {
         sequence.clear()
+        pendingKeyId = null
     }
 
     companion object {
