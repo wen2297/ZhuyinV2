@@ -67,10 +67,23 @@ jobs:
           ls -lh app/src/main/assets/zhuyin_v2_lexicon.bin
 
       - name: Run Rust unit tests, golden tests, latency gate, and 4-genre benchmark gate
+        shell: bash
         run: |
-          cargo test --manifest-path rust_core/Cargo.toml -- --skip test_keystroke_latency_benchmark_hard_budget --nocapture
+          if ! cargo test --manifest-path rust_core/Cargo.toml -- --skip test_keystroke_latency_benchmark_hard_budget --nocapture > /tmp/rust-test.log 2>&1; then
+            tail -n 80 /tmp/rust-test.log
+            ERR_MSG=$(grep -E "(FAILED|panicked|assertion)" /tmp/rust-test.log | tail -n 10 | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=cargo test failed::${ERR_MSG:-See logs}"
+            exit 1
+          fi
+          tail -n 20 /tmp/rust-test.log
           cargo test --release --manifest-path rust_core/Cargo.toml test_keystroke_latency_benchmark_hard_budget -- --nocapture
-          python3 eval/run_all.py --baseline eval/baseline.json --check
+          if ! python3 eval/run_all.py --baseline eval/baseline.json --check > /tmp/eval-check.log 2>&1; then
+            cat /tmp/eval-check.log
+            ERR_MSG=$(grep -E "(REGRESSION|->|eval failed)" /tmp/eval-check.log | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error title=4-genre benchmark check failed::${ERR_MSG:-See logs}"
+            exit 1
+          fi
+          cat /tmp/eval-check.log
 
       - name: Build arm64-v8a native library (libzhuyin_v2_core.so)
         working-directory: rust_core/zhuyin-jni

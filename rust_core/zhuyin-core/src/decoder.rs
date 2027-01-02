@@ -2645,14 +2645,17 @@ impl DecoderEngine {
                         st.node_id,
                         &st.req_tones[..st.syl_len as usize],
                         MAX_ENTRIES_PER_NODE_DP,
-                        24,
-                        4,
-                        |word| {
+                        12,
+                        2,
+                        |word, score| {
                             if !self.private_mode && self.personal.effective_boost(word) > 0 {
                                 return true;
                             }
+                            if score < -4600 {
+                                return false;
+                            }
                             for &pw in pws {
-                                if self.lexicon.bigram_bonus(pw, word) >= 350 {
+                                if self.lexicon.bigram_bonus(pw, word) >= 700 {
                                     return true;
                                 }
                             }

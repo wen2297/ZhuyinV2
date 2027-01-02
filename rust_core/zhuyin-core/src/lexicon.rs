@@ -565,7 +565,7 @@ impl StaticLexicon {
         mut should_rescue: F,
         out: &mut Vec<LexiconEntry<'a>>,
     ) where
-        F: FnMut(&str) -> bool,
+        F: FnMut(&str, i16) -> bool,
     {
         let Some((_, _, e_off, e_cnt)) = self.node_meta(node_id) else {
             return;
@@ -609,7 +609,7 @@ impl StaticLexicon {
                 matched += 1;
             } else {
                 matched += 1;
-                if rescue_limit > 0 && rescued < rescue_limit && should_rescue(text) {
+                if rescue_limit > 0 && rescued < rescue_limit && should_rescue(text, score) {
                     out.push(LexiconEntry {
                         text,
                         tones_packed,
