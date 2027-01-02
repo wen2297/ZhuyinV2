@@ -57,6 +57,7 @@ import com.zhuyinv2.ime.bridge.DecoderSessionCoordinator
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.LatencyBenchmarkResult
 import com.zhuyinv2.ime.bridge.LatencyRecorder
+import com.zhuyinv2.ime.prefs.Daqian41TouchMode
 import com.zhuyinv2.ime.prefs.HapticStrength
 import com.zhuyinv2.ime.prefs.ImePreferences
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
@@ -186,6 +187,7 @@ class MainActivity : ComponentActivity() {
                         englishNumberRowEnabled = settings.englishNumberRowEnabled,
                         doubleSpacePeriodEnabled = settings.doubleSpacePeriodEnabled,
                         simplifiedOutputEnabled = settings.simplifiedOutputEnabled,
+                        daqian41TouchMode = settings.daqian41TouchMode,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
                         swipeTypingEnabled = settings.swipeTypingEnabled,
                         glideTrailEnabled = settings.glideTrailEnabled,
@@ -230,6 +232,7 @@ class MainActivity : ComponentActivity() {
                         onToggleEnglishNumberRow = { preferences.setEnglishNumberRowEnabled(it) },
                         onToggleDoubleSpacePeriod = { preferences.setDoubleSpacePeriodEnabled(it) },
                         onToggleSimplifiedOutput = { preferences.setSimplifiedOutputEnabled(it) },
+                        onSelectDaqian41TouchMode = { preferences.setDaqian41TouchMode(it) },
                         onToggleSwipeEnglishDigits = { preferences.setSwipeEnglishDigitsEnabled(it) },
                         onToggleSwipeTyping = { preferences.setSwipeTypingEnabled(it) },
                         onToggleGlideTrail = { preferences.setGlideTrailEnabled(it) },
@@ -387,6 +390,7 @@ private fun SettingsScreen(
     englishNumberRowEnabled: Boolean,
     doubleSpacePeriodEnabled: Boolean,
     simplifiedOutputEnabled: Boolean,
+    daqian41TouchMode: Daqian41TouchMode,
     swipeEnglishDigitsEnabled: Boolean,
     swipeTypingEnabled: Boolean,
     glideTrailEnabled: Boolean,
@@ -419,6 +423,7 @@ private fun SettingsScreen(
     onToggleEnglishNumberRow: (Boolean) -> Unit,
     onToggleDoubleSpacePeriod: (Boolean) -> Unit,
     onToggleSimplifiedOutput: (Boolean) -> Unit,
+    onSelectDaqian41TouchMode: (Daqian41TouchMode) -> Unit,
     onToggleSwipeEnglishDigits: (Boolean) -> Unit,
     onToggleSwipeTyping: (Boolean) -> Unit,
     onToggleGlideTrail: (Boolean) -> Unit,
@@ -647,6 +652,49 @@ private fun SettingsScreen(
                     )
                 }
 
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "41 鍵觸控手感",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (daqian41TouchMode == Daqian41TouchMode.INSTANT_PRECISION) {
+                            "極速精準（推薦）：按下瞬間 0ms 觸發輸入、不誤觸滑行／上下滑英數，僅極端鍵邊微調，最跟手且零誤判"
+                        } else {
+                            "手勢全開：保留 41 鍵上下滑直出英數與滑動輸入（抬指觸發，已放寬 65% 防滑不漏鍵）"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Daqian41TouchMode.entries.forEach { mode ->
+                            val selected = daqian41TouchMode == mode
+                            if (selected) {
+                                Button(
+                                    onClick = { onSelectDaqian41TouchMode(mode) },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(mode.label)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onSelectDaqian41TouchMode(mode) },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(mode.label)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -658,13 +706,14 @@ private fun SettingsScreen(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text(
-                            text = "首排下滑數字 1–0、按鍵下滑小寫英文、上滑大寫／符號（雙門檻防連打誤觸）",
+                            text = "切換至「手勢全開」時生效：首排下滑數字 1–0、按鍵下滑小寫英文、上滑大寫／符號",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(
                         checked = swipeEnglishDigitsEnabled,
+                        enabled = daqian41TouchMode == Daqian41TouchMode.GESTURE_FULL,
                         onCheckedChange = onToggleSwipeEnglishDigits,
                     )
                 }

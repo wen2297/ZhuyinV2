@@ -64,6 +64,22 @@ enum class HapticStrength(
     }
 }
 
+/**
+ * Phase 5.5 41-key touch response profile:
+ * - [INSTANT_PRECISION] (default): 0ms Commit-on-Down on phonetic & tone keys, disables narrow-key
+ *   glide/flick mis-triggers, eliminates finger-lift wait and slip drops.
+ * - [GESTURE_FULL]: keeps 41-key vertical swipe English/digits & optional glide typing (commit on lift).
+ */
+enum class Daqian41TouchMode(val id: Int, val label: String) {
+    INSTANT_PRECISION(0, "極速精準"),
+    GESTURE_FULL(1, "手勢全開");
+
+    companion object {
+        fun fromId(id: Int): Daqian41TouchMode =
+            entries.firstOrNull { it.id == id } ?: INSTANT_PRECISION
+    }
+}
+
 @Immutable
 data class ImeSettings(
     val layout: KeyboardLayout = KeyboardLayout.DAQIAN_11,
@@ -105,9 +121,11 @@ data class ImeSettings(
     val latencyDiagnosticsEnabled: Boolean = true,
     /** Input history recording (user-requested). Default on; private fields never recorded. */
     val inputHistoryEnabled: Boolean = true,
-    /** Phase 3A: 41-key vertical swipe down/up for direct digits & English letters (default on). */
+    /** Phase 5.5: 41-key touch response mode (default INSTANT_PRECISION = 0ms Commit-on-Down). */
+    val daqian41TouchMode: Daqian41TouchMode = Daqian41TouchMode.INSTANT_PRECISION,
+    /** Phase 3A: 41-key vertical swipe down/up for direct digits & English letters (active in GESTURE_FULL). */
     val swipeEnglishDigitsEnabled: Boolean = true,
-    /** Glide (swipe) typing across nine-grid / 41-key keys (default on). Path is never stored. */
+    /** Glide (swipe) typing across nine-grid / 41-key keys (in 41-key active in GESTURE_FULL). */
     val swipeTypingEnabled: Boolean = true,
     /** Optional finger trail line while glide-typing on the 41-key layout (default on). */
     val glideTrailEnabled: Boolean = true,
@@ -171,6 +189,9 @@ class ImePreferences(context: Context) {
             simplifiedOutputEnabled = prefs.getBoolean(KEY_SIMPLIFIED_OUTPUT, false),
             latencyDiagnosticsEnabled = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true),
             inputHistoryEnabled = prefs.getBoolean(KEY_INPUT_HISTORY, true),
+            daqian41TouchMode = Daqian41TouchMode.fromId(
+                prefs.getInt(KEY_DAQIAN41_TOUCH_MODE, Daqian41TouchMode.INSTANT_PRECISION.id)
+            ),
             swipeEnglishDigitsEnabled = prefs.getBoolean(KEY_SWIPE_ENG_DIGITS, true),
             swipeTypingEnabled = prefs.getBoolean(KEY_SWIPE_TYPING, true),
             glideTrailEnabled = prefs.getBoolean(KEY_GLIDE_TRAIL, true),
@@ -329,6 +350,11 @@ class ImePreferences(context: Context) {
         _settings.value = _settings.value.copy(inputHistoryEnabled = enabled)
     }
 
+    fun setDaqian41TouchMode(mode: Daqian41TouchMode) {
+        prefs.edit().putInt(KEY_DAQIAN41_TOUCH_MODE, mode.id).apply()
+        _settings.value = _settings.value.copy(daqian41TouchMode = mode)
+    }
+
     fun setSwipeEnglishDigitsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SWIPE_ENG_DIGITS, enabled).apply()
         _settings.value = _settings.value.copy(swipeEnglishDigitsEnabled = enabled)
@@ -377,6 +403,7 @@ class ImePreferences(context: Context) {
         private const val KEY_SIMPLIFIED_OUTPUT = "simplified_output_enabled"
         private const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         private const val KEY_INPUT_HISTORY = "input_history_enabled"
+        private const val KEY_DAQIAN41_TOUCH_MODE = "daqian41_touch_mode"
         private const val KEY_SWIPE_ENG_DIGITS = "swipe_english_digits_enabled"
         private const val KEY_SWIPE_TYPING = "swipe_typing_enabled"
         private const val KEY_GLIDE_TRAIL = "glide_trail_enabled"

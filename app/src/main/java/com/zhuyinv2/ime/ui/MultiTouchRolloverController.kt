@@ -43,9 +43,9 @@ data class PointerUpResult(
  * - Rejects abnormal large-area palm touches (`touchMajorPx > maxMajorPx`) and system palm cancels.
  */
 class MultiTouchRolloverController(
-    private val stableWindowMinMs: Long = 14L,
-    private val stableWindowMaxMs: Long = 68L,
-    private val maxStableDriftPx: Float = 16f,
+    private val stableWindowMinMs: Long = 8L,
+    private val stableWindowMaxMs: Long = 34L,
+    private val maxStableDriftPx: Float = 10f,
     private val defaultMaxThumbMajorPx: Float = 110f,
 ) {
     private class ActivePointer(

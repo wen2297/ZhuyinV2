@@ -80,6 +80,7 @@ import com.zhuyinv2.ime.bridge.HeadSyllableOption
 import com.zhuyinv2.ime.bridge.KeySpec
 import com.zhuyinv2.ime.bridge.KeyboardLayout
 import com.zhuyinv2.ime.bridge.KeycapVisualState
+import com.zhuyinv2.ime.prefs.Daqian41TouchMode
 import com.zhuyinv2.ime.prefs.HapticStrength
 import com.zhuyinv2.ime.prefs.KeyboardHeightPreset
 import com.zhuyinv2.ime.prefs.OneHandedMode
@@ -255,6 +256,7 @@ fun ZhuyinKeyboardRoot(
     englishNumberRowEnabled: Boolean = true,
     doubleSpacePeriodEnabled: Boolean = true,
     simplifiedOutputEnabled: Boolean = false,
+    daqian41TouchMode: Daqian41TouchMode = Daqian41TouchMode.INSTANT_PRECISION,
     swipeEnglishDigitsEnabled: Boolean = true,
     swipeTypingEnabled: Boolean = true,
     glideTrailEnabled: Boolean = true,
@@ -618,6 +620,7 @@ fun ZhuyinKeyboardRoot(
                             keyPreviewEnabled = keyPreviewEnabled,
                             keyDimmingEnabled = keyDimmingEnabled,
                             enterActionLabel = enterActionLabel,
+                            daqian41TouchMode = daqian41TouchMode,
                             swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
                             swipeTypingEnabled = swipeTypingEnabled,
                             glideTrailEnabled = glideTrailEnabled,
@@ -1765,6 +1768,7 @@ private fun Daqian41KeyboardHost(
     keyPreviewEnabled: Boolean = true,
     keyDimmingEnabled: Boolean = true,
     enterActionLabel: String = "↵",
+    daqian41TouchMode: Daqian41TouchMode = Daqian41TouchMode.INSTANT_PRECISION,
     swipeEnglishDigitsEnabled: Boolean,
     swipeTypingEnabled: Boolean = true,
     glideTrailEnabled: Boolean = true,
@@ -1910,6 +1914,13 @@ private fun Daqian41KeyboardHost(
     }
     // Same total height as nine-grid/panels so toggling never jumps.
     val fullHeight = gridHeight
+    // Phase 5.5: In INSTANT_PRECISION mode (default), 41-key commits immediately at ACTION_DOWN
+    // (0ms wait!) and disables narrow-key glide/flick mis-triggers. In GESTURE_FULL mode, vertical
+    // flick & glide are active; if both are turned off, Commit-on-Down still activates automatically.
+    val isInstantPrecision = daqian41TouchMode == Daqian41TouchMode.INSTANT_PRECISION
+    val effectiveSwipeEngDigits = !isInstantPrecision && swipeEnglishDigitsEnabled
+    val effectiveGlide41 = !isInstantPrecision && swipeTypingEnabled
+    val commitOnDown41 = isInstantPrecision || (!effectiveSwipeEngDigits && !effectiveGlide41)
 
     CompositionLocalProvider(LocalCalibrationProfile provides calibrationProfile) {
     Box(
@@ -1947,7 +1958,8 @@ private fun Daqian41KeyboardHost(
                             toneId = 0,
                             keycapVisualStateFlow = keycapVisualStateFlow,
                             guardDownward = false,
-                                    swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                            commitOnDown = commitOnDown41,
+                            swipeEnglishDigitsEnabled = effectiveSwipeEngDigits,
                             insetFraction = insetFraction,
                             bucket = bucket,
                             rolloverController = rolloverController,
@@ -1959,7 +1971,7 @@ private fun Daqian41KeyboardHost(
                             onPhoneticTapAt = dispatchPhoneticTap,
                             onToneTap = stableToneDispatch,
                             onRawSymbol = stableRawDispatch,
-                            glideEnabled = swipeTypingEnabled,
+                            glideEnabled = effectiveGlide41,
                             glideRegistry = glideRegistry,
                             onGlideSequence = dispatchGlideSequence41,
                             onGlideTrailPoint = onGlideTrailPoint,
@@ -1979,7 +1991,8 @@ private fun Daqian41KeyboardHost(
                             toneId = key.toneId,
                             keycapVisualStateFlow = keycapVisualStateFlow,
                             guardDownward = key.guardDownward,
-                            swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                            commitOnDown = commitOnDown41,
+                            swipeEnglishDigitsEnabled = effectiveSwipeEngDigits,
                             insetFraction = insetFraction,
                             bucket = bucket,
                             rolloverController = rolloverController,
@@ -1991,7 +2004,7 @@ private fun Daqian41KeyboardHost(
                             onPhoneticTapAt = dispatchPhoneticTap,
                             onToneTap = stableToneDispatch,
                             onRawSymbol = stableRawDispatch,
-                            glideEnabled = swipeTypingEnabled,
+                            glideEnabled = effectiveGlide41,
                             glideRegistry = glideRegistry,
                             onGlideSequence = dispatchGlideSequence41,
                             onGlideTrailPoint = onGlideTrailPoint,
@@ -2024,7 +2037,8 @@ private fun Daqian41KeyboardHost(
                     toneId = 0,
                     keycapVisualStateFlow = keycapVisualStateFlow,
                     guardDownward = false,
-                    swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                    commitOnDown = commitOnDown41,
+                    swipeEnglishDigitsEnabled = effectiveSwipeEngDigits,
                     insetFraction = insetFraction,
                     bucket = bucket,
                     rolloverController = rolloverController,
@@ -2036,7 +2050,7 @@ private fun Daqian41KeyboardHost(
                     onPhoneticTapAt = dispatchPhoneticTap,
                     onToneTap = stableToneDispatch,
                     onRawSymbol = stableRawDispatch,
-                    glideEnabled = swipeTypingEnabled,
+                    glideEnabled = effectiveGlide41,
                     glideRegistry = glideRegistry,
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
@@ -2067,7 +2081,8 @@ private fun Daqian41KeyboardHost(
                     toneId = 0,
                     keycapVisualStateFlow = keycapVisualStateFlow,
                     guardDownward = false,
-                    swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                    commitOnDown = commitOnDown41,
+                    swipeEnglishDigitsEnabled = effectiveSwipeEngDigits,
                     insetFraction = insetFraction,
                     bucket = bucket,
                     rolloverController = rolloverController,
@@ -2079,7 +2094,7 @@ private fun Daqian41KeyboardHost(
                     onPhoneticTapAt = dispatchPhoneticTap,
                     onToneTap = stableToneDispatch,
                     onRawSymbol = stableRawDispatch,
-                    glideEnabled = swipeTypingEnabled,
+                    glideEnabled = effectiveGlide41,
                     glideRegistry = glideRegistry,
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
@@ -2110,7 +2125,8 @@ private fun Daqian41KeyboardHost(
                     toneId = 0,
                     keycapVisualStateFlow = keycapVisualStateFlow,
                     guardDownward = false,
-                    swipeEnglishDigitsEnabled = swipeEnglishDigitsEnabled,
+                    commitOnDown = commitOnDown41,
+                    swipeEnglishDigitsEnabled = effectiveSwipeEngDigits,
                     insetFraction = insetFraction,
                     bucket = bucket,
                     rolloverController = rolloverController,
@@ -2122,7 +2138,7 @@ private fun Daqian41KeyboardHost(
                     onPhoneticTapAt = dispatchPhoneticTap,
                     onToneTap = stableToneDispatch,
                     onRawSymbol = stableRawDispatch,
-                    glideEnabled = swipeTypingEnabled,
+                    glideEnabled = effectiveGlide41,
                     glideRegistry = glideRegistry,
                     onGlideSequence = dispatchGlideSequence41,
                     onGlideTrailPoint = onGlideTrailPoint,
@@ -2359,6 +2375,7 @@ private fun Daqian41KeyCap(
     toneId: Int,
     keycapVisualStateFlow: StateFlow<KeycapVisualState>,
     guardDownward: Boolean,
+    commitOnDown: Boolean = false,
     swipeEnglishDigitsEnabled: Boolean,
     insetFraction: Float,
     bucket: Int,
@@ -2451,6 +2468,10 @@ private fun Daqian41KeyCap(
                 isPrivateMode = isPrivateMode,
                 disabled = disabled,
                 guardDownward = guardDownward,
+                guardDownwardProvider = remember(guardDownward, keycapVisualStateFlow) {
+                    { guardDownward && !keycapVisualStateFlow.value.hasTokens }
+                },
+                commitOnDown = commitOnDown,
                 expandDownwardProvider = remember(toneId, keycapVisualStateFlow) {
                     {
                         if (toneId <= 0) {
@@ -4384,9 +4405,11 @@ private fun Modifier.antiSlipInsetGesture(
     fineCell: Int = -1,
     isOuterLeftEdge: Boolean = true,
     isOuterRightEdge: Boolean = true,
+    commitOnDown: Boolean = false,
     // Evaluated once at finger-down (not read in composition): the 41-key
-    // tone expansion depends on live visual state, and reading it in the
-    // keycap body recomposed the whole keycap on every dimming flip.
+    // tone expansion/guard depend on live visual state, and reading them in
+    // the keycap body would recompose the whole keycap on every dimming flip.
+    guardDownwardProvider: (() -> Boolean)? = null,
     expandDownwardProvider: () -> Boolean = { false },
     rolloverController: MultiTouchRolloverController? = null,
     palmTouchTracker: PalmTouchTracker? = null,
@@ -4409,6 +4432,7 @@ private fun Modifier.antiSlipInsetGesture(
     val curSwipeDown by rememberUpdatedState(onSwipeDown)
     val curSwipeUp by rememberUpdatedState(onSwipeUp)
     val curGuardDownward by rememberUpdatedState(guardDownward)
+    val curGuardDownwardProvider by rememberUpdatedState(guardDownwardProvider)
     val curExpandDownward by rememberUpdatedState(expandDownwardProvider)
     val curGlideEnabled by rememberUpdatedState(glideEnabled)
     val curGlideSequence by rememberUpdatedState(onGlideSequence)
@@ -4421,6 +4445,7 @@ private fun Modifier.antiSlipInsetGesture(
         fineCell,
         isOuterLeftEdge,
         isOuterRightEdge,
+        commitOnDown,
         isPrivateMode,
         disabled,
         rolloverController,
@@ -4437,7 +4462,7 @@ private fun Modifier.antiSlipInsetGesture(
             val w = size.width.toFloat().coerceAtLeast(1f)
             val h = size.height.toFloat().coerceAtLeast(1f)
             val expandDown = curExpandDownward()
-            val guardDown = curGuardDownward && !expandDown
+            val guardDown = (curGuardDownwardProvider?.invoke() ?: curGuardDownward) && !expandDown
             val insetX = w * insetFraction
             val topInsetY = h * insetFraction
             val bottomInsetY = when {
@@ -4514,6 +4539,33 @@ private fun Modifier.antiSlipInsetGesture(
                 }
             }
 
+            // Phase 5.5 Instant-Precision Commit-on-Down fast path (0ms wait for finger lift!):
+            // Active on 41-key INSTANT_PRECISION (or when no long-press/swipe/glide gesture competes).
+            // Eliminates the 70-110ms lift wait and completely prevents thumb-roll slip drops!
+            val instantCommitOnDown = commitOnDown &&
+                curLongPress == null &&
+                curSwipeDown == null &&
+                curSwipeUp == null &&
+                !curGlideEnabled
+            if (instantCommitOnDown) {
+                if (downMajorPx > maxThumbMajorPx) {
+                    return@awaitEachGesture
+                }
+                curPressed(true)
+                curHaptic()
+                commitKeyAt(rawX, rawY)
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                    }
+                } finally {
+                    curPressed(false)
+                }
+                return@awaitEachGesture
+            }
+
             // Register contact with Multi-Touch Rollover & Palm Rejection controller.
             // If a prior finger is still held on another phonetic key, it is early-committed now!
             if (rolloverController != null) {
@@ -4542,12 +4594,14 @@ private fun Modifier.antiSlipInsetGesture(
             curPressed(true)
             curHaptic()
 
-            val slipMarginX = w * 0.28f
-            val slipTopY = h * 0.28f
+            // Phase 5.5: Widened lift-off slip margin (65%) so natural thumb roll on narrow
+            // 34-38dp 41-key caps never silently swallows valid keystrokes.
+            val slipMarginX = w * 0.65f
+            val slipTopY = h * 0.65f
             val slipBottomY = when {
-                expandDown -> h * 0.34f
-                guardDown -> h * 0.08f
-                else -> h * 0.28f
+                expandDown -> h * 0.70f
+                guardDown -> h * 0.22f
+                else -> h * 0.65f
             }
             var withinHysteresis = true
             var lastX = rawX

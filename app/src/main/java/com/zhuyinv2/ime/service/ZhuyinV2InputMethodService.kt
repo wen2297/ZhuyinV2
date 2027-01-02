@@ -285,6 +285,7 @@ class ZhuyinV2InputMethodService : InputMethodService() {
                         englishNumberRowEnabled = settings.englishNumberRowEnabled,
                         doubleSpacePeriodEnabled = settings.doubleSpacePeriodEnabled,
                         simplifiedOutputEnabled = settings.simplifiedOutputEnabled,
+                        daqian41TouchMode = settings.daqian41TouchMode,
                         swipeEnglishDigitsEnabled = settings.swipeEnglishDigitsEnabled,
                         swipeTypingEnabled = settings.swipeTypingEnabled,
                         glideTrailEnabled = settings.glideTrailEnabled,

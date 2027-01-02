@@ -162,4 +162,42 @@ class Daqian41SpatialModelTest {
             assertEquals("slot $i prob mismatch", dist.logProbsMilli[i], unpackedProb)
         }
     }
+
+    @Test
+    fun phase55ExpandedSafeCoreAndNoStaleDimmingHijack() {
+        // Interior off-center tap (20%, 50%) is inside expanded ±36% safe core -> strictly ExactSuc!
+        val enSymId = BopomofoSymbols.symbolIndex('ㄣ')
+        val interior = Daqian41SpatialModel.resolvePhoneticTouch(
+            row = 1,
+            col = 9,
+            rawX = 20f,
+            rawY = 50f,
+            keyWidth = 100f,
+            keyHeight = 100f,
+            dimmingMask = 0L, // even if stale UI dimmingMask marks center dimmed!
+            validTonesMask = 0x1F,
+            expectingTone = false,
+        )
+        assertTrue("Interior tap inside ±36% safe core must stay ExactSuc, got $interior", interior is Spatial41Resolution.ExactSuc)
+        assertEquals(enSymId, (interior as Spatial41Resolution.ExactSuc).symId)
+
+        // Even on an outer-rim tap (4%, 50%), a stale dimmingMask that marks the neighbor legal
+        // and the tapped key dimmed must NOT invert primary key advantage!
+        val staleMask = 1L shl BopomofoSymbols.symbolIndex('ㄟ')
+        val border = Daqian41SpatialModel.resolvePhoneticTouch(
+            row = 1,
+            col = 9,
+            rawX = 4f,
+            rawY = 50f,
+            keyWidth = 100f,
+            keyHeight = 100f,
+            dimmingMask = staleMask,
+            validTonesMask = 0x1F,
+            expectingTone = false,
+        )
+        assertTrue(border is Spatial41Resolution.SpatialDistribution)
+        val dist = border as Spatial41Resolution.SpatialDistribution
+        assertEquals("Tapped primary key ㄣ must remain slot 0 with top score", enSymId, dist.symIds[0])
+        assertEquals("Stale dimmingMask must not let neighbor outrank tapped key", 0, dist.logProbsMilli[0])
+    }
 }

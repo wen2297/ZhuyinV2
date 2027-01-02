@@ -182,7 +182,7 @@ jobs:
           SO_SIZE=$(du -h app/src/main/jniLibs/arm64-v8a/libzhuyin_v2_core.so | cut -f1)
 
           NOTES=$(cat <<EOF
-          ## 九宮格注音 v2 (ZhuyinV2) — Phase 5 (Precision, Intelligence & Speed Upgrade)
+          ## 九宮格注音 v2 (ZhuyinV2) — Phase 5.5 (41-Key Zero-Misjudgment & Instant-Touch)
 
           - **Package**: \`com.zhuyinv2.ime\`（與舊版 \`com.zhuyin9grid.ime\` 獨立並存）
           - **ABI**: \`arm64-v8a\`（16 KB page alignment，相容 Xiaomi 17 Ultra / Android 15–17）
@@ -190,11 +190,12 @@ jobs:
           - **Zero-Internet Verified**: \`aapt2 dump permissions\` 通過，無 \`INTERNET\` 權限
           - **APK Size**: ${APK_SIZE}
           - **Native Core (\`libzhuyin_v2_core.so\`)**: ${SO_SIZE}
-          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含擴充 chewing_v4 碰撞 Bigram、BOS/EOS 句界先驗與 Skip-Bigram）
-          - **Phase 5 三大核心全面強化（手指正確度 × 選字智慧 × 反應速度）**:
-            1. **手指正確度升級**：\`TouchCalibrator\` v2 支援分模式細粒度校正（41 鍵 4×5／九宮格 4×3／全寬與左右單手獨立 Profile ＋階層退回）、Welford 線上個人離散度 \`σx/σy\` 動態縮放高斯寬度、上字確認後才記帳（退格即時丟棄誤觸樣本）、以及內部鍵縫不吞鍵（改交 Spatial×LM 仲裁，外框維持薄邊框防掌觸）。
-            2. **選字程度升級**：詞庫擴充至 22 萬語料 Bigram ＋ 台灣句首（BOS）／句尾（EOS）先驗 ＋ 3 詞 Skip-Bigram 框架；Rust DP 新增「Bigram 保送通道」避免高撞音字被 Unigram 截斷；41 鍵新增「非法漏介音自動補救（如 \`ㄐㄢ\`→\`ㄐㄧㄢ\`、\`ㄒㄤ\`→\`ㄒㄧㄤ\`）」並將安全聲母縮寫擴充至 68 組。
-            3. **反應速度升級**：新增 Android ART Baseline Profile（\`baseline-prof.txt\`）消除冷啟 JIT 卡頓；空間觸控資料位元打包進兩個 \`Long\` 零配置直穿 JNI；Rust \`snapshot()\` 與 JNI 全面採用 \`FxHashSet\` 與可重用序列化緩衝區；\`CandidateStrip\` 改用 \`snapshotFlow\`（滑動 0 重組）且鍵帽全面以 \`onPlaced\` 取代 \`onGloballyPositioned\`。
+          - **Static mmap v2 Lexicon (\`zhuyin_v2_lexicon.bin\`)**: ${LEX_SIZE}（含 36 萬上限 chewing_v4 碰撞 Bigram 與 Skip-Bigram）
+          - **Phase 5.5 41 鍵「零誤判＋極速跟手」專項升級（涵蓋完整 Phase 5 強化）**:
+            1. **41 鍵「極速精準」按下即打（0ms Commit-on-Down，預設啟用）**：手指落下 \`ACTION_DOWN\` 瞬間立即輸入並刷新候選（省去 70–110ms 抬指等待），同時停用窄鍵帽誤觸滑行／上下滑英數；設定頁提供「極速精準／手勢全開」一鍵切換。
+            2. **徹底消除 41 鍵連打誤判**：移除會因快打延遲 1–2 鍵而反向改錯鍵的 UI 過期 \`dimmingMask\` \`+340\` 加權；擴大 41 鍵中心安全核心至 \`±36%\`（~52% 面積完全信任使用者點擊）、收緊 2D 高斯寬度（\`0.38/0.42\`）並強化主鍵先驗（\`+120\`）。
+            3. **消滅漏鍵與聲調吞點**：手勢全開模式將抬指防滑容忍從 \`28%\` 放寬至 \`65%\`、收短落點鎖定窗至 \`8–34ms\` 避免抬指滾動帶偏座標；組字中自動解除第一排聲調鍵（\`ˇ ˋ ˊ ˙\`）下緣截斷，打完韻母搶點聲調百發百中。
+            4. **承襲 Phase 5 全面強化**：分模式細粒度 \`TouchCalibrator\` v2（Welford \`σ\`＋上字確認才記帳）、ART Baseline Profile、位元打包零配置空間 JNI、DP Bigram 保送通道與 41 鍵非法漏介音補救（\`ㄐㄢ→ㄐㄧㄢ\`）。
           - **SHA-256**: \`${APK_SHA256}\`
           - **Commit**: \`${GITHUB_SHA}\`
           EOF
@@ -202,10 +203,10 @@ jobs:
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/ZhuyinV2-release.apk --clobber
-            gh release edit latest --title "ZhuyinV2 Latest (Phase 5)" --notes "$NOTES"
+            gh release edit latest --title "ZhuyinV2 Latest (Phase 5.5)" --notes "$NOTES"
           else
             gh release create latest dist/ZhuyinV2-release.apk \
-              --title "ZhuyinV2 Latest (Phase 5)" \
+              --title "ZhuyinV2 Latest (Phase 5.5)" \
               --notes "$NOTES" \
               --latest
           fi

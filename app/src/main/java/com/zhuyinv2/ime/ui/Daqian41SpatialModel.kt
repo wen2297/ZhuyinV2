@@ -148,20 +148,24 @@ object Daqian41SpatialModel {
         val cy: Float,
     )
 
-    private const val SIGMA_X = 0.56f
-    private const val SIGMA_Y = 0.62f
+    private const val SIGMA_X = 0.38f
+    private const val SIGMA_Y = 0.42f
     private const val LN10 = 2.3025851f
     private const val MAX_PHYSICAL_NEIGHBORS = 7
     private const val MAX_SPATIAL_CHOICES = 4
-    private const val MAX_SPATIAL_PENALTY_MILLI = -820
+    private const val MAX_SPATIAL_PENALTY_MILLI = -760
     /**
-     * Invisible phonological prior (+340 milli-log10) for legal continuations
-     * outside SUC. Raised from 140 after mistouch-injection simulation
-     * (spatial_sim, chat+old481): edge/deep-edge top1 rescue improved in
-     * every scenario; SUC centre taps are unaffected, so exact aim is never
-     * overridden. Relative effect only separates legal vs illegal choices.
+     * Strong primary-key advantage (+120 milli-log10) so the key the user physically
+     * landed on always leads unless the tap truly straddled the border seam.
      */
-    private const val PHONOLOGICAL_LEGAL_PRIOR_MILLI = 340
+    private const val PRIMARY_KEY_PRIOR_MILLI = 120
+    /**
+     * Phase 5.5: UI `dimmingMask` lags 1–2 keys behind during fast dual-thumb bursts,
+     * so applying a large UI-side phonological prior actively boosted wrong neighbors
+     * and hijacked clean taps. Rust's decoder already enforces exact up-to-date
+     * phonology inside `compute_spatial_41_spans_ending_at`.
+     */
+    private const val PHONOLOGICAL_LEGAL_PRIOR_MILLI = 0
 
     private val allCells: List<KeyCell>
     private val cellLookup: Array<Array<KeyCell?>>
@@ -228,8 +232,7 @@ object Daqian41SpatialModel {
     /**
      * 25% Unambiguous Center Anchor (SUC):
      * `|x - x_k| < 0.25 * w_k && |y - y_k| < 0.25 * h_k`.
-     * When true, the user aimed cleanly at the center quarter of the keycap — the LM is
-     * strictly FORBIDDEN from hijacking or substituting the key.
+     * Shared by nine-grid and 41-key geometry checks.
      */
     fun isInsideSuc(
         x: Float,
@@ -244,10 +247,27 @@ object Daqian41SpatialModel {
     }
 
     /**
+     * Phase 5.5 expanded 41-key safe core (`±36%` of keycap width/height = ~52% of keycap area):
+     * Any clean interior tap on a 41-key cap stays strictly deterministic (`ExactSuc`) so the
+     * LM only intervenes on genuine outer-14% border straddles instead of hijacking normal taps.
+     */
+    fun isInsideDaqian41SafeCore(
+        x: Float,
+        y: Float,
+        keyWidth: Float,
+        keyHeight: Float,
+    ): Boolean {
+        if (keyWidth <= 0f || keyHeight <= 0f) return true
+        val dx = abs(x - keyWidth * 0.5f)
+        val dy = abs(y - keyHeight * 0.5f)
+        return dx < 0.36f * keyWidth && dy < 0.36f * keyHeight
+    }
+
+    /**
      * Resolves a 41-key phonetic touch into either:
-     * - [Spatial41Resolution.ExactSuc] (inside 25% SUC center rectangle),
+     * - [Spatial41Resolution.ExactSuc] (inside the 52% safe core — deterministic, zero hijack),
      * - [Spatial41Resolution.RedirectTone] (invisible downward expansion of Row 1 tone keys when `expectingTone == true`),
-     * - [Spatial41Resolution.SpatialDistribution] (center + up to 3 immediate physical neighbors with 2D Gaussian log-probs).
+     * - [Spatial41Resolution.SpatialDistribution] (genuine border straddle: center + up to 3 immediate physical neighbors).
      */
     fun resolvePhoneticTouch(
         row: Int,
@@ -281,8 +301,8 @@ object Daqian41SpatialModel {
             rawY
         }
 
-        // Guardrail 1: 25% SUC Center Anchor — absolute respect for user aim.
-        if (isInsideSuc(adjX, adjY, w, h)) {
+        // Guardrail 1: Expanded 41-key safe core (±36%, ~52% area) — absolute respect for user aim.
+        if (isInsideDaqian41SafeCore(adjX, adjY, w, h)) {
             return Spatial41Resolution.ExactSuc(centerBopomofo.symId)
         }
 
@@ -295,9 +315,9 @@ object Daqian41SpatialModel {
         val neighbors = physicalNeighbors(row, col)
 
         // Invisible Phonological Dynamic Hitbox: after typing a final (`expectingTone == true`),
-        // Row 1's 4 tone keys (ˇ ˋ ˊ ˙) invisibly extend slightly downward into the top 24% rim
+        // Row 1's 4 tone keys (ˇ ˋ ˊ ˙) invisibly extend slightly downward into the top 20% rim
         // of Row 2 keys directly beneath them when that Row 2 key is phonologically illegal.
-        if (expectingTone && row == 1 && normLocalY < 0.24f && !centerLegal) {
+        if (expectingTone && row == 1 && normLocalY < 0.20f && !centerLegal) {
             var bestTone: KeyCell? = null
             var bestToneDx = Float.MAX_VALUE
             for (i in neighbors.indices) {
@@ -311,7 +331,7 @@ object Daqian41SpatialModel {
                     bestTone = cand
                 }
             }
-            if (bestTone != null && bestToneDx <= bestTone.width * 0.65f) {
+            if (bestTone != null && bestToneDx <= bestTone.width * 0.60f) {
                 return Spatial41Resolution.RedirectTone((bestTone.key as Daqian41Key.Tone).toneId)
             }
         }
@@ -336,11 +356,13 @@ object Daqian41SpatialModel {
             val dyN = (boardY - cell.cy)
             val natLog = dxN * dxN * invTwoSigmaXSq + dyN * dyN * invTwoSigmaYSq
             var milli = ((natLog / LN10) * 1000f).roundToInt()
-            if (BopomofoSymbols.isSymbolBright(dimmingMask, b.symbol)) {
+            if (PHONOLOGICAL_LEGAL_PRIOR_MILLI != 0 &&
+                BopomofoSymbols.isSymbolBright(dimmingMask, b.symbol)
+            ) {
                 milli += PHONOLOGICAL_LEGAL_PRIOR_MILLI
             }
             if (isCenter) {
-                milli += 35
+                milli += PRIMARY_KEY_PRIOR_MILLI
             }
             return milli
         }
