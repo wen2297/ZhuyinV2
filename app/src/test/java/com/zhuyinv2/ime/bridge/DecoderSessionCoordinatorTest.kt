@@ -435,8 +435,9 @@ class DecoderSessionCoordinatorTest {
             assertEquals("Layout ${layout.name} unique symbol set", expected, allChars.toSet())
         }
 
-        // Standard 41-key Daqian full keyboard (37 Bopomofo + 4 tone keys)
-        val all41 = Daqian41Layout.ALL_ROWS.flatten()
+        // Standard 41-key Daqian full keyboard (37 Bopomofo + 4 tone keys);
+        // ㄦ sits in the bottom action row since 2027-01-02.
+        val all41 = Daqian41Layout.ALL_ROWS.flatten() + Daqian41Layout.BOTTOM_ER
         assertEquals(41, all41.size)
         val bopo41 = all41.filterIsInstance<Daqian41Key.Bopomofo>().map { it.symbol }
         val tones41 = all41.filterIsInstance<Daqian41Key.Tone>()
